@@ -487,7 +487,10 @@ def build_entries(
             # while the programme title carries the offline state.
             icon_url_stable = u.profile_image_url or offline_icon
             icon_url = _cache_bust_image_url(icon_url_stable, cache_bust)
-            program_icon_stable = u.profile_image_url or offline_program_icon
+            # Programme art: the streamer's own offline picture (16:9, set on
+            # Twitch) when there is one, else the avatar. The channel logo
+            # above stays the avatar.
+            program_icon_stable = u.offline_image_url or u.profile_image_url or offline_program_icon
             program_icon_url = _cache_bust_image_url(program_icon_stable, cache_bust)
             game_name = ""
             title = "⚫ Offline"
@@ -525,6 +528,7 @@ def build_entries(
             "display_name": u.display_name,
             "channel_name": channel_name,
             "profile_image_url": u.profile_image_url,
+            "offline_image_url": u.offline_image_url,
             "icon_url": icon_url,
             "icon_url_stable": icon_url_stable,
             "profiles": list((profiles_by_login or {}).get(login, [])),
@@ -727,7 +731,7 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
                 **current, "title": "⚫ Offline", "description": description,
                 "category": "", "start": cursor, "end": until,
                 "live": False, "emit_live_tag": False, "badge": "",
-                "icon": e.get("profile_image_url") or current["icon"],
+                "icon": e.get("offline_image_url") or e.get("profile_image_url") or current["icon"],
             })
         first = False
         cursor = until
@@ -759,7 +763,7 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
                 **current,
                 "live": False,
                 "emit_live_tag": False,
-                "icon": e.get("profile_image_url") or current["icon"],
+                "icon": e.get("offline_image_url") or e.get("profile_image_url") or current["icon"],
                 "title": f"📅 {e['display_name']} • {label}",
                 "description": _join_description(description_parts, separator),
                 "category": category,

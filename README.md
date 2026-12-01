@@ -289,7 +289,7 @@ Twitcharr writes guide data where Dispatcharr and TV clients expect it:
 - programme icons from Twitch category artwork by default, or the live stream preview as an option
 - programme titles with streamer, category, and viewer count for live streams
 - standards-based XMLTV `<live />` markers by default
-- offline programme title `⚫ Offline` with Twitch profile artwork for offline streamers
+- offline programme title `⚫ Offline`; its image is the streamer's own offline picture from Twitch (the 16:9 image Twitch shows on an offline channel page) when they set one, otherwise the profile image. The channel logo stays the profile image.
 - planned streams from the public Twitch schedule and `⏰ Coming up at <time>` shortly before them (see [Stream Schedule](#stream-schedule))
 
 ## Troubleshooting
