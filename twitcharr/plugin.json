@@ -103,7 +103,7 @@
       "type": "string",
       "default": "",
       "placeholder": "Europe/Berlin",
-      "description": "Time zone for clock times written into guide titles and descriptions, such as 'Coming up at 19:00'. Empty uses the server's time zone; Docker containers often run in UTC. Programme start and end times are not affected."
+      "description": "Optional override for clock times in guide titles and descriptions, such as 'Coming up at 19:00'. Empty is automatic: Dispatcharr's time zone, otherwise the container's TZ; if both are plain UTC, the time zone the streamer planned the stream in. Programme start and end times are not affected."
     },
     {
       "id": "live_indicator_mode",

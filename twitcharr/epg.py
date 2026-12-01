@@ -66,19 +66,75 @@ def set_local_time_zone(name: str | None) -> None:
     LOCAL_TZ = resolve_time_zone(name)
 
 
-def _local(dt: datetime) -> datetime:
-    return dt.astimezone(LOCAL_TZ) if LOCAL_TZ is not None else dt.astimezone()
+_UTC_NAMES = {"UTC", "GMT", "Z", "Etc/UTC", "Etc/GMT", "Universal", "Zulu"}
 
 
-def _clock(dt: datetime) -> str:
-    return _local(dt).strftime("%H:%M")
+def _dispatcharr_zone_name() -> str:
+    """Dispatcharr's own time zone setting, if this version has one."""
+    try:
+        from core.models import CoreSettings
+
+        getter = getattr(CoreSettings, "get_system_time_zone", None)
+        if callable(getter):
+            return str(getter() or "")
+    except Exception:
+        pass
+    return ""
 
 
-def _day_and_clock(dt: datetime, now: datetime) -> str:
-    local = _local(dt)
-    if local.date() == _local(now).date():
+def _server_zone():
+    """The configured zone of Dispatcharr/the container, None when it is UTC."""
+    name = _dispatcharr_zone_name()
+    if name and name not in _UTC_NAMES:
+        zone = resolve_time_zone(name)
+        if zone is not None:
+            return zone
+    try:
+        from django.conf import settings as django_settings
+
+        name = getattr(django_settings, "TIME_ZONE", "") or ""
+        if name and name not in _UTC_NAMES:
+            zone = resolve_time_zone(name)
+            if zone is not None:
+                return zone
+    except Exception:
+        pass
+    zone = datetime.now().astimezone().tzinfo
+    offset = zone.utcoffset(None) if zone else None
+    if zone is None or (offset == timedelta(0) and str(zone.tzname(None)) in _UTC_NAMES):
+        return None
+    return zone
+
+
+def _display_zone(zone_hint: str | None = None):
+    """Zone for clock times in guide texts.
+
+    1. the plugin setting, 2. Dispatcharr's time zone setting, Django's
+    TIME_ZONE or the container's TZ, unless it is plain UTC, 3. the zone the streamer planned the stream in (the schedule
+    calendar's TZID), 4. UTC.
+    """
+    if LOCAL_TZ is not None:
+        return LOCAL_TZ
+    server = _server_zone()
+    if server is not None:
+        return server
+    return resolve_time_zone(zone_hint) or timezone.utc
+
+
+def _local(dt: datetime, zone_hint: str | None = None) -> datetime:
+    return dt.astimezone(_display_zone(zone_hint))
+
+
+def _clock(dt: datetime, zone_hint: str | None = None) -> str:
+    return _local(dt, zone_hint).strftime("%H:%M")
+
+
+def _day_and_clock(dt: datetime, now: datetime, zone_hint: str | None = None) -> str:
+    local = _local(dt, zone_hint)
+    today = _local(now, zone_hint).date()
+    if local.date() == today:
         return f"today {local:%H:%M}"
-    if local.date() == (_local(now) + timedelta(days=1)).date():
+    if local.date() == today + timedelta(days=1):
         return f"tomorrow {local:%H:%M}"
     return f"{_WEEKDAY_NAMES[local.weekday()]} {local:%d.%m.} {local:%H:%M}"
 
@@ -415,7 +471,7 @@ def build_entries(
                 f"Link: https://twitch.tv/{login}",
             ]
             if upcoming_times:
-                start_local = _clock(upcoming_times[0])
+                start_local = _clock(upcoming_times[0], upcoming.get("time_zone"))
                 if upcoming_times[0] > now:
                     title = f"⏰ Coming up at {start_local} • {_segment_label(upcoming)}"
                     description_parts[0] = f"Status: Coming up at {start_local}"
@@ -427,7 +483,7 @@ def build_entries(
             )
             if next_segment and _segment_times(next_segment):
                 description_parts.append(
-                    f"Next stream: {_day_and_clock(_segment_times(next_segment)[0], now)} • "
+                    f"Next stream: {_day_and_clock(_segment_times(next_segment)[0], now, next_segment.get('time_zone'))} • "
                     f"{_segment_label(next_segment)}"
                 )
             if (u.description or "").strip():
@@ -612,7 +668,7 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
             description = offline_description
             if next_seg is not None:
                 description = _join_description(
-                    [description, f"Next stream: {_day_and_clock(_segment_times(next_seg)[0], now)} • "
+                    [description, f"Next stream: {_day_and_clock(_segment_times(next_seg)[0], now, next_seg.get('time_zone'))} • "
                                   f"{_segment_label(next_seg)}"],
                     separator,
                 )
@@ -635,7 +691,7 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
             label = _segment_label(seg)
             category = (seg.get("category") or "").strip()
             description_parts = [
-                f"Status: Scheduled {_clock(seg_start)}–{_clock(seg_end)}",
+                f"Status: Scheduled {_clock(seg_start, seg.get('time_zone'))}–{_clock(seg_end, seg.get('time_zone'))}",
                 f"Link: https://twitch.tv/{e['login']}",
             ]
             if (seg.get("title") or "").strip():

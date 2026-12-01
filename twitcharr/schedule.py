@@ -54,6 +54,8 @@ class ScheduleSegment:
     end: datetime  # aware, UTC
     title: str = ""
     category: str = ""
+    # IANA zone the streamer planned in (the calendar's TZID), "" for UTC.
+    time_zone: str = ""
 
     def as_dict(self) -> dict:
         return {
@@ -61,6 +63,7 @@ class ScheduleSegment:
             "end": self.end.isoformat(),
             "title": self.title,
             "category": self.category,
+            "time_zone": self.time_zone,
         }
 
 
@@ -294,6 +297,7 @@ def parse_icalendar(text: str, *, window_start: datetime, window_end: datetime) 
                 end=end,
                 title=event.get("title", ""),
                 category=event.get("category", ""),
+                time_zone=getattr(zone, "key", "") or "",
             ))
     segments.sort(key=lambda seg: (seg.start, seg.end))
     return segments
