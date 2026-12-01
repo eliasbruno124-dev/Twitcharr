@@ -39,6 +39,59 @@ MAX_DB_URL_LENGTH = 500
 # longer than that, so we cache-bust by appending a per-cycle timestamp.
 LIVE_PREVIEW_URL = "https://static-cdn.jtvnw.net/previews-ttv/live_user_{login}-{w}x{h}.jpg"
 
+# Times in guide texts ("Coming up at 19:00") use the server's local time zone
+# (the container's TZ), like the rest of Twitcharr's local-time features.
+# Tests set this to a fixed zone.
+LOCAL_TZ = None
+DEFAULT_UPCOMING_LEAD_MINUTES = 30
+_WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _local(dt: datetime) -> datetime:
+    return dt.astimezone(LOCAL_TZ) if LOCAL_TZ is not None else dt.astimezone()
+
+
+def _clock(dt: datetime) -> str:
+    return _local(dt).strftime("%H:%M")
+
+
+def _day_and_clock(dt: datetime, now: datetime) -> str:
+    local = _local(dt)
+    if local.date() == _local(now).date():
+        return f"today {local:%H:%M}"
+    if local.date() == (_local(now) + timedelta(days=1)).date():
+        return f"tomorrow {local:%H:%M}"
+    return f"{_WEEKDAY_NAMES[local.weekday()]} {local:%d.%m.} {local:%H:%M}"
+
+
+def _segment_label(segment: dict) -> str:
+    return (segment.get("title") or "").strip() or (segment.get("category") or "").strip() or "Stream"
+
+
+def _segment_times(segment: dict) -> tuple[datetime, datetime] | None:
+    start = _parse_iso(segment.get("start") or "")
+    end = _parse_iso(segment.get("end") or "")
+    if start is None or end is None or end <= start:
+        return None
+    return start, end
+
+
+def upcoming_segment(segments: list[dict], now: datetime, lead_minutes: int) -> dict | None:
+    """The scheduled stream that is about to start (or should be running).
+
+    A segment counts from `lead_minutes` before its start until its planned
+    end, so a late streamer still shows as expected.
+    """
+    lead = timedelta(minutes=max(0, int(lead_minutes or 0)))
+    for segment in segments or []:
+        times = _segment_times(segment)
+        if times is None:
+            continue
+        start, end = times
+        if start - lead <= now < end:
+            return segment
+    return None
+
 
 def live_preview_url(login: str, *, width: int = 640, height: int = 360, cache_bust: int = 0) -> str:
     url = LIVE_PREVIEW_URL.format(login=login.lower(), w=width, h=height)
@@ -196,6 +249,9 @@ def build_entries(
     live_indicator_mode: str = "xmltv",
     description_separator: str = DESCRIPTION_SEPARATOR,
     channel_logo_mode: str = "profile",
+    schedules: dict | None = None,
+    upcoming_lead_minutes: int = DEFAULT_UPCOMING_LEAD_MINUTES,
+    now: datetime | None = None,
 ) -> list[dict]:
     """Returns a list of dicts, one per channel.
 
@@ -208,6 +264,7 @@ def build_entries(
     """
     users = client.get_users(logins)
     streams = client.get_streams(logins)
+    now = now or datetime.now(timezone.utc)
 
     game_ids = {s.game_id for s in streams.values() if s.game_id}
     games = client.get_games(game_ids) if game_ids else {}
@@ -242,7 +299,13 @@ def build_entries(
 
         s = streams.get(login)
         live = s is not None
-        if not live and not include_offline:
+        segments = [
+            seg.as_dict() if hasattr(seg, "as_dict") else dict(seg)
+            for seg in (schedules or {}).get(login, [])
+        ] if not live else []
+        upcoming = upcoming_segment(segments, now, upcoming_lead_minutes)
+        upcoming_times = _segment_times(upcoming) if upcoming else None
+        if not live and not include_offline and upcoming is None:
             continue
 
         if live:
@@ -282,7 +345,7 @@ def build_entries(
             icon_url = _cache_bust_image_url(icon_url, cache_bust)
 
             stream_title = (s.title or "").strip()
-            uptime_str = _format_uptime(s.started_at, datetime.now(timezone.utc))
+            uptime_str = _format_uptime(s.started_at, now)
             viewer_label = _viewer_label(s.viewer_count)
 
             # Programme title: the at-a-glance line shown in the channel grid.
@@ -332,6 +395,22 @@ def build_entries(
                 "Status: Offline",
                 f"Link: https://twitch.tv/{login}",
             ]
+            if upcoming_times:
+                start_local = _clock(upcoming_times[0])
+                if upcoming_times[0] > now:
+                    title = f"⏰ Coming up at {start_local} • {_segment_label(upcoming)}"
+                    description_parts[0] = f"Status: Coming up at {start_local}"
+                else:
+                    title = f"⏰ Scheduled since {start_local} • {_segment_label(upcoming)}"
+                    description_parts[0] = f"Status: Scheduled since {start_local}, not live yet"
+            next_segment = upcoming or next(
+                (seg for seg in segments if (_segment_times(seg) or (now, now))[0] > now), None
+            )
+            if next_segment and _segment_times(next_segment):
+                description_parts.append(
+                    f"Next stream: {_day_and_clock(_segment_times(next_segment)[0], now)} • "
+                    f"{_segment_label(next_segment)}"
+                )
             if (u.description or "").strip():
                 description_parts.append(f"Bio: {(u.description or '').strip()}")
             description = _join_description(description_parts, separator)
@@ -359,6 +438,13 @@ def build_entries(
             "viewer_count": viewers,
             "viewer_label": viewer_label,
             "twitch_url": f"https://twitch.tv/{login}",
+            "schedule": segments,
+            "upcoming": upcoming,
+            "upcoming_phase": (
+                "" if not upcoming_times else ("started" if upcoming_times[0] <= now else "soon")
+            ) if not live else "",
+            "bio": (u.description or "").strip(),
+            "separator": separator,
         })
     return entries
 
@@ -403,28 +489,26 @@ def write_xmltv(entries: list[dict], path: str) -> tuple[int, int]:
 
     programme_count = 0
     for e in entries:
-        start, end = _programme_window(e, now)
-
-        prog = ET.SubElement(tv, "programme", {
-            "start": _xmltv_time(start),
-            "stop": _xmltv_time(end),
-            "channel": channel_tvg_id(e["login"]),
-        })
-        ET.SubElement(prog, "title", {"lang": "en"}).text = e["title"]
-        if e["description"]:
-            ET.SubElement(prog, "desc", {"lang": "en"}).text = e["description"]
-        if e["game_name"]:
-            ET.SubElement(prog, "category", {"lang": "en"}).text = e["game_name"]
-        if e.get("live"):
-            ET.SubElement(prog, "category", {"lang": "en"}).text = "Live"
-        if e.get("emit_live_tag"):
-            ET.SubElement(prog, "live")
-        if e.get("twitch_url"):
-            ET.SubElement(prog, "url").text = e["twitch_url"]
-        program_icon_url = e.get("program_icon_url") or ""
-        if program_icon_url:
-            ET.SubElement(prog, "icon", {"src": program_icon_url})
-        programme_count += 1
+        for p in programmes_for_entry(e, now):
+            prog = ET.SubElement(tv, "programme", {
+                "start": _xmltv_time(p["start"]),
+                "stop": _xmltv_time(p["end"]),
+                "channel": channel_tvg_id(e["login"]),
+            })
+            ET.SubElement(prog, "title", {"lang": "en"}).text = p["title"]
+            if p["description"]:
+                ET.SubElement(prog, "desc", {"lang": "en"}).text = p["description"]
+            if p["category"]:
+                ET.SubElement(prog, "category", {"lang": "en"}).text = p["category"]
+            if p["live"]:
+                ET.SubElement(prog, "category", {"lang": "en"}).text = "Live"
+            if p["emit_live_tag"]:
+                ET.SubElement(prog, "live")
+            if e.get("twitch_url"):
+                ET.SubElement(prog, "url").text = e["twitch_url"]
+            if p["icon"]:
+                ET.SubElement(prog, "icon", {"src": p["icon"]})
+            programme_count += 1
 
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix="twitch.xmltv.", dir=os.path.dirname(path))
@@ -463,38 +547,133 @@ def _programme_window(e: dict, now: datetime) -> tuple[datetime, datetime]:
     return started, end
 
 
-def _program_for_entry(e: dict, epg, now: datetime):
+def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
+    """All guide programmes of one channel, in time order, without gaps.
+
+    Live channels and offline channels without a schedule get one programme,
+    as before. An offline channel with a Twitch schedule gets one programme
+    per scheduled stream (next 7 days) and "Offline" programmes in between.
+    The programme running now keeps the entry's title, so "Coming up at ..."
+    shows as the current programme.
+    """
+    current = {
+        "title": e["title"],
+        "description": e["description"] or "",
+        "category": e.get("game_name") or "",
+        "live": bool(e.get("live")),
+        "emit_live_tag": bool(e.get("emit_live_tag")),
+        "icon": e.get("program_icon_url") or "",
+        "scheduled": False,
+    }
+    start, end = _programme_window(e, now)
+    segments = [] if e.get("live") else [
+        (times, seg) for seg in (e.get("schedule") or []) if (times := _segment_times(seg))
+    ]
+    if not segments:
+        return [{**current, "start": start, "end": end}]
+
+    separator = e.get("separator", DESCRIPTION_SEPARATOR)
+    upcoming = e.get("upcoming")
+    offline_description = _join_description(
+        ["Status: Offline", f"Link: https://twitch.tv/{e['login']}", e.get("bio") or ""],
+        separator,
+    )
+    horizon = max(end, max(times[1] for times, _ in segments))
+    programmes: list[dict] = []
+    cursor = start
+    first = True
+
+    def gap(until: datetime, next_seg: dict | None) -> None:
+        nonlocal cursor, first
+        if until <= cursor:
+            return
+        if first:
+            programmes.append({**current, "start": cursor, "end": until})
+        else:
+            description = offline_description
+            if next_seg is not None:
+                description = _join_description(
+                    [description, f"Next stream: {_day_and_clock(_segment_times(next_seg)[0], now)} • "
+                                  f"{_segment_label(next_seg)}"],
+                    separator,
+                )
+            programmes.append({
+                **current, "title": "⚫ Offline", "description": description,
+                "category": "", "start": cursor, "end": until,
+            })
+        first = False
+        cursor = until
+
+    for (seg_start, seg_end), seg in segments:
+        if seg_end <= cursor:
+            continue
+        if first and upcoming is not None and seg == upcoming and seg_start <= now:
+            # Scheduled start already passed but the streamer is not live:
+            # the planned stream is the current programme with the entry title.
+            programmes.append({**current, "start": cursor, "end": seg_end, "scheduled": True})
+        else:
+            gap(seg_start, seg)
+            label = _segment_label(seg)
+            category = (seg.get("category") or "").strip()
+            description_parts = [
+                f"Status: Scheduled {_clock(seg_start)}–{_clock(seg_end)}",
+                f"Link: https://twitch.tv/{e['login']}",
+            ]
+            if (seg.get("title") or "").strip():
+                description_parts.append(f"Title: {seg['title'].strip()}")
+            if category:
+                description_parts.append(f"Category: {category}")
+            if e.get("bio"):
+                description_parts.append(f"Bio: {e['bio']}")
+            programmes.append({
+                **current,
+                "title": f"📅 {e['display_name']} • {label}",
+                "description": _join_description(description_parts, separator),
+                "category": category,
+                "start": max(cursor, seg_start),
+                "end": seg_end,
+                "scheduled": True,
+            })
+        first = False
+        cursor = seg_end
+    gap(horizon, None)
+    return programmes
+
+
+def _program_rows_for_entry(e: dict, epg, now: datetime) -> list:
     from apps.epg.models import ProgramData
 
-    started, end = _programme_window(e, now)
-    custom_properties = {
-        "twitch_login": e["login"],
-        "twitch_live": e["live"],
-        "twitch_xmltv_live_tag": bool(e.get("emit_live_tag")),
-        # Dispatcharr's XMLTV output writer emits <live /> from the standard
-        # custom-properties key named "live".  Keep the Twitcharr-specific
-        # key above for diagnostics, but also populate the key consumed by
-        # /output/epg so Emby/Jellyfin receive the flag.
-        "live": bool(e.get("emit_live_tag")),
-        "twitch_viewers": e["viewer_count"],
-        "twitch_display_name": e["display_name"],
-        "twitch_game_name": e["game_name"],
-        "twitch_stream_title": e.get("stream_title") or "",
-        "twitch_url": e.get("twitch_url") or f"https://twitch.tv/{e['login']}",
-    }
-    if e.get("program_icon_url"):
-        custom_properties["icon"] = e["program_icon_url"]
-
-    return ProgramData(
-        epg=epg,
-        tvg_id=channel_tvg_id(e["login"]),
-        start_time=started,
-        end_time=end,
-        title=e["title"],
-        sub_title="",
-        description=e["description"] or "",
-        custom_properties=custom_properties,
-    )
+    rows = []
+    for p in programmes_for_entry(e, now):
+        custom_properties = {
+            "twitch_login": e["login"],
+            "twitch_live": p["live"],
+            "twitch_xmltv_live_tag": p["emit_live_tag"],
+            # Dispatcharr's XMLTV output writer emits <live /> from the standard
+            # custom-properties key named "live".  Keep the Twitcharr-specific
+            # key above for diagnostics, but also populate the key consumed by
+            # /output/epg so Emby/Jellyfin receive the flag.
+            "live": p["emit_live_tag"],
+            "twitch_viewers": e["viewer_count"] if p["live"] else 0,
+            "twitch_display_name": e["display_name"],
+            "twitch_game_name": p["category"],
+            "twitch_stream_title": e.get("stream_title") or "",
+            "twitch_scheduled": p["scheduled"],
+            "twitch_url": e.get("twitch_url") or f"https://twitch.tv/{e['login']}",
+        }
+        if p["icon"]:
+            custom_properties["icon"] = p["icon"]
+        rows.append(ProgramData(
+            epg=epg,
+            tvg_id=channel_tvg_id(e["login"]),
+            start_time=p["start"],
+            end_time=p["end"],
+            title=p["title"],
+            sub_title="",
+            description=p["description"],
+            custom_properties=custom_properties,
+        ))
+    return rows
 
 
 @transaction.atomic
@@ -536,7 +715,7 @@ def upsert_db(entries: list[dict], data_dir: str, *, prune: bool = True) -> dict
         epg = epg_rows.get(channel_tvg_id(e["login"]))
         if not epg:
             continue
-        new_programs.append(_program_for_entry(e, epg, now))
+        new_programs.extend(_program_rows_for_entry(e, epg, now))
 
     if new_programs:
         ProgramData.objects.bulk_create(new_programs, batch_size=500)
@@ -644,9 +823,10 @@ def ensure_programs(entries: list[dict], data_dir: str) -> dict:
 
     now = djtz.now()
     rows = [
-        _program_for_entry(by_tvg[epg.tvg_id], epg, now)
+        row
         for epg in emptied
         if epg.tvg_id in by_tvg
+        for row in _program_rows_for_entry(by_tvg[epg.tvg_id], epg, now)
     ]
     if rows:
         ProgramData.objects.bulk_create(rows)

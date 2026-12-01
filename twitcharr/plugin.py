@@ -64,6 +64,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "starting_channel_number": 9000,
     "data_dir": "/app/data/plugins/twitcharr",
     "include_offline": True,
+    "show_schedule": True,
+    "upcoming_lead_minutes": 30,
     "live_indicator_mode": "xmltv",
     "description_separator": r"\n",
     "channel_logo_mode": "profile",
@@ -604,8 +606,40 @@ def _gather_entries(settings: dict, *, client=None):
         channel_logo_mode=_text_setting(
             settings, "channel_logo_mode", DEFAULT_SETTINGS["channel_logo_mode"], fallback_on_empty=True
         ),
+        schedules=_load_schedules(settings, client, logins),
+        upcoming_lead_minutes=_upcoming_lead_minutes(settings),
     )
     return client, logins, entries
+
+
+def _upcoming_lead_minutes(settings: dict) -> int:
+    return _int_setting(
+        settings, "upcoming_lead_minutes", DEFAULT_SETTINGS["upcoming_lead_minutes"], min_value=0, max_value=1440
+    )
+
+
+def _load_schedules(settings: dict, client, logins: list[str]) -> dict:
+    """Twitch stream schedules of the offline channels (cached, anonymous)."""
+    if not _bool_setting(settings, "show_schedule", True):
+        return {}
+    try:
+        from . import schedule
+
+        users = client.get_users(logins)
+        streams = client.get_streams(logins)
+        offline = {
+            login: users[login].id
+            for login in logins
+            if login in users and login not in streams and users[login].id
+        }
+        if not offline:
+            return {}
+        return schedule.load_schedules(offline, _data_dir(settings))
+    except Exception:
+        # The schedule is extra information: without it the guide falls
+        # back to plain "Offline" programmes.
+        logger.exception("Could not load Twitch stream schedules")
+        return {}
 
 
 def _programme_artwork(settings: dict) -> str:
@@ -1088,6 +1122,13 @@ def _validate_settings(settings: dict) -> dict:
     if indicator not in {"xmltv", "emoji", "both", "none"}:
         errors.append("Live indicator must be one of: xmltv, emoji, both, none.")
 
+    try:
+        lead = int(float(settings.get("upcoming_lead_minutes", 30)))
+    except (TypeError, ValueError):
+        lead = -1
+    if not 0 <= lead <= 1440:
+        errors.append("Coming up lead time must be between 0 and 1440 minutes.")
+
     logo_mode = _text_setting(settings, "channel_logo_mode", "profile", fallback_on_empty=True)
     if logo_mode not in {"profile", "category"}:
         errors.append("Channel logo must be either profile or category.")
@@ -1415,6 +1456,13 @@ def _guide_semantic_fingerprint(entries: list[dict]) -> str:
                 entry.get("icon_url_stable") or entry.get("icon_url")
             ),
             "programme_art": _stable_artwork_url(entry.get("program_icon_url")),
+            # A new or moved scheduled stream, and the switch to "Coming up",
+            # are visible guide changes.
+            "schedule": [
+                [seg.get("start"), seg.get("end"), seg.get("title"), seg.get("category")]
+                for seg in entry.get("schedule") or []
+            ],
+            "upcoming": [(entry.get("upcoming") or {}).get("start") or "", entry.get("upcoming_phase") or ""],
         })
     payload = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
