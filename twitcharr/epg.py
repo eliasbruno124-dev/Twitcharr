@@ -575,7 +575,7 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
     separator = e.get("separator", DESCRIPTION_SEPARATOR)
     upcoming = e.get("upcoming")
     offline_description = _join_description(
-        ["Status: Offline", f"Link: https://twitch.tv/{e['login']}", e.get("bio") or ""],
+        ["Status: Offline", f"Link: https://twitch.tv/{e['login']}", f"Bio: {e['bio']}" if e.get("bio") else ""],
         separator,
     )
     horizon = max(end, max(times[1] for times, _ in segments))
