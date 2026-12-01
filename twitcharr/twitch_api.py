@@ -45,6 +45,7 @@ query Twitcharr($login: String!) {
     displayName
     description
     profileImageURL(width: 300)
+    offlineImageURL
     stream {
       id
       title
@@ -116,6 +117,8 @@ class TwitchUser:
     display_name: str
     description: str = ""
     profile_image_url: str = ""
+    # The streamer's own 16:9 "channel is offline" picture, if they set one.
+    offline_image_url: str = ""
 
 
 @dataclass
@@ -231,6 +234,7 @@ class TwitchClient:
                     display_name=user.get("displayName") or normalized_login,
                     description=user.get("description") or "",
                     profile_image_url=user.get("profileImageURL") or "",
+                    offline_image_url=user.get("offlineImageURL") or "",
                 )
                 self._users[normalized_login] = twitch_user
 

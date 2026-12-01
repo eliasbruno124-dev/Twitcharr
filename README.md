@@ -54,6 +54,7 @@ change on Twitch's side can occasionally break a stream until it is fixed.
 | Ad-free playback | Plays through the ttv.lol proxies and switches to an embedded Twitch player when an ad comes through anyway. Remaining ads are filtered out by Streamlink; the picture pauses until the break is over and Twitcharr keeps the connection alive, also during a pre-roll before the first picture. |
 | ttv.lol | Checks for and installs the newest stable streamlink-ttvlol release after SHA-256 verification. |
 | Offline channels | **Show offline channels** is on by default so Emby/Jellyfin lineups stay stable. Turn it off for a live-only lineup. |
+| Stream schedule | The guide shows the public Twitch stream schedule of each channel for the next 7 days, also after a live programme. Shortly before a planned stream the guide says `⏰ Coming up at 19:00`; with **Show offline channels** off, the channel appears that early. See [Stream Schedule](#stream-schedule). |
 | Images | Uses stable Twitch channel avatars for channel logos and the game/category box art for programme images by default. A live preview frame of the stream and category logos are selectable. |
 | Media servers | With URL and API key set, triggers the Emby/Jellyfin `Refresh Guide` task when the guide visibly changes, keeps the tagged Twitch M3U tuner on the safe URL and uploads changed channel logos. See [Emby and Jellyfin](#emby-and-jellyfin). |
 
@@ -164,6 +165,9 @@ for example `gronkh, top:de,en:25`.
 | Starting channel number | `9000` | First number used for new Twitcharr Channels. Existing Twitcharr channel numbers are kept stable when possible. |
 | Maximum quality | `Automatic` | Automatic measures the internet connection once a day and picks the best quality it can carry, 60 fps included. `1080p`, `720p` or `480p` cap the quality, for example for a device on weak Wi-Fi; streams without that exact quality fall back to the next lower one. A quality chosen in an earlier version is converted automatically. |
 | Show offline channels | `true` | Offline configured channels stay in the lineup with offline guide data. Turn off to prune offline streamers during sync. |
+| Show stream schedule | `true` | Adds the public Twitch stream schedule to the guide for the next 7 days, for offline channels and after the live programme of live channels. Off: one live or `⚫ Offline` programme per channel as before. |
+| Coming up lead time (minutes) | `30` | How long before a scheduled stream the current programme says `⏰ Coming up at <time>`. With **Show offline channels** off, the channel is created this early and stays until the planned end or until the stream goes live. `0`: no advance notice, the channel appears at the planned start. Allowed: 0 to 1440. |
+| Time zone for guide texts | empty (automatic) | Clock times in guide titles and descriptions (`Coming up at 19:00`). Empty: Dispatcharr's time zone, otherwise the container's `TZ`; when both are plain UTC (common in Docker), the time zone the streamer planned the stream in. An IANA name such as `Europe/Berlin` overrides this; unknown names are reported as a settings error. Programme start and end times are always correct and not affected. |
 | Live indicator | `XMLTV <live /> tag` | Select the XMLTV tag, red-dot title prefix, both, or neither. |
 | Channel logo | `Twitch channel avatar` | Stable profile avatar by default; current game/category artwork remains optional. |
 | Programme artwork | `Current game/category artwork` | Box art of the game or category being streamed. `Live preview of the stream` shows a fresh frame of the stream instead, updated with every guide refresh. |
@@ -194,6 +198,7 @@ request. The scheduler checks every 30 seconds what is due:
 
 | Job | When |
 |---|---|
+| Twitch stream schedule | Read from the cache on every check. Each offline channel's calendar is downloaded again at most once an hour (after a failed download: 10 minutes), at most 8 seconds of downloads per check. The switch to `Coming up` and new or moved schedule entries count as visible guide changes. |
 | Twitch live check | Every 30 seconds (anonymous Twitch has no push). Skipped while the channel field is empty. |
 | Dispatcharr guide, Channels and Streams | Only when the check finds a visible change. Going live is applied at once; going offline must still hold about 30 seconds later, so short stream drops do not remove the channel. Without changes at most every 10 minutes (viewer counts, guide self-heal). |
 | Emby/Jellyfin `Refresh Guide` | Only if the guide visibly changed (live/offline, stream title, category, names or artwork) or channels were created or changed; changes within a minute are bundled into one refresh, a failed refresh is retried after 5 minutes. Otherwise once every 20 hours, before the 24-hour programmes would run out. Viewer counts alone do not trigger it. |
@@ -236,6 +241,44 @@ If `Show offline channels` is off and nobody in the configured lineup is live,
 Twitcharr prunes its managed Channels/Streams instead of creating a placeholder
 channel.
 
+With `Show stream schedule` on, an exception applies: a channel with a planned
+stream is added `Coming up lead time` minutes before the planned start and
+stays until the planned end, even if the streamer is late. Scheduled channels
+that are not live yet cannot be played; Dispatcharr answers with "no playable
+stream" until the stream starts.
+
+## Stream Schedule
+
+Many streamers publish a schedule on their Twitch channel page. Twitcharr reads
+it from Twitch's public schedule calendar
+(`https://api.twitch.tv/helix/schedule/icalendar?broadcaster_id=<id>`), which
+Twitch documents as needing no Client-ID and no sign-in. Weekly series,
+cancelled dates and moved single dates are taken into account; times keep their
+local clock time across daylight-saving changes.
+
+For a channel with a schedule the guide then shows, for the next 7 days:
+
+| Programme | Title | Details |
+|---|---|---|
+| Now, while live | the live programme as before | It ends at the planned end of the stream it belongs to (a plan that started, or starts within 60 minutes), otherwise at the next planned start; at least 30 more minutes. |
+| Now, more than the lead time before the next stream | `⚫ Offline` | `Next stream: tomorrow 19:00 • <title>` |
+| Now, within the lead time | `⏰ Coming up at 19:00 • <title>` | Status, next stream; image: the Twitcharr `UPCOMING` card |
+| Now, planned start passed but not live yet | `⏰ Scheduled since 19:00 • <title>` | Status, next stream |
+| Each planned stream | `📅 <streamer> • <title>` | Planned time, title, category (also as XMLTV `<category>`); image: the streamer's offline picture |
+| Between planned streams | `⚫ Offline` | Next stream |
+
+`<title>` is the stream title from the schedule, or its category when the title
+is empty. Planned streams and the `Coming up` programme carry the XMLTV `<new />`
+flag, so Emby and Jellyfin show their own badge next to them, like the LIVE
+badge of live programmes. Text and colour of that badge come from the media
+server and cannot be set by Twitcharr; the time stays in the title. Clock times in titles and descriptions are chosen automatically:
+Dispatcharr's time zone, otherwise the container's `TZ`. Many Docker setups run
+in plain UTC; then Twitcharr uses the time zone the streamer planned the stream
+in, which Twitch includes in the schedule. **Time zone for guide texts**
+overrides all of this. The guide's own start and end times are written in UTC as usual and are
+shown by Emby/Jellyfin in the viewer's time zone. Channels without a schedule look
+exactly as before.
+
 ## Guide And Images
 
 Twitcharr writes guide data where Dispatcharr and TV clients expect it:
@@ -246,7 +289,8 @@ Twitcharr writes guide data where Dispatcharr and TV clients expect it:
 - programme icons from Twitch category artwork by default, or the live stream preview as an option
 - programme titles with streamer, category, and viewer count for live streams
 - standards-based XMLTV `<live />` markers by default
-- offline programme title `⚫ Offline` with Twitch profile artwork for offline streamers
+- offline programme title `⚫ Offline`; its image is the streamer's own offline picture from Twitch (the 16:9 image Twitch shows on an offline channel page) when they set one, otherwise the profile image. The channel logo stays the profile image.
+- planned streams from the public Twitch schedule and `⏰ Coming up at <time>` shortly before them (see [Stream Schedule](#stream-schedule))
 
 ## Troubleshooting
 

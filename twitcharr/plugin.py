@@ -34,6 +34,7 @@ GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RAW_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main"
 DONATE_URL = "https://paypal.me/eliasbruno123"
 OFFLINE_ARTWORK_URL = f"{GITHUB_RAW_URL}/twitcharr/assets/offline.png"
+UPCOMING_ARTWORK_URL = f"{GITHUB_RAW_URL}/twitcharr/assets/upcoming.png"
 # Fallback chains per maximum quality. 60 fps variants first: some streamers
 # only offer HD at 60 fps. Lower variants follow so a stream without the
 # exact variant still starts; "best" is the last resort for streams that only
@@ -64,6 +65,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "starting_channel_number": 9000,
     "data_dir": "/app/data/plugins/twitcharr",
     "include_offline": True,
+    "show_schedule": True,
+    "upcoming_lead_minutes": 30,
+    "time_zone": "",
     "live_indicator_mode": "xmltv",
     "description_separator": r"\n",
     "channel_logo_mode": "profile",
@@ -423,6 +427,12 @@ def _offline_icon_url(settings: dict, *, cache_bust: int | None = None) -> str:
     return f"{OFFLINE_ARTWORK_URL}?v={version}"
 
 
+def _upcoming_program_icon_url() -> str:
+    """Fixed artwork for "Coming up" programmes; changes only with a new version."""
+    version = str(_MANIFEST.get("version") or "").strip() or "1"
+    return f"{UPCOMING_ARTWORK_URL}?v={version}"
+
+
 def _offline_program_icon_url(settings: dict, *, cache_bust: int | None = None) -> str:
     version = str(_MANIFEST.get("version") or "").strip() or int(time.time())
     return f"{OFFLINE_ARTWORK_URL}?v={version}"
@@ -581,6 +591,7 @@ def _gather_entries(settings: dict, *, client=None):
     # Changing image URLs make Emby/Jellyfin download every image again. Box
     # art and avatars have their own URL per image, so a daily value is enough
     # to pick up replaced images; the live preview frame changes constantly.
+    epg.set_local_time_zone(_text_setting(settings, "time_zone"))
     now = int(time.time())
     cache_bust = now if _programme_artwork(settings) == "live" else now - now % 86400
     entries = epg.build_entries(
@@ -604,8 +615,38 @@ def _gather_entries(settings: dict, *, client=None):
         channel_logo_mode=_text_setting(
             settings, "channel_logo_mode", DEFAULT_SETTINGS["channel_logo_mode"], fallback_on_empty=True
         ),
+        schedules=_load_schedules(settings, client, logins),
+        upcoming_lead_minutes=_upcoming_lead_minutes(settings),
+        upcoming_program_icon_url=_upcoming_program_icon_url(),
     )
     return client, logins, entries
+
+
+def _upcoming_lead_minutes(settings: dict) -> int:
+    return _int_setting(
+        settings, "upcoming_lead_minutes", DEFAULT_SETTINGS["upcoming_lead_minutes"], min_value=0, max_value=1440
+    )
+
+
+def _load_schedules(settings: dict, client, logins: list[str]) -> dict:
+    """Twitch stream schedules of the offline channels (cached, anonymous)."""
+    if not _bool_setting(settings, "show_schedule", True):
+        return {}
+    try:
+        from . import schedule
+
+        users = client.get_users(logins)
+        # Live channels too: their guide continues with the plan after the
+        # live programme.
+        channels = {login: users[login].id for login in logins if login in users and users[login].id}
+        if not channels:
+            return {}
+        return schedule.load_schedules(channels, _data_dir(settings))
+    except Exception:
+        # The schedule is extra information: without it the guide falls
+        # back to plain "Offline" programmes.
+        logger.exception("Could not load Twitch stream schedules")
+        return {}
 
 
 def _programme_artwork(settings: dict) -> str:
@@ -1088,6 +1129,20 @@ def _validate_settings(settings: dict) -> dict:
     if indicator not in {"xmltv", "emoji", "both", "none"}:
         errors.append("Live indicator must be one of: xmltv, emoji, both, none.")
 
+    try:
+        lead = int(float(settings.get("upcoming_lead_minutes", 30)))
+    except (TypeError, ValueError):
+        lead = -1
+    if not 0 <= lead <= 1440:
+        errors.append("Coming up lead time must be between 0 and 1440 minutes.")
+
+    time_zone = _text_setting(settings, "time_zone")
+    if time_zone:
+        from . import epg
+
+        if epg.resolve_time_zone(time_zone) is None:
+            errors.append(f"Time zone '{time_zone}' is unknown. Use a name like Europe/Berlin, or leave it empty.")
+
     logo_mode = _text_setting(settings, "channel_logo_mode", "profile", fallback_on_empty=True)
     if logo_mode not in {"profile", "category"}:
         errors.append("Channel logo must be either profile or category.")
@@ -1415,6 +1470,13 @@ def _guide_semantic_fingerprint(entries: list[dict]) -> str:
                 entry.get("icon_url_stable") or entry.get("icon_url")
             ),
             "programme_art": _stable_artwork_url(entry.get("program_icon_url")),
+            # A new or moved scheduled stream, and the switch to "Coming up",
+            # are visible guide changes.
+            "schedule": [
+                [seg.get("start"), seg.get("end"), seg.get("title"), seg.get("category")]
+                for seg in entry.get("schedule") or []
+            ],
+            "upcoming": [(entry.get("upcoming") or {}).get("start") or "", entry.get("upcoming_phase") or ""],
         })
     payload = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
