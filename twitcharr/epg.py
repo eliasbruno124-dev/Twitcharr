@@ -54,6 +54,11 @@ SCHEDULED_BADGE = "new"
 LIVE_MATCHES_PLAN_MINUTES = 60
 # The live programme always reaches at least this far into the future.
 LIVE_MIN_REMAINING_MINUTES = 30
+# A planned stream that started without the channel going live keeps the
+# channel in the lineup ("Scheduled since ...") only this long. After that the
+# streamer is either not coming or already ended early, and a hidden offline
+# channel must not linger until the planned end.
+UPCOMING_LATE_GRACE_MINUTES = 60
 _WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 
@@ -180,16 +185,19 @@ def _segment_times(segment: dict) -> tuple[datetime, datetime] | None:
 def upcoming_segment(segments: list[dict], now: datetime, lead_minutes: int) -> dict | None:
     """The scheduled stream that is about to start (or should be running).
 
-    A segment counts from `lead_minutes` before its start until its planned
-    end, so a late streamer still shows as expected.
+    A segment counts from `lead_minutes` before its start until
+    UPCOMING_LATE_GRACE_MINUTES after it (at most its planned end), so a
+    late streamer still shows as expected, but a channel that streamed and
+    ended before the planned end does not stay in the lineup.
     """
     lead = timedelta(minutes=max(0, int(lead_minutes or 0)))
+    grace = timedelta(minutes=UPCOMING_LATE_GRACE_MINUTES)
     for segment in segments or []:
         times = _segment_times(segment)
         if times is None:
             continue
         start, end = times
-        if start - lead <= now < end:
+        if start - lead <= now < min(end, start + grace):
             return segment
     return None
 
@@ -578,9 +586,9 @@ def _xmltv_time(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y%m%d%H%M%S +0000")
 
 
-def write_xmltv(entries: list[dict], path: str) -> tuple[int, int]:
+def write_xmltv(entries: list[dict], path: str, *, now: datetime | None = None) -> tuple[int, int]:
     """Write an XMLTV document. Returns (channel_count, programme_count)."""
-    now = datetime.now(timezone.utc)
+    now = now or datetime.now(timezone.utc)
     tv = ET.Element("tv", {
         "generator-info-name": "Twitcharr",
         "generator-info-url": "https://github.com/eliasbruno124-dev/Twitcharr",
@@ -682,6 +690,7 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
         "badge": "",
     }
     start, end = _programme_window(e, now)
+    window_end = end
     segments = [
         (times, seg) for seg in (e.get("schedule") or []) if (times := _segment_times(seg))
     ]
@@ -706,7 +715,9 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
         ["Status: Offline", f"Link: https://twitch.tv/{e['login']}", f"Bio: {e['bio']}" if e.get("bio") else ""],
         separator,
     )
-    horizon = max(end, max(times[1] for times, _ in segments))
+    # The guide always reaches the usual 24 h ahead, also after a live
+    # programme that ends with its planned stream.
+    horizon = max(end, window_end, max(times[1] for times, _ in segments))
     programmes: list[dict] = []
     cursor = start
     first = True
@@ -743,6 +754,11 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
 
     for (seg_start, seg_end), seg in segments:
         if seg_end <= cursor:
+            continue
+        if not e.get("live") and seg_start <= now and seg != upcoming:
+            # Started without the channel being live, and past the late
+            # grace (or the stream already ended early): the channel is
+            # offline now, not "planned now".
             continue
         if first and upcoming is not None and seg == upcoming and seg_start <= now:
             # Scheduled start already passed but the streamer is not live:
