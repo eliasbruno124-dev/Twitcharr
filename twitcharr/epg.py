@@ -690,6 +690,7 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
         "badge": "",
     }
     start, end = _programme_window(e, now)
+    window_end = end
     segments = [
         (times, seg) for seg in (e.get("schedule") or []) if (times := _segment_times(seg))
     ]
@@ -714,7 +715,9 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
         ["Status: Offline", f"Link: https://twitch.tv/{e['login']}", f"Bio: {e['bio']}" if e.get("bio") else ""],
         separator,
     )
-    horizon = max(end, max(times[1] for times, _ in segments))
+    # The guide always reaches the usual 24 h ahead, also after a live
+    # programme that ends with its planned stream.
+    horizon = max(end, window_end, max(times[1] for times, _ in segments))
     programmes: list[dict] = []
     cursor = start
     first = True
@@ -751,6 +754,11 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
 
     for (seg_start, seg_end), seg in segments:
         if seg_end <= cursor:
+            continue
+        if not e.get("live") and seg_start <= now and seg != upcoming:
+            # Started without the channel being live, and past the late
+            # grace (or the stream already ended early): the channel is
+            # offline now, not "planned now".
             continue
         if first and upcoming is not None and seg == upcoming and seg_start <= now:
             # Scheduled start already passed but the streamer is not live:
