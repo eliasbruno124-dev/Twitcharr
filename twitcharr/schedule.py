@@ -341,6 +341,9 @@ def download_icalendar(broadcaster_id: str, *, session: requests.Session | None 
         return ""
     if resp.status_code != 200:
         raise RuntimeError(f"Twitch schedule request failed ({resp.status_code})")
+    # Twitch sends "text/calendar" without a charset, so requests would
+    # decode as ISO-8859-1 and garble emoji titles. iCalendar is UTF-8.
+    resp.encoding = "utf-8"
     text = resp.text or ""
     if len(text) > MAX_CALENDAR_BYTES:
         raise RuntimeError("Twitch schedule too large")
