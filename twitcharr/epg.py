@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -82,8 +83,24 @@ def _dispatcharr_zone_name() -> str:
     return ""
 
 
+# Guide texts ask for the zone many times per build; Dispatcharr's setting is
+# read at most once a minute per process.
+_SERVER_ZONE_TTL_SECONDS = 60
+_server_zone_cache: tuple[float, object] | None = None
+
+
 def _server_zone():
     """The configured zone of Dispatcharr/the container, None when it is UTC."""
+    global _server_zone_cache
+    now = time.monotonic()
+    if _server_zone_cache is not None and now - _server_zone_cache[0] < _SERVER_ZONE_TTL_SECONDS:
+        return _server_zone_cache[1]
+    zone = _lookup_server_zone()
+    _server_zone_cache = (now, zone)
+    return zone
+
+
+def _lookup_server_zone():
     name = _dispatcharr_zone_name()
     if name and name not in _UTC_NAMES:
         zone = resolve_time_zone(name)
