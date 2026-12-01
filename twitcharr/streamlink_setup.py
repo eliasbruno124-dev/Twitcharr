@@ -80,8 +80,10 @@ def build_streamlink_config_lines(
     Twitcharr always writes the stable profile (``fast_startup=False``,
     ``low_latency=False``): measured on 2026-11-24, it delivers the first
     megabyte in ~1.7 s versus ~6.5 s for the aggressive live-edge-1 profile,
-    because it starts with three finished segments instead of waiting for new
-    ones, and it rides out short stalls. The parameters remain for callers.
+    because it starts with finished segments instead of waiting for new ones,
+    and it rides out short stalls. Since 1.3.9 it starts ten segments back
+    (``hls-live-edge=10``) so a media server's start buffer fills at once.
+    The parameters remain for callers.
     """
     base_http_timeout = "5" if fast_startup else "10"
     base_segment_timeout = "4" if fast_startup else "6"
@@ -109,6 +111,12 @@ def build_streamlink_config_lines(
         "retry-streams=1",
         "retry-max=2",
     ]
+    if not low_latency:
+        # Start ten finished segments behind live. The media server gets about
+        # 20 s of video at once and can fill its start buffer right away instead
+        # of waiting for it in real time (measured 2026-12-01 with Emby: cold
+        # start 5.5-8 s instead of 14 s). Costs about 14 s extra delay to live.
+        lines.append("hls-live-edge=10")
     if fast_startup:
         lines.extend([
             "hls-playlist-reload-attempts=2",
