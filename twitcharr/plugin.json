@@ -88,7 +88,7 @@
       "label": "Show stream schedule",
       "type": "boolean",
       "default": true,
-      "description": "Adds the public Twitch stream schedule of offline channels to the guide for the next 7 days: title, category and time of each planned stream. Read anonymously from Twitch's public schedule calendar and checked again at most once an hour per channel."
+      "description": "Adds the public Twitch stream schedule to the guide for the next 7 days: title, category and time of each planned stream, also after a live programme. Read anonymously from Twitch's public schedule calendar and checked again at most once an hour per channel."
     },
     {
       "id": "upcoming_lead_minutes",

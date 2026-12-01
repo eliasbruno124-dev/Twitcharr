@@ -45,6 +45,15 @@ LIVE_PREVIEW_URL = "https://static-cdn.jtvnw.net/previews-ttv/live_user_{login}-
 # Tests set this to a fixed zone.
 LOCAL_TZ = None
 DEFAULT_UPCOMING_LEAD_MINUTES = 30
+# XMLTV flag that marks planned streams and "Coming up" programmes, so TV
+# clients show a badge next to them like the LIVE badge of live programmes.
+# Emby/Jellyfin draw these badges themselves; text and colour are theirs.
+SCHEDULED_BADGE = "new"
+# A live stream that started up to this long before a planned stream counts
+# as that planned stream; its live programme then ends at the planned end.
+LIVE_MATCHES_PLAN_MINUTES = 60
+# The live programme always reaches at least this far into the future.
+LIVE_MIN_REMAINING_MINUTES = 30
 _WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 
@@ -394,8 +403,8 @@ def build_entries(
         segments = [
             seg.as_dict() if hasattr(seg, "as_dict") else dict(seg)
             for seg in (schedules or {}).get(login, [])
-        ] if not live else []
-        upcoming = upcoming_segment(segments, now, upcoming_lead_minutes)
+        ]
+        upcoming = None if live else upcoming_segment(segments, now, upcoming_lead_minutes)
         upcoming_times = _segment_times(upcoming) if upcoming else None
         if not live and not include_offline and upcoming is None:
             continue
@@ -596,6 +605,8 @@ def write_xmltv(entries: list[dict], path: str) -> tuple[int, int]:
                 ET.SubElement(prog, "category", {"lang": "en"}).text = "Live"
             if p["emit_live_tag"]:
                 ET.SubElement(prog, "live")
+            if p.get("badge"):
+                ET.SubElement(prog, p["badge"])
             if e.get("twitch_url"):
                 ET.SubElement(prog, "url").text = e["twitch_url"]
             if p["icon"]:
@@ -642,11 +653,14 @@ def _programme_window(e: dict, now: datetime) -> tuple[datetime, datetime]:
 def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
     """All guide programmes of one channel, in time order, without gaps.
 
-    Live channels and offline channels without a schedule get one programme,
-    as before. An offline channel with a Twitch schedule gets one programme
-    per scheduled stream (next 7 days) and "Offline" programmes in between.
-    The programme running now keeps the entry's title, so "Coming up at ..."
-    shows as the current programme.
+    Channels without a schedule get one programme, as before. With a Twitch
+    schedule, every planned stream of the next 7 days becomes a programme,
+    with "Offline" programmes in between. The programme running now keeps the
+    entry's title, so "Coming up at ..." or the live title shows first.
+
+    A live programme ends at the planned end of the stream it belongs to (a
+    plan that started, or starts within LIVE_MATCHES_PLAN_MINUTES), otherwise
+    at the next planned start, and lasts at least LIVE_MIN_REMAINING_MINUTES.
     """
     current = {
         "title": e["title"],
@@ -656,13 +670,26 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
         "emit_live_tag": bool(e.get("emit_live_tag")),
         "icon": e.get("program_icon_url") or "",
         "scheduled": False,
+        "badge": "",
     }
     start, end = _programme_window(e, now)
-    segments = [] if e.get("live") else [
+    segments = [
         (times, seg) for seg in (e.get("schedule") or []) if (times := _segment_times(seg))
     ]
     if not segments:
         return [{**current, "start": start, "end": end}]
+    if e.get("live"):
+        floor = now + timedelta(minutes=LIVE_MIN_REMAINING_MINUTES)
+        match_until = now + timedelta(minutes=LIVE_MATCHES_PLAN_MINUTES)
+        matched = next(
+            (times for times, _ in segments if times[0] <= match_until and times[1] > now), None
+        )
+        if matched:
+            live_end = matched[1]
+        else:
+            later = [times[0] for times, _ in segments if times[0] > now]
+            live_end = min(end, later[0]) if later else end
+        end = max(live_end, floor)
 
     separator = e.get("separator", DESCRIPTION_SEPARATOR)
     upcoming = e.get("upcoming")
@@ -674,13 +701,20 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
     programmes: list[dict] = []
     cursor = start
     first = True
+    if e.get("live"):
+        programmes.append({**current, "start": start, "end": end})
+        cursor = end
+        first = False
 
     def gap(until: datetime, next_seg: dict | None) -> None:
         nonlocal cursor, first
         if until <= cursor:
             return
         if first:
-            programmes.append({**current, "start": cursor, "end": until})
+            # The current programme before a planned stream: "Coming up" gets
+            # the badge, plain "Offline" does not.
+            badge = SCHEDULED_BADGE if e.get("upcoming") else ""
+            programmes.append({**current, "start": cursor, "end": until, "badge": badge})
         else:
             description = offline_description
             if next_seg is not None:
@@ -692,6 +726,8 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
             programmes.append({
                 **current, "title": "⚫ Offline", "description": description,
                 "category": "", "start": cursor, "end": until,
+                "live": False, "emit_live_tag": False, "badge": "",
+                "icon": e.get("profile_image_url") or current["icon"],
             })
         first = False
         cursor = until
@@ -702,7 +738,9 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
         if first and upcoming is not None and seg == upcoming and seg_start <= now:
             # Scheduled start already passed but the streamer is not live:
             # the planned stream is the current programme with the entry title.
-            programmes.append({**current, "start": cursor, "end": seg_end, "scheduled": True})
+            programmes.append({
+                **current, "start": cursor, "end": seg_end, "scheduled": True, "badge": SCHEDULED_BADGE,
+            })
         else:
             gap(seg_start, seg)
             label = _segment_label(seg)
@@ -719,12 +757,16 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
                 description_parts.append(f"Bio: {e['bio']}")
             programmes.append({
                 **current,
+                "live": False,
+                "emit_live_tag": False,
+                "icon": e.get("profile_image_url") or current["icon"],
                 "title": f"📅 {e['display_name']} • {label}",
                 "description": _join_description(description_parts, separator),
                 "category": category,
                 "start": max(cursor, seg_start),
                 "end": seg_end,
                 "scheduled": True,
+                "badge": SCHEDULED_BADGE,
             })
         first = False
         cursor = seg_end
@@ -751,8 +793,13 @@ def _program_rows_for_entry(e: dict, epg, now: datetime) -> list:
             "twitch_game_name": p["category"],
             "twitch_stream_title": e.get("stream_title") or "",
             "twitch_scheduled": p["scheduled"],
+            "twitch_badge": p.get("badge") or "",
             "twitch_url": e.get("twitch_url") or f"https://twitch.tv/{e['login']}",
         }
+        if p.get("badge"):
+            # Same convention as "live": Dispatcharr's /output/epg reads the
+            # flag from the custom-properties key of the same name.
+            custom_properties[p["badge"]] = True
         if p["icon"]:
             custom_properties["icon"] = p["icon"]
         rows.append(ProgramData(

@@ -628,15 +628,12 @@ def _load_schedules(settings: dict, client, logins: list[str]) -> dict:
         from . import schedule
 
         users = client.get_users(logins)
-        streams = client.get_streams(logins)
-        offline = {
-            login: users[login].id
-            for login in logins
-            if login in users and login not in streams and users[login].id
-        }
-        if not offline:
+        # Live channels too: their guide continues with the plan after the
+        # live programme.
+        channels = {login: users[login].id for login in logins if login in users and users[login].id}
+        if not channels:
             return {}
-        return schedule.load_schedules(offline, _data_dir(settings))
+        return schedule.load_schedules(channels, _data_dir(settings))
     except Exception:
         # The schedule is extra information: without it the guide falls
         # back to plain "Offline" programmes.

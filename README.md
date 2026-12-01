@@ -54,7 +54,7 @@ change on Twitch's side can occasionally break a stream until it is fixed.
 | Ad-free playback | Plays through the ttv.lol proxies and switches to an embedded Twitch player when an ad comes through anyway. Remaining ads are filtered out by Streamlink; the picture pauses until the break is over and Twitcharr keeps the connection alive, also during a pre-roll before the first picture. |
 | ttv.lol | Checks for and installs the newest stable streamlink-ttvlol release after SHA-256 verification. |
 | Offline channels | **Show offline channels** is on by default so Emby/Jellyfin lineups stay stable. Turn it off for a live-only lineup. |
-| Stream schedule | Offline channels show their public Twitch stream schedule in the guide for the next 7 days. Shortly before a planned stream the guide says `⏰ Coming up at 19:00`; with **Show offline channels** off, the channel appears that early. See [Stream Schedule](#stream-schedule). |
+| Stream schedule | The guide shows the public Twitch stream schedule of each channel for the next 7 days, also after a live programme. Shortly before a planned stream the guide says `⏰ Coming up at 19:00`; with **Show offline channels** off, the channel appears that early. See [Stream Schedule](#stream-schedule). |
 | Images | Uses stable Twitch channel avatars for channel logos and the game/category box art for programme images by default. A live preview frame of the stream and category logos are selectable. |
 | Media servers | With URL and API key set, triggers the Emby/Jellyfin `Refresh Guide` task when the guide visibly changes, keeps the tagged Twitch M3U tuner on the safe URL and uploads changed channel logos. See [Emby and Jellyfin](#emby-and-jellyfin). |
 
@@ -165,7 +165,7 @@ for example `gronkh, top:de,en:25`.
 | Starting channel number | `9000` | First number used for new Twitcharr Channels. Existing Twitcharr channel numbers are kept stable when possible. |
 | Maximum quality | `Automatic` | Automatic measures the internet connection once a day and picks the best quality it can carry, 60 fps included. `1080p`, `720p` or `480p` cap the quality, for example for a device on weak Wi-Fi; streams without that exact quality fall back to the next lower one. A quality chosen in an earlier version is converted automatically. |
 | Show offline channels | `true` | Offline configured channels stay in the lineup with offline guide data. Turn off to prune offline streamers during sync. |
-| Show stream schedule | `true` | Adds the public Twitch stream schedule of offline channels to the guide for the next 7 days. Off: offline channels get one `⚫ Offline` programme as before. |
+| Show stream schedule | `true` | Adds the public Twitch stream schedule to the guide for the next 7 days, for offline channels and after the live programme of live channels. Off: one live or `⚫ Offline` programme per channel as before. |
 | Coming up lead time (minutes) | `30` | How long before a scheduled stream the current programme says `⏰ Coming up at <time>`. With **Show offline channels** off, the channel is created this early and stays until the planned end or until the stream goes live. `0`: no advance notice, the channel appears at the planned start. Allowed: 0 to 1440. |
 | Time zone for guide texts | empty (automatic) | Clock times in guide titles and descriptions (`Coming up at 19:00`). Empty: Dispatcharr's time zone, otherwise the container's `TZ`; when both are plain UTC (common in Docker), the time zone the streamer planned the stream in. An IANA name such as `Europe/Berlin` overrides this; unknown names are reported as a settings error. Programme start and end times are always correct and not affected. |
 | Live indicator | `XMLTV <live /> tag` | Select the XMLTV tag, red-dot title prefix, both, or neither. |
@@ -198,7 +198,7 @@ request. The scheduler checks every 30 seconds what is due:
 
 | Job | When |
 |---|---|
-| Twitch stream schedule | Read from the cache on every check. Each offline channel's calendar is downloaded again at most once an hour (after a failed download: 10 minutes), at most 8 seconds of downloads per check. Live channels are not asked. The switch to `Coming up` and new or moved schedule entries count as visible guide changes. |
+| Twitch stream schedule | Read from the cache on every check. Each offline channel's calendar is downloaded again at most once an hour (after a failed download: 10 minutes), at most 8 seconds of downloads per check. The switch to `Coming up` and new or moved schedule entries count as visible guide changes. |
 | Twitch live check | Every 30 seconds (anonymous Twitch has no push). Skipped while the channel field is empty. |
 | Dispatcharr guide, Channels and Streams | Only when the check finds a visible change. Going live is applied at once; going offline must still hold about 30 seconds later, so short stream drops do not remove the channel. Without changes at most every 10 minutes (viewer counts, guide self-heal). |
 | Emby/Jellyfin `Refresh Guide` | Only if the guide visibly changed (live/offline, stream title, category, names or artwork) or channels were created or changed; changes within a minute are bundled into one refresh, a failed refresh is retried after 5 minutes. Otherwise once every 20 hours, before the 24-hour programmes would run out. Viewer counts alone do not trigger it. |
@@ -256,10 +256,11 @@ Twitch documents as needing no Client-ID and no sign-in. Weekly series,
 cancelled dates and moved single dates are taken into account; times keep their
 local clock time across daylight-saving changes.
 
-For an offline channel the guide then shows, for the next 7 days:
+For a channel with a schedule the guide then shows, for the next 7 days:
 
 | Programme | Title | Details |
 |---|---|---|
+| Now, while live | the live programme as before | It ends at the planned end of the stream it belongs to (a plan that started, or starts within 60 minutes), otherwise at the next planned start; at least 30 more minutes. |
 | Now, more than the lead time before the next stream | `⚫ Offline` | `Next stream: tomorrow 19:00 • <title>` |
 | Now, within the lead time | `⏰ Coming up at 19:00 • <title>` | Status, next stream |
 | Now, planned start passed but not live yet | `⏰ Scheduled since 19:00 • <title>` | Status, next stream |
@@ -267,14 +268,16 @@ For an offline channel the guide then shows, for the next 7 days:
 | Between planned streams | `⚫ Offline` | Next stream |
 
 `<title>` is the stream title from the schedule, or its category when the title
-is empty. Clock times in titles and descriptions are chosen automatically:
+is empty. Planned streams and the `Coming up` programme carry the XMLTV `<new />`
+flag, so Emby and Jellyfin show their own badge next to them, like the LIVE
+badge of live programmes. Text and colour of that badge come from the media
+server and cannot be set by Twitcharr; the time stays in the title. Clock times in titles and descriptions are chosen automatically:
 Dispatcharr's time zone, otherwise the container's `TZ`. Many Docker setups run
 in plain UTC; then Twitcharr uses the time zone the streamer planned the stream
 in, which Twitch includes in the schedule. **Time zone for guide texts**
 overrides all of this. The guide's own start and end times are written in UTC as usual and are
-shown by Emby/Jellyfin in the viewer's time zone. As soon as the streamer is
-live, the channel shows the live programme as before; the schedule is not
-shown for live channels. Channels without a schedule look exactly as before.
+shown by Emby/Jellyfin in the viewer's time zone. Channels without a schedule look
+exactly as before.
 
 ## Guide And Images
 
