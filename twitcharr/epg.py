@@ -54,6 +54,11 @@ SCHEDULED_BADGE = "new"
 LIVE_MATCHES_PLAN_MINUTES = 60
 # The live programme always reaches at least this far into the future.
 LIVE_MIN_REMAINING_MINUTES = 30
+# A planned stream that started without the channel going live keeps the
+# channel in the lineup ("Scheduled since ...") only this long. After that the
+# streamer is either not coming or already ended early, and a hidden offline
+# channel must not linger until the planned end.
+UPCOMING_LATE_GRACE_MINUTES = 60
 _WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 
@@ -180,16 +185,19 @@ def _segment_times(segment: dict) -> tuple[datetime, datetime] | None:
 def upcoming_segment(segments: list[dict], now: datetime, lead_minutes: int) -> dict | None:
     """The scheduled stream that is about to start (or should be running).
 
-    A segment counts from `lead_minutes` before its start until its planned
-    end, so a late streamer still shows as expected.
+    A segment counts from `lead_minutes` before its start until
+    UPCOMING_LATE_GRACE_MINUTES after it (at most its planned end), so a
+    late streamer still shows as expected, but a channel that streamed and
+    ended before the planned end does not stay in the lineup.
     """
     lead = timedelta(minutes=max(0, int(lead_minutes or 0)))
+    grace = timedelta(minutes=UPCOMING_LATE_GRACE_MINUTES)
     for segment in segments or []:
         times = _segment_times(segment)
         if times is None:
             continue
         start, end = times
-        if start - lead <= now < end:
+        if start - lead <= now < min(end, start + grace):
             return segment
     return None
 
@@ -578,9 +586,9 @@ def _xmltv_time(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y%m%d%H%M%S +0000")
 
 
-def write_xmltv(entries: list[dict], path: str) -> tuple[int, int]:
+def write_xmltv(entries: list[dict], path: str, *, now: datetime | None = None) -> tuple[int, int]:
     """Write an XMLTV document. Returns (channel_count, programme_count)."""
-    now = datetime.now(timezone.utc)
+    now = now or datetime.now(timezone.utc)
     tv = ET.Element("tv", {
         "generator-info-name": "Twitcharr",
         "generator-info-url": "https://github.com/eliasbruno124-dev/Twitcharr",

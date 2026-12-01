@@ -167,7 +167,7 @@ for example `gronkh, top:de,en:25`.
 | Maximum quality | `Automatic` | Automatic measures the internet connection once a day and picks the best quality it can carry, 60 fps included. `1080p`, `720p` or `480p` cap the quality, for example for a device on weak Wi-Fi; streams without that exact quality fall back to the next lower one. A quality chosen in an earlier version is converted automatically. |
 | Show offline channels | `true` | Offline configured channels stay in the lineup with offline guide data. Turn off to prune offline streamers during sync. |
 | Show stream schedule | `true` | Adds the public Twitch stream schedule to the guide for the next 7 days, for offline channels and after the live programme of live channels. Off: one live or `⚫ Offline` programme per channel as before. |
-| Coming up lead time (minutes) | `30` | How long before a scheduled stream the current programme says `⏰ Coming up at <time>`. With **Show offline channels** off, the channel is created this early and stays until the planned end or until the stream goes live. `0`: no advance notice, the channel appears at the planned start. Allowed: 0 to 1440. |
+| Coming up lead time (minutes) | `30` | How long before a scheduled stream the current programme says `⏰ Coming up at <time>`. With **Show offline channels** off, the channel is created this early and stays until the stream goes live, at most one hour past the planned start (or the planned end, if earlier). `0`: no advance notice, the channel appears at the planned start. Allowed: 0 to 1440. |
 | Time zone for guide texts | empty (automatic) | Clock times in guide titles and descriptions (`Coming up at 19:00`). Empty: Dispatcharr's time zone, otherwise the container's `TZ`; when both are plain UTC (common in Docker), the time zone the streamer planned the stream in. An IANA name such as `Europe/Berlin` overrides this; unknown names are reported as a settings error. Programme start and end times are always correct and not affected. |
 | Live indicator | `XMLTV <live /> tag` | Select the XMLTV tag, red-dot title prefix, both, or neither. |
 | Channel logo | `Twitch channel avatar` | Stable profile avatar by default; current game/category artwork remains optional. |
@@ -244,7 +244,9 @@ channel.
 
 With `Show stream schedule` on, an exception applies: a channel with a planned
 stream is added `Coming up lead time` minutes before the planned start and
-stays until the planned end, even if the streamer is late. Scheduled channels
+stays for up to one hour past the planned start (at most until the planned end),
+so a late streamer still shows up. A channel whose stream ended before the
+planned end disappears as usual once it is offline. Scheduled channels
 that are not live yet cannot be played; Dispatcharr answers with "no playable
 stream" until the stream starts.
 
@@ -264,7 +266,7 @@ For a channel with a schedule the guide then shows, for the next 7 days:
 | Now, while live | the live programme as before | It ends at the planned end of the stream it belongs to (a plan that started, or starts within 60 minutes), otherwise at the next planned start; at least 30 more minutes. |
 | Now, more than the lead time before the next stream | `⚫ Offline` | `Next stream: tomorrow 19:00 • <title>` |
 | Now, within the lead time | `⏰ Coming up at 19:00 • <title>` | Status, next stream; image: the Twitcharr `UPCOMING` card |
-| Now, planned start passed but not live yet | `⏰ Scheduled since 19:00 • <title>` | Status, next stream |
+| Now, planned start passed less than an hour ago, not live yet | `⏰ Scheduled since 19:00 • <title>` | Status, next stream |
 | Each planned stream | `📅 <streamer> • <title>` | Planned time, title, category (also as XMLTV `<category>`); image: the streamer's offline picture |
 | Between planned streams | `⚫ Offline` | Next stream |
 
