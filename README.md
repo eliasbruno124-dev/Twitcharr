@@ -52,6 +52,7 @@ change on Twitch's side can occasionally break a stream until it is fixed.
 | Dispatcharr objects | Creates and updates Twitcharr-owned Channels, Streams, a Channel Group, an EPG source, one StreamProfile, and an Emby-safe OutputProfile. |
 | Guide data | Writes Dispatcharr `EPGData` / `ProgramData` rows and `<data_dir>/twitch.xmltv`. |
 | Ad-free playback | Plays through the ttv.lol proxies and switches to an embedded Twitch player when an ad comes through anyway. Remaining ads are filtered out by Streamlink; the picture pauses until the break is over and Twitcharr keeps the connection alive, also during a pre-roll before the first picture. |
+| Fast start | Streamlink starts ten finished segments behind live, so the media server gets about 20 s of video at once and fills its start buffer right away (measured with Emby: cold start 5.5-8 s instead of 14 s). The picture runs about 14 s further behind Twitch than with Streamlink's default. |
 | ttv.lol | Checks for and installs the newest stable streamlink-ttvlol release after SHA-256 verification. |
 | Offline channels | **Show offline channels** is on by default so Emby/Jellyfin lineups stay stable. Turn it off for a live-only lineup. |
 | Stream schedule | The guide shows the public Twitch stream schedule of each channel for the next 7 days, also after a live programme. Shortly before a planned stream the guide says `⏰ Coming up at 19:00`; with **Show offline channels** off, the channel appears that early. See [Stream Schedule](#stream-schedule). |
