@@ -167,6 +167,7 @@ for example `gronkh, top:de,en:25`.
 | Show offline channels | `true` | Offline configured channels stay in the lineup with offline guide data. Turn off to prune offline streamers during sync. |
 | Show stream schedule | `true` | Adds the public Twitch stream schedule of offline channels to the guide for the next 7 days. Off: offline channels get one `⚫ Offline` programme as before. |
 | Coming up lead time (minutes) | `30` | How long before a scheduled stream the current programme says `⏰ Coming up at <time>`. With **Show offline channels** off, the channel is created this early and stays until the planned end or until the stream goes live. `0`: no advance notice, the channel appears at the planned start. Allowed: 0 to 1440. |
+| Time zone for guide texts | empty | IANA name such as `Europe/Berlin` for clock times in guide titles and descriptions (`Coming up at 19:00`). Empty uses the server's time zone, which is often UTC in Docker. Unknown names are reported as a settings error. Programme start and end times are always correct and not affected. |
 | Live indicator | `XMLTV <live /> tag` | Select the XMLTV tag, red-dot title prefix, both, or neither. |
 | Channel logo | `Twitch channel avatar` | Stable profile avatar by default; current game/category artwork remains optional. |
 | Programme artwork | `Current game/category artwork` | Box art of the game or category being streamed. `Live preview of the stream` shows a fresh frame of the stream instead, updated with every guide refresh. |
@@ -266,9 +267,10 @@ For an offline channel the guide then shows, for the next 7 days:
 | Between planned streams | `⚫ Offline` | Next stream |
 
 `<title>` is the stream title from the schedule, or its category when the title
-is empty. Times in titles and descriptions use the server's time zone (the
-Dispatcharr container's `TZ`), so set `TZ` there if the times are off by some
-hours. The guide's own start and end times are written in UTC as usual and are
+is empty. Times in titles and descriptions use **Time zone for guide texts**,
+or the server's time zone (the Dispatcharr container's `TZ`) when that setting
+is empty. Docker containers often run in UTC, so set it if the times are off by
+some hours. The guide's own start and end times are written in UTC as usual and are
 shown by Emby/Jellyfin in the viewer's time zone. As soon as the streamer is
 live, the channel shows the live programme as before; the schedule is not
 shown for live channels. Channels without a schedule look exactly as before.

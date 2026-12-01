@@ -47,6 +47,25 @@ DEFAULT_UPCOMING_LEAD_MINUTES = 30
 _WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 
+def resolve_time_zone(name: str | None):
+    """ZoneInfo for an IANA name like 'Europe/Berlin'; None for empty or unknown."""
+    name = (name or "").strip()
+    if not name:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(name)
+    except Exception:
+        return None
+
+
+def set_local_time_zone(name: str | None) -> None:
+    """Use this zone for times in guide texts; empty means the server's zone."""
+    global LOCAL_TZ
+    LOCAL_TZ = resolve_time_zone(name)
+
+
 def _local(dt: datetime) -> datetime:
     return dt.astimezone(LOCAL_TZ) if LOCAL_TZ is not None else dt.astimezone()
 

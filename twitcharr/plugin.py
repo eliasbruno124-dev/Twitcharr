@@ -66,6 +66,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "include_offline": True,
     "show_schedule": True,
     "upcoming_lead_minutes": 30,
+    "time_zone": "",
     "live_indicator_mode": "xmltv",
     "description_separator": r"\n",
     "channel_logo_mode": "profile",
@@ -583,6 +584,7 @@ def _gather_entries(settings: dict, *, client=None):
     # Changing image URLs make Emby/Jellyfin download every image again. Box
     # art and avatars have their own URL per image, so a daily value is enough
     # to pick up replaced images; the live preview frame changes constantly.
+    epg.set_local_time_zone(_text_setting(settings, "time_zone"))
     now = int(time.time())
     cache_bust = now if _programme_artwork(settings) == "live" else now - now % 86400
     entries = epg.build_entries(
@@ -1128,6 +1130,13 @@ def _validate_settings(settings: dict) -> dict:
         lead = -1
     if not 0 <= lead <= 1440:
         errors.append("Coming up lead time must be between 0 and 1440 minutes.")
+
+    time_zone = _text_setting(settings, "time_zone")
+    if time_zone:
+        from . import epg
+
+        if epg.resolve_time_zone(time_zone) is None:
+            errors.append(f"Time zone '{time_zone}' is unknown. Use a name like Europe/Berlin, or leave it empty.")
 
     logo_mode = _text_setting(settings, "channel_logo_mode", "profile", fallback_on_empty=True)
     if logo_mode not in {"profile", "category"}:

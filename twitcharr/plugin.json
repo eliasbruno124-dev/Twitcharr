@@ -98,6 +98,14 @@
       "description": "How long before a scheduled stream the guide shows 'Coming up at <time>'. With 'Show offline channels' off, the channel also appears this early and stays until the planned end. 0 shows the channel only from the planned start."
     },
     {
+      "id": "time_zone",
+      "label": "Time zone for guide texts",
+      "type": "string",
+      "default": "",
+      "placeholder": "Europe/Berlin",
+      "description": "Time zone for clock times written into guide titles and descriptions, such as 'Coming up at 19:00'. Empty uses the server's time zone; Docker containers often run in UTC. Programme start and end times are not affected."
+    },
+    {
       "id": "live_indicator_mode",
       "label": "Live indicator",
       "type": "select",
