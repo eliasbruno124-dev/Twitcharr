@@ -262,9 +262,9 @@ For a channel with a schedule the guide then shows, for the next 7 days:
 |---|---|---|
 | Now, while live | the live programme as before | It ends at the planned end of the stream it belongs to (a plan that started, or starts within 60 minutes), otherwise at the next planned start; at least 30 more minutes. |
 | Now, more than the lead time before the next stream | `⚫ Offline` | `Next stream: tomorrow 19:00 • <title>` |
-| Now, within the lead time | `⏰ Coming up at 19:00 • <title>` | Status, next stream |
+| Now, within the lead time | `⏰ Coming up at 19:00 • <title>` | Status, next stream; image: the Twitcharr `UPCOMING` card |
 | Now, planned start passed but not live yet | `⏰ Scheduled since 19:00 • <title>` | Status, next stream |
-| Each planned stream | `📅 <streamer> • <title>` | Planned time, title, category (also as XMLTV `<category>`) |
+| Each planned stream | `📅 <streamer> • <title>` | Planned time, title, category (also as XMLTV `<category>`); image: the streamer's offline picture |
 | Between planned streams | `⚫ Offline` | Next stream |
 
 `<title>` is the stream title from the schedule, or its category when the title

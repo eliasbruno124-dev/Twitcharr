@@ -352,6 +352,7 @@ def build_entries(
     channel_logo_mode: str = "profile",
     schedules: dict | None = None,
     upcoming_lead_minutes: int = DEFAULT_UPCOMING_LEAD_MINUTES,
+    upcoming_program_icon_url: str = "",
     now: datetime | None = None,
 ) -> list[dict]:
     """Returns a list of dicts, one per channel.
@@ -499,6 +500,10 @@ def build_entries(
                 "Status: Offline",
                 f"Link: https://twitch.tv/{login}",
             ]
+            if upcoming_times and upcoming_program_icon_url:
+                # One fixed "UPCOMING" card for every channel about to stream;
+                # time and details are in the guide text.
+                program_icon_url = upcoming_program_icon_url
             if upcoming_times:
                 start_local = _clock(upcoming_times[0], upcoming.get("time_zone"))
                 if upcoming_times[0] > now:

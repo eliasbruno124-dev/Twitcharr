@@ -34,6 +34,7 @@ GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RAW_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main"
 DONATE_URL = "https://paypal.me/eliasbruno123"
 OFFLINE_ARTWORK_URL = f"{GITHUB_RAW_URL}/twitcharr/assets/offline.png"
+UPCOMING_ARTWORK_URL = f"{GITHUB_RAW_URL}/twitcharr/assets/upcoming.png"
 # Fallback chains per maximum quality. 60 fps variants first: some streamers
 # only offer HD at 60 fps. Lower variants follow so a stream without the
 # exact variant still starts; "best" is the last resort for streams that only
@@ -426,6 +427,12 @@ def _offline_icon_url(settings: dict, *, cache_bust: int | None = None) -> str:
     return f"{OFFLINE_ARTWORK_URL}?v={version}"
 
 
+def _upcoming_program_icon_url() -> str:
+    """Fixed artwork for "Coming up" programmes; changes only with a new version."""
+    version = str(_MANIFEST.get("version") or "").strip() or "1"
+    return f"{UPCOMING_ARTWORK_URL}?v={version}"
+
+
 def _offline_program_icon_url(settings: dict, *, cache_bust: int | None = None) -> str:
     version = str(_MANIFEST.get("version") or "").strip() or int(time.time())
     return f"{OFFLINE_ARTWORK_URL}?v={version}"
@@ -610,6 +617,7 @@ def _gather_entries(settings: dict, *, client=None):
         ),
         schedules=_load_schedules(settings, client, logins),
         upcoming_lead_minutes=_upcoming_lead_minutes(settings),
+        upcoming_program_icon_url=_upcoming_program_icon_url(),
     )
     return client, logins, entries
 
