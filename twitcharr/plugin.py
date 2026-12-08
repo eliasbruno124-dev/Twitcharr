@@ -35,13 +35,13 @@ GITHUB_RAW_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main"
 DONATE_URL = "https://paypal.me/eliasbruno123"
 OFFLINE_ARTWORK_URL = f"{GITHUB_RAW_URL}/twitcharr/assets/offline.png"
 UPCOMING_ARTWORK_URL = f"{GITHUB_RAW_URL}/twitcharr/assets/upcoming.png"
-# Fallback chains per maximum quality. 60 fps variants first: some streamers
-# only offer HD at 60 fps. Lower variants follow so a stream without the
-# exact variant still starts; "best" is the last resort for streams that only
-# offer their source quality.
+# Fallback chains per maximum quality. High frame rates first: some streamers
+# only offer HD at 60 fps, streams from 50 Hz regions at 50 fps (1080p50).
+# Lower variants follow so a stream without the exact variant still starts;
+# "best" is the last resort for streams that only offer their source quality.
 MAX_QUALITY_CHAINS = {
-    "1080p": "1080p60,1080p,1080p30,720p60,720p,720p30,480p30,480p,360p30,360p,160p30,160p,best",
-    "720p": "720p60,720p,720p30,480p30,480p,360p30,360p,160p30,160p,best",
+    "1080p": "1080p60,1080p50,1080p,1080p30,720p60,720p50,720p,720p30,480p30,480p,360p30,360p,160p30,160p,best",
+    "720p": "720p60,720p50,720p,720p30,480p30,480p,360p30,360p,160p30,160p,best",
     "480p": "480p30,480p,360p30,360p,160p30,160p,best",
 }
 BANDWIDTH_RECHECK_SECONDS = 24 * 3600
