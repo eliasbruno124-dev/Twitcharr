@@ -1402,6 +1402,64 @@ def _save_schedule_state(settings: dict, state: dict) -> None:
 
 
 _LOCK_FDS: dict[str, int] = {}
+_LOCK_PATHS: set[str] = set()
+_LOCK_BUSY_WARN_SECONDS = 10 * 60
+_LOCK_BUSY_WARNED: dict[str, float] = {}
+
+
+def _drop_inherited_job_locks() -> None:
+    """Close job-lock fds a forked child inherited from its parent.
+
+    flock() belongs to the open file description, which fork() shares with
+    the child. Celery's autoscaler forks pool processes from the worker
+    whose scheduler thread may hold a job lock at that moment; the child
+    has no scheduler thread, never releases the lock, and kept the live
+    check blocked for as long as it lived. The /proc scan also catches an
+    fd opened by another thread just before the fork but not yet recorded.
+    """
+    fds = set(_LOCK_FDS.values())
+    _LOCK_FDS.clear()
+    _LOCK_BUSY_WARNED.clear()
+    if _LOCK_PATHS:
+        try:
+            for name in os.listdir("/proc/self/fd"):
+                try:
+                    if os.readlink(f"/proc/self/fd/{name}") in _LOCK_PATHS:
+                        fds.add(int(name))
+                except (OSError, ValueError):
+                    continue
+        except OSError:
+            pass
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_drop_inherited_job_locks)
+
+
+def _warn_if_job_lock_stuck(path: str, fd: int) -> None:
+    """Log when another process has held a job lock for too long."""
+    try:
+        holder = os.pread(fd, 64, 0).decode(errors="replace").split()
+        pid, since = holder[0], int(holder[1])
+    except (OSError, IndexError, ValueError):
+        return
+    now = time.time()
+    held = now - since
+    if held < _LOCK_BUSY_WARN_SECONDS:
+        return
+    if now - _LOCK_BUSY_WARNED.get(path, 0) < _LOCK_BUSY_WARN_SECONDS:
+        return
+    _LOCK_BUSY_WARNED[path] = now
+    logger.warning(
+        "Twitcharr job lock %s has been held by process %s for %d min; "
+        "the job is skipped until it is released",
+        os.path.basename(path), pid, int(held // 60),
+    )
 
 
 def _job_lock(settings: dict, name: str, ttl_seconds: int = 3600) -> str:
@@ -1410,19 +1468,23 @@ def _job_lock(settings: dict, name: str, ttl_seconds: int = 3600) -> str:
     flock() on a file in the data directory: the kernel releases it when the
     holding process ends, so a lock left by a crash or container restart can
     never block the job (the old create-exclusive lock file survived those
-    and blocked until its TTL; taking over a stale one was racy).
+    and blocked until its TTL; taking over a stale one was racy). A forked
+    child drops inherited locks (`_drop_inherited_job_locks`).
     `ttl_seconds` is kept for callers; a hung holder is ended by Dispatcharr.
     """
     os.makedirs(_data_dir(settings), exist_ok=True)
     path = os.path.join(_data_dir(settings), f".{name}.lock")
     if path in _LOCK_FDS:
         return ""  # already held by this process
+    _LOCK_PATHS.add(os.path.realpath(path))
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        _warn_if_job_lock_stuck(path, fd)
         os.close(fd)
         return ""
+    _LOCK_BUSY_WARNED.pop(path, None)
     os.ftruncate(fd, 0)
     os.write(fd, f"{os.getpid()} {int(time.time())}\n".encode())
     _LOCK_FDS[path] = fd
