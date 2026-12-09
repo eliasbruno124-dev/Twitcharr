@@ -281,6 +281,154 @@ def _auto_quality(arguments: list[str], data_dir: str, measure=None) -> list[str
     return [*arguments[:-1], chain]
 
 
+def _hls_splice_module():
+    try:
+        from . import hls_splice  # imported as part of the plugin package (tests)
+    except ImportError:
+        import hls_splice  # run as a script: it sits next to this file, sys.path[0]
+    return hls_splice
+
+
+class _ThreadAlive:
+    """Lets the pump treat the splicer thread like a running source process."""
+
+    def __init__(self, thread: threading.Thread):
+        self.thread = thread
+
+    def poll(self):
+        return None if self.thread.is_alive() else 0
+
+
+def _run_spliced(arguments: list[str], *, streamlink: str, ffmpeg: str, login: str,
+                 config_path: str, data_dir: str, registry) -> int:
+    """Play a Twitch channel through the HLS splicer (see hls_splice.py).
+
+    One muxer runs for the whole stream. The splicer writes the segments of
+    the current source into it and switches sources at segment boundaries
+    when ads show up, so the muxer never restarts.
+    """
+    stopped = threading.Event()
+    reader_gone = threading.Event()
+    started = threading.Event()
+    received_signal = [0]
+    old_handlers = {}
+    result = [1]
+
+    def stop(signum, _frame):
+        received_signal[0] = signum
+        stopped.set()
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        old_handlers[signum] = signal.signal(signum, stop)
+    mux = None
+    splicer = None
+    close_stdin = None
+    readers: list[threading.Thread] = []
+    try:
+        mux = subprocess.Popen(mux_command(ffmpeg), stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        mux_in = mux.stdin.fileno()
+        stdin_lock = threading.Lock()
+        stdin_open = [True]
+
+        def write(data: bytes) -> None:
+            # The lock keeps a late write off a closed (and maybe reused) descriptor.
+            with stdin_lock:
+                if not stdin_open[0] or stopped.is_set():
+                    return
+                try:
+                    _write_all(mux_in, data)
+                except OSError:
+                    stopped.set()
+
+        def close_stdin() -> None:
+            with stdin_lock:
+                if stdin_open[0]:
+                    stdin_open[0] = False
+                    try:
+                        mux.stdin.close()  # EOF lets the muxer flush and finish
+                    except OSError:
+                        pass
+
+        def on_variant(name: str) -> None:
+            if registry is not None:
+                try:
+                    # Lets the next measurement count this stream's real bitrate.
+                    registry.register_running(data_dir, os.getpid(), login, name)
+                except Exception:
+                    pass
+
+        splicer = _hls_splice_module().Splicer(
+            streamlink=streamlink, config_path=config_path, login=login, chain=arguments[-1],
+            options=arguments[:-2], write=write, stopped=stopped, data_dir=data_dir,
+            on_variant=on_variant,
+        )
+
+        def play() -> None:
+            try:
+                result[0] = splicer.run()
+            except Exception as exc:
+                print(f"Twitcharr: stream reader stopped unexpectedly ({type(exc).__name__}: {exc})",
+                      file=sys.stderr, flush=True)
+                result[0] = 1
+            finally:
+                close_stdin()
+
+        worker = threading.Thread(target=play, daemon=True)
+        current = {"switching": threading.Event(), "source": _ThreadAlive(worker), "mux": mux,
+                   "fd": mux.stdout.fileno(), "got_data": False}
+        reader = threading.Thread(target=_relay_errors, args=(mux.stderr, "mux"), daemon=True)
+        reader.start()
+        readers.append(reader)
+        pump = threading.Thread(target=_pump, args=(current, sys.stdout.fileno(), stopped, reader_gone, started),
+                                daemon=True)
+        worker.start()
+        pump.start()
+        readers.append(pump)
+        while not stopped.is_set():
+            if mux.poll() is not None:
+                break
+            if not worker.is_alive():
+                try:
+                    mux.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    print("Twitcharr mux did not finish after the stream ended.", file=sys.stderr)
+                    return 1
+                break
+            stopped.wait(0.1)
+        current["final"] = True
+        if received_signal[0]:
+            return 128 + received_signal[0]
+        if reader_gone.is_set():
+            return EXIT_READER_GONE
+        if mux.poll() is not None and mux.returncode and worker.is_alive():
+            code = mux.returncode
+            return code if code >= 0 else 128 - code
+        return result[0]
+    except OSError:
+        print("Twitcharr could not start its media pipeline.", file=sys.stderr)
+        return 1
+    finally:
+        stopped.set()
+        if splicer is not None:
+            splicer.stop_resolves()
+        if close_stdin is not None:
+            close_stdin()
+        if mux is not None:
+            _stop_children([mux])
+        for reader in readers:
+            reader.join(timeout=1.0)
+        if mux is not None:
+            for stream in (mux.stdout, mux.stderr):
+                try:
+                    if stream:
+                        stream.close()
+                except OSError:
+                    pass
+        for signum, handler in old_handlers.items():
+            signal.signal(signum, handler)
+
+
 def run(arguments: list[str], *, streamlink: str | None = None,
         ffmpeg: str | None = None) -> int:
     streamlink = streamlink or shutil.which("streamlink")
@@ -314,6 +462,13 @@ def run(arguments: list[str], *, streamlink: str | None = None,
             registry.register_running(data_dir, os.getpid(), login)
         except Exception:
             registry = None
+    if login and config_path and len(arguments) >= 2 and "://" in arguments[-2]:
+        try:
+            return _run_spliced(arguments, streamlink=streamlink, ffmpeg=ffmpeg, login=login,
+                                config_path=config_path, data_dir=data_dir, registry=registry)
+        finally:
+            if registry is not None:
+                registry.unregister_running(data_dir, os.getpid())
 
     def stop(signum, _frame):
         received_signal[0] = signum

@@ -1,6 +1,6 @@
 {
   "name": "Twitcharr",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "description": "A polished Twitch Live TV lineup for Dispatcharr. Add channels or discovery rules, then sync channels, streams and XMLTV guide data using anonymous Twitch metadata only. No OAuth, Client ID, Client Secret or Twitch sign-in required.",
   "author": "eliasbruno124",
   "maintainers": ["eliasbruno124-dev"],
@@ -152,7 +152,7 @@
       "label": "Ad blocker",
       "type": "boolean",
       "default": true,
-      "description": "Plays through the ad-free ttv.lol proxies (server list fetched and tested automatically). If an ad comes through anyway, Twitcharr switches to a new session as an embedded Twitch player, for which Twitch plays far fewer ads. Ads that still come through are filtered out; the picture pauses briefly instead."
+      "description": "Plays through the ad-free ttv.lol proxies (server list fetched and tested automatically). If an ad comes through anyway, Twitcharr switches to another proxy that has the stream without the ad and continues at exactly the same point, without a jump or a change of resolution; only if no proxy is ad-free, it tries the embedded Twitch player. It keeps searching until a source has picture."
     },
     {
       "id": "media_server_url",
