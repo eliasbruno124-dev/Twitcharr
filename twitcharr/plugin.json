@@ -1,6 +1,6 @@
 {
   "name": "Twitcharr",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "A polished Twitch Live TV lineup for Dispatcharr. Add channels or discovery rules, then sync channels, streams and XMLTV guide data using anonymous Twitch metadata only. No OAuth, Client ID, Client Secret or Twitch sign-in required.",
   "author": "eliasbruno124",
   "maintainers": ["eliasbruno124-dev"],
@@ -74,7 +74,7 @@
         {"value": "720p", "label": "720p"},
         {"value": "480p", "label": "480p"}
       ],
-      "description": "Automatic measures your internet connection once a day and picks the best quality it can carry, 50 and 60 fps included. A fixed maximum helps when a device on weak Wi-Fi stutters. Streams without that exact quality fall back to the next lower one."
+      "description": "Automatic measures your internet connection for up to 2 seconds before each stream starts and plays the best quality it can carry, 50 and 60 fps included; the stream keeps it. A fixed maximum helps when a device on weak Wi-Fi stutters. Streams without that exact quality fall back to the next lower one."
     },
     {
       "id": "include_offline",
@@ -216,7 +216,7 @@
     {
       "id": "measure_bandwidth",
       "label": "Measure bandwidth",
-      "description": "Measures available bandwidth, saves the Mbps value and updates the adaptive Streamlink profile.",
+      "description": "Measures the connection for at most 2 seconds, saves the Mbps value and updates the automatic Streamlink quality.",
       "button_label": "Measure bandwidth",
       "button_variant": "outline",
       "button_color": "blue"

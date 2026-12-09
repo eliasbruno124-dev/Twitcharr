@@ -164,7 +164,7 @@ for example `gronkh, top:de,en:25`.
 | Per-channel name templates | empty | Optional `login = template` lines such as `handofblood = TTV \| {name}`. These replace the global prefix/suffix only for that login. |
 | Channel profiles | empty | Comma-separated Dispatcharr channel profile names applied to every Twitcharr-managed channel. `*` selects all profiles. |
 | Starting channel number | `9000` | First number used for new Twitcharr Channels. Existing Twitcharr channel numbers are kept stable when possible. |
-| Maximum quality | `Automatic` | Automatic measures the internet connection once a day and picks the best quality it can carry, 50 and 60 fps included. `1080p`, `720p` or `480p` cap the quality, for example for a device on weak Wi-Fi; streams without that exact quality fall back to the next lower one. A quality chosen in an earlier version is converted automatically. |
+| Maximum quality | `Automatic` | Automatic measures the internet connection right before each stream starts (at most 2 seconds) and plays the best quality it can carry, 50 and 60 fps included; the stream keeps that quality. Streams already playing are taken into account. See [Automatic quality](#automatic-quality). `1080p`, `720p` or `480p` cap the quality, for example for a device on weak Wi-Fi; streams without that exact quality fall back to the next lower one. A quality chosen in an earlier version is converted automatically. |
 | Show offline channels | `true` | Offline configured channels stay in the lineup with offline guide data. Turn off to prune offline streamers during sync. |
 | Offline programmes in the guide | `true` | Fills offline time with `⚫ Offline`, `⏰ Coming up` and `⏰ Scheduled since` programmes. Off: offline channels stay in the lineup, but their offline time is empty in the guide, so Jellyfin and Emby list only live channels under "On Now". Live programmes and planned streams that have not started yet stay. |
 | Show stream schedule | `true` | Adds the public Twitch stream schedule to the guide for the next 7 days, for offline channels and after the live programme of live channels. Off: one live or `⚫ Offline` programme per channel as before. |
@@ -186,7 +186,7 @@ for example `gronkh, top:de,en:25`.
 | Refresh guide | Resolves Twitch inputs, writes XMLTV plus Dispatcharr EPG rows, opportunistically checks ttv.lol freshness, and refreshes Emby/Jellyfin if configured. |
 | Sync channels | Writes guide data, creates or updates Channels/Streams, links Channels to fresh EPG rows, prunes stale Twitcharr-owned Channels/Streams, refreshes Emby/Jellyfin if configured, then repeats the EPG link/programme repair pass after refresh tasks settle. |
 | Full refresh | Runs ttv.lol update check, resolves Twitch inputs once, syncs Channels/Streams, writes guide data, and refreshes Emby/Jellyfin if configured. |
-| Measure bandwidth | Downloads a small Cloudflare speed-test payload, saves the measured Mbps value, recalculates automatic quality, and updates the StreamProfile and media-server OutputProfile. Runs by itself once a day when Maximum quality is Automatic. |
+| Measure bandwidth | Measures the internet connection for at most 2 seconds with a Cloudflare speed-test download, adds the bandwidth of Twitch streams playing at that moment and saves the result. With Maximum quality Automatic every stream start measures by itself anyway; the saved value is the fallback when that measurement fails. Also updates the StreamProfile and media-server OutputProfile. |
 | Test proxies | Tests all ttv.lol proxies (built-in and from the project list) and reports reachability, HTTP status, latency and the order currently used. |
 | Refresh Emby / Jellyfin | Updates the tagged Twitch M3U tuner URL, triggers the server's `Refresh Guide` task, warms the image cache and uploads all changed channel logos. |
 | Update ttv.lol | Checks GitHub and installs or verifies the newest stable streamlink-ttvlol release, rejecting any SHA-256 mismatch. |
@@ -208,7 +208,29 @@ request. The scheduler checks every 30 seconds what is due:
 | Emby/Jellyfin channel logos | After a refresh, only for logos that changed. A full check after every guide refresh the scheduler triggered, because the media server may recreate channel items then. Failed or unmatched logos are retried every 30 minutes. |
 | ttv.lol proxy ranking | Every 10 minutes while the ad blocker is on. |
 | ttv.lol update check | Once a day after midnight, server time. |
-| Bandwidth measurement | Once a day while **Maximum quality** is `Automatic`, postponed while a Twitch channel is playing. Running streams keep their quality. |
+| Bandwidth measurement | Once after installation while **Maximum quality** is `Automatic`. After that each stream start measures for itself (see [Automatic quality](#automatic-quality)). |
+
+## Automatic quality
+
+With **Maximum quality** set to `Automatic`, Twitcharr measures the internet
+connection of the Dispatcharr server right before each Twitch stream starts:
+
+1. It downloads a Cloudflare speed-test file for at most 2 seconds, connection
+   set-up included, also on a slow or stalled line. This makes the start up to
+   2 seconds longer.
+2. It plays the highest quality whose bitrate plus a 50 % safety margin fits
+   into what it measured. Streams that are already playing hold their part of
+   the line, so a second stream gets what is left.
+3. The stream keeps that quality until it ends. Streamlink plays one quality
+   per stream and cannot switch while playing; switching by restarting would
+   interrupt the picture for a few seconds.
+
+If the measurement fails, the stream gets an equal share of the last measured
+capacity. The measurement sees the line as it is at that moment: while other
+traffic on the server (for example a large download) uses the line, it
+measures less and the stream keeps the lower quality until it is restarted. The measurement covers the internet line of the server only. The
+connection from Emby or Jellyfin to the playback device is the media server's
+business (its own bitrate limit per device or user).
 
 ## Emby and Jellyfin
 
