@@ -203,6 +203,23 @@ def _stop_children(children: list[subprocess.Popen], grace: float = 3.0) -> None
             child.wait(timeout=2)
 
 
+def _stop_pipeline(children: list[subprocess.Popen], mux: subprocess.Popen, got_data: bool,
+                   grace: float = 2.0) -> None:
+    """Stop a pipeline for a switch.
+
+    A muxer that has not delivered anything yet is still probing its empty
+    input; terminated, it reports "Invalid data found when processing input",
+    which Dispatcharr logs as an error although the switch works. It holds no
+    data worth flushing, so it is killed silently.
+    """
+    if not got_data and mux.poll() is None:
+        try:
+            mux.kill()
+        except ProcessLookupError:
+            pass
+    _stop_children(children, grace=grace)
+
+
 def _config_path(arguments: list[str]) -> str:
     path = ""
     for i, arg in enumerate(arguments):
@@ -364,11 +381,12 @@ def run(arguments: list[str], *, streamlink: str | None = None,
             if can_switch and not switched and ad_seen.is_set() and not direct.is_set():
                 switched = True
                 stage = "mid-roll" if started.is_set() else "pre-roll"
-                print(f"Twitcharr: {stage} ad through ttv.lol, switching to the Twitch embed player",
+                # "stream" makes Dispatcharr log this line as INFO, not DEBUG.
+                print(f"Twitcharr: {stage} ad through ttv.lol, switching the stream to the Twitch embed player",
                       file=sys.stderr, flush=True)
                 current["switching"].set()
                 try:
-                    _stop_children([source, current["mux"]], grace=2.0)
+                    _stop_pipeline([source, current["mux"]], current["mux"], bool(current.get("got_data")))
                     if stopped.is_set():
                         break
                     start_pipeline(embed=True)
@@ -382,10 +400,11 @@ def run(arguments: list[str], *, streamlink: str | None = None,
                     # example Twitch wanting a client-integrity token): go back
                     # to ttv.lol once and let Streamlink filter the ad there.
                     fell_back = True
-                    print("Twitcharr: embed player session failed, back to ttv.lol", file=sys.stderr, flush=True)
+                    print("Twitcharr: embed player session failed, back to the ttv.lol stream",
+                          file=sys.stderr, flush=True)
                     current["switching"].set()
                     try:
-                        _stop_children([current["mux"]], grace=2.0)
+                        _stop_pipeline([current["mux"]], current["mux"], False)
                         if stopped.is_set():
                             break
                         start_pipeline(embed=False)
