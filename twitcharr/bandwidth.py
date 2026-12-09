@@ -21,11 +21,11 @@ actual on-the-wire bitrate jitters, so we apply a configurable safety margin
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import time
 from dataclasses import dataclass
-
-import requests
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,21 @@ SPEEDTEST_URL_TEMPLATE = "https://speed.cloudflare.com/__down?bytes={bytes}"
 DEFAULT_PAYLOAD_BYTES = 8_000_000  # fast enough for plugin action timeouts
 DEFAULT_TIMEOUT_S = 8
 DEFAULT_PROBES = 2  # take the *minimum* throughput across N back-to-back probes
+# The measurement when a channel goes live: one download that ends after at
+# most this many seconds in total (connection set-up included), also on a bad
+# line. A payload that finishes early still gives the right rate.
+GO_LIVE_MAX_SECONDS = 2.0
+GO_LIVE_PAYLOAD_BYTES = 25_000_000
+GO_LIVE_WARMUP_BYTES = 256 * 1024
+
+# Files in the data directory shared with streamlink_runner.py (same container).
+# AUTO_QUALITY_FILENAME holds the measured line capacity while Maximum quality
+# is Automatic; without it the runner plays the chain from the StreamProfile.
+AUTO_QUALITY_FILENAME = "auto_quality.json"
+# One small file per running Twitcharr stream (PID, login, variant).
+RUNNING_DIRNAME = "running"
+# Assumed bitrate of a running stream whose variant is not known yet.
+UNKNOWN_VARIANT_MBPS = 3.0
 
 
 # (label, approx upstream bitrate Mbps) — Twitch's published live encoder
@@ -82,6 +97,8 @@ def _single_probe(payload_bytes: int, timeout: int) -> tuple[int, float]:
     Skips the first ~512 KB so TCP slow-start doesn't bias the reading
     downwards — sustained throughput is what matters for streaming.
     """
+    import requests
+
     url = SPEEDTEST_URL_TEMPLATE.format(bytes=int(payload_bytes))
     headers = {"User-Agent": "Twitcharr-BandwidthProbe", "Accept": "*/*"}
 
@@ -155,6 +172,78 @@ def measure_bandwidth_mbps(
     )
 
 
+def measure_bandwidth_quick(
+    *,
+    max_seconds: float = GO_LIVE_MAX_SECONDS,
+    payload_bytes: int = GO_LIVE_PAYLOAD_BYTES,
+    warmup_bytes: int = GO_LIVE_WARMUP_BYTES,
+    _download=None,
+) -> BandwidthResult:
+    """One download, cut off after `max_seconds` wall time whatever happens.
+
+    The download runs in a daemon thread; the caller waits at most
+    `max_seconds` and computes the rate from what arrived by then. A stalled
+    connection can therefore not stretch the measurement. Raises when too
+    little arrived for a reading.
+    """
+    import threading
+
+    limit = max(0.2, float(max_seconds))
+    progress = {"bytes": 0, "measured": 0, "t0": None, "error": None, "done": False}
+    stop = threading.Event()
+    lock = threading.Lock()
+
+    def on_chunk(size: int) -> bool:
+        now = time.monotonic()
+        with lock:
+            progress["bytes"] += size
+            if progress["t0"] is None:
+                if progress["bytes"] >= warmup_bytes:
+                    progress["t0"] = now  # TCP slow start is over
+            else:
+                progress["measured"] += size
+                progress["t1"] = now
+        return not stop.is_set()
+
+    def worker() -> None:
+        try:
+            (_download or _download_chunks)(payload_bytes, limit, on_chunk)
+        except Exception as exc:  # reported below if nothing usable arrived
+            progress["error"] = exc
+        finally:
+            progress["done"] = True
+
+    thread = threading.Thread(target=worker, name="twitcharr-bandwidth", daemon=True)
+    started = time.monotonic()
+    thread.start()
+    thread.join(limit)
+    stop.set()
+    with lock:
+        t0, measured = progress["t0"], progress["measured"]
+        t1 = progress.get("t1") or t0
+    if t0 is not None and not progress["done"]:
+        t1 = min(time.monotonic(), started + limit)  # still downloading: it ran until the cut
+    seconds = (t1 - t0) if t0 is not None else 0.0
+    if t0 is None or measured <= 0 or seconds <= 0.05:
+        raise RuntimeError(f"bandwidth probe got too little data in {limit:g} s: {progress['error'] or 'timeout'}")
+    mbps = measured * 8 / seconds / 1_000_000.0
+    logger.info("Bandwidth probe (max %.1f s): %.2f Mbps (%d bytes in %.2fs)", limit, mbps, measured, seconds)
+    return BandwidthResult(mbps=mbps, bytes_downloaded=measured, seconds=seconds,
+                           source=f"cloudflare-speedtest (max {limit:g} s)")
+
+
+def _download_chunks(payload_bytes: int, limit: float, on_chunk) -> None:
+    import requests
+
+    url = SPEEDTEST_URL_TEMPLATE.format(bytes=int(payload_bytes))
+    headers = {"User-Agent": "Twitcharr-BandwidthProbe", "Accept": "*/*"}
+    with requests.get(url, stream=True, timeout=(limit, limit), headers=headers) as resp:
+        resp.raise_for_status()
+        for chunk in resp.iter_content(chunk_size=64 * 1024):
+            if chunk and not on_chunk(len(chunk)):
+                break
+
+
 def quality_chain_for_bandwidth(
     mbps: float,
     *,
@@ -203,3 +292,144 @@ def describe_chain_for(mbps: float, *, safety_margin_pct: int = 50) -> dict:
         "preferred_quality": head,
         "fallback_chain": chain,
     }
+
+
+def variant_bitrate_mbps(label: str) -> float:
+    """Approximate Twitch bitrate of a variant label; unknown labels get a middle value."""
+    label = (label or "").strip().lower()
+    for name, bitrate in _TWITCH_VARIANT_BITRATES:
+        if name == label:
+            return bitrate
+    if label in {"best", "source", "chunked"}:
+        return _TWITCH_VARIANT_BITRATES[0][1]
+    if label in {"worst", "audio_only"}:
+        return _TWITCH_VARIANT_BITRATES[-1][1]
+    return UNKNOWN_VARIANT_MBPS
+
+
+# ---------------------------------------------------------------------------
+# Shared with streamlink_runner.py: measured capacity and running streams
+# ---------------------------------------------------------------------------
+
+
+def _write_json_atomic(path: str, payload: dict) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    os.replace(tmp, path)
+
+
+def write_auto_quality(data_dir: str, mbps: float | None, *, safety_margin_pct: int = 50) -> None:
+    """Publish the measured line capacity for new streams; None removes it (fixed quality)."""
+    path = os.path.join(data_dir, AUTO_QUALITY_FILENAME)
+    if mbps is None or mbps <= 0:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return
+    payload = {"mbps": round(float(mbps), 2), "safety_margin_pct": int(safety_margin_pct)}
+    try:
+        with open(path, encoding="utf-8") as f:
+            if json.load(f) == payload:
+                return
+    except (OSError, ValueError):
+        pass
+    _write_json_atomic(path, payload)
+
+
+def read_auto_quality(data_dir: str) -> dict | None:
+    try:
+        with open(os.path.join(data_dir, AUTO_QUALITY_FILENAME), encoding="utf-8") as f:
+            payload = json.load(f)
+        mbps = float(payload.get("mbps") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    if mbps <= 0:
+        return None
+    return {"mbps": mbps, "safety_margin_pct": int(payload.get("safety_margin_pct") or 50)}
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    # Guard against a reused PID: the process must still be a Twitcharr runner.
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return b"streamlink_runner" in f.read()
+    except OSError:
+        return True  # no /proc: trust the PID
+
+
+def running_file(data_dir: str, pid: int) -> str:
+    return os.path.join(data_dir, RUNNING_DIRNAME, f"{int(pid)}.json")
+
+
+def register_running(data_dir: str, pid: int, login: str, variant: str = "") -> None:
+    _write_json_atomic(running_file(data_dir, pid), {
+        "pid": int(pid), "login": login or "", "variant": variant or "", "started": int(time.time()),
+    })
+
+
+def unregister_running(data_dir: str, pid: int) -> None:
+    try:
+        os.remove(running_file(data_dir, pid))
+    except OSError:
+        pass
+
+
+def running_streams(data_dir: str, *, exclude_pid: int | None = None) -> list[dict]:
+    """Running Twitcharr streams; files of ended runners are removed on the way."""
+    folder = os.path.join(data_dir, RUNNING_DIRNAME)
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+    streams = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            with open(path, encoding="utf-8") as f:
+                item = json.load(f)
+            pid = int(item.get("pid") or 0)
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        if exclude_pid is not None and pid == exclude_pid:
+            continue
+        if not _pid_alive(pid):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            continue
+        streams.append(item)
+    return streams
+
+
+def running_streams_mbps(streams: list[dict]) -> float:
+    return sum(variant_bitrate_mbps(str(s.get("variant") or "")) for s in streams)
+
+
+def chain_for_new_stream(data_dir: str, own_pid: int) -> str | None:
+    """Quality chain for a stream that starts now, or None without a measurement.
+
+    The measured line capacity is split evenly between this stream and the
+    Twitcharr streams already running.
+    """
+    auto = read_auto_quality(data_dir)
+    if auto is None:
+        return None
+    others = len(running_streams(data_dir, exclude_pid=own_pid))
+    share = auto["mbps"] / (others + 1)
+    return quality_chain_for_bandwidth(share, safety_margin_pct=auto["safety_margin_pct"])

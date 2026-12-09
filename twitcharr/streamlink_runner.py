@@ -203,14 +203,19 @@ def _stop_children(children: list[subprocess.Popen], grace: float = 3.0) -> None
             child.wait(timeout=2)
 
 
-def _config_has_proxies(arguments: list[str]) -> bool:
-    """True when the Streamlink config passed with --config uses ttv.lol proxies."""
+def _config_path(arguments: list[str]) -> str:
     path = ""
     for i, arg in enumerate(arguments):
         if arg == "--config" and i + 1 < len(arguments):
             path = arguments[i + 1]
         elif arg.startswith("--config="):
             path = arg.split("=", 1)[1]
+    return path
+
+
+def _config_has_proxies(arguments: list[str]) -> bool:
+    """True when the Streamlink config passed with --config uses ttv.lol proxies."""
+    path = _config_path(arguments)
     try:
         with open(path, encoding="utf-8") as f:
             return any(line.startswith("twitch-proxy-playlist=") and line.split("=", 1)[1].strip() for line in f)
@@ -224,6 +229,35 @@ def _channel_login(arguments: list[str]) -> str:
         if match:
             return match.group(1).lower()
     return ""
+
+
+OPENING_STREAM = re.compile(r"Opening stream: (\S+)")
+
+
+def _bandwidth_module():
+    try:
+        from . import bandwidth  # imported as part of the plugin package (tests)
+    except ImportError:
+        import bandwidth  # run as a script: it sits next to this file, sys.path[0]
+    return bandwidth
+
+
+def _auto_quality(arguments: list[str], data_dir: str) -> list[str]:
+    """Replace the profile's quality chain with one for this stream's bandwidth share.
+
+    Only while Maximum quality is Automatic (the plugin then writes the
+    measured capacity next to the Streamlink config). Any problem keeps the
+    StreamProfile's chain.
+    """
+    if not data_dir or len(arguments) < 2 or "://" in arguments[-1] or arguments[-1].startswith("-"):
+        return arguments
+    try:
+        chain = _bandwidth_module().chain_for_new_stream(data_dir, os.getpid())
+    except Exception:
+        return arguments
+    if not chain:
+        return arguments
+    return [*arguments[:-1], chain]
 
 
 def run(arguments: list[str], *, streamlink: str | None = None,
@@ -249,12 +283,30 @@ def run(arguments: list[str], *, streamlink: str | None = None,
     current: dict = {"switching": threading.Event()}
     login = _channel_login(arguments)
     can_switch = bool(login) and _config_has_proxies(arguments)
+    config_path = _config_path(arguments)
+    data_dir = os.path.dirname(config_path) if config_path else ""
+    arguments = _auto_quality(arguments, data_dir)
+    registry = None
+    if data_dir:
+        try:
+            registry = _bandwidth_module()
+            registry.register_running(data_dir, os.getpid(), login)
+        except Exception:
+            registry = None
 
     def stop(signum, _frame):
         received_signal[0] = signum
         stopped.set()
 
     def watch(line: str) -> None:
+        if registry is not None:
+            opened = OPENING_STREAM.search(line)
+            if opened:
+                try:
+                    # Lets the next measurement count this stream's real bitrate.
+                    registry.register_running(data_dir, os.getpid(), login, opened.group(1))
+                except Exception:
+                    pass
         if any(marker in line for marker in DIRECT_MARKERS):
             direct.set()
         if any(marker in line for marker in AD_MARKERS):
@@ -361,6 +413,8 @@ def run(arguments: list[str], *, streamlink: str | None = None,
         print("Twitcharr could not start its media pipeline.", file=sys.stderr)
         return 1
     finally:
+        if registry is not None:
+            registry.unregister_running(data_dir, os.getpid())
         current["final"] = True
         _stop_children(children)
         # Children are gone: let the pump drain the muxer's last bytes to EOF.

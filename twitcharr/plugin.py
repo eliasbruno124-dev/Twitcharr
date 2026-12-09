@@ -44,7 +44,6 @@ MAX_QUALITY_CHAINS = {
     "720p": "720p60,720p50,720p,720p30,480p30,480p,360p30,360p,160p30,160p,best",
     "480p": "480p30,480p,360p30,360p,160p30,160p,best",
 }
-BANDWIDTH_RECHECK_SECONDS = 24 * 3600
 
 
 # Built-in starting list; the project's public list is added at runtime.
@@ -527,8 +526,10 @@ def _resolve_stream_quality(settings: dict) -> str:
     """Return the quality chain passed to Streamlink.
 
     "auto" picks the highest Twitch variant the measured connection can
-    carry (re-measured daily); a fixed maximum uses its fallback chain.
-    Streamlink takes the first variant of the chain the stream offers.
+    carry (re-measured whenever a channel goes live); a fixed maximum uses its
+    fallback chain. Streamlink takes the first variant of the chain the stream
+    offers. In auto mode the runner narrows the chain further for each new
+    stream, by the number of Twitcharr streams already playing.
     """
     mode = _max_quality(settings)
     if mode != "auto":
@@ -536,30 +537,27 @@ def _resolve_stream_quality(settings: dict) -> str:
 
     from . import bandwidth
 
-    mbps = _float_setting(settings, "connection_bandwidth_mbps", 0)
-    if mbps <= 0:
-        try:
-            measured = float(_load_schedule_state(settings).get("last_bandwidth_mbps") or 0)
-            if measured > 0:
-                mbps = measured
-        except Exception as exc:
-            logger.debug("Could not load the last measured bandwidth: %s", exc)
-    return bandwidth.quality_chain_for_bandwidth(mbps, safety_margin_pct=BANDWIDTH_SAFETY_MARGIN_PCT)
+    return bandwidth.quality_chain_for_bandwidth(
+        _measured_capacity_mbps(settings), safety_margin_pct=BANDWIDTH_SAFETY_MARGIN_PCT
+    )
 
 
-def _twitch_channel_playing() -> bool:
-    """True while any Twitcharr channel is being played through Dispatcharr."""
+def _measured_capacity_mbps(settings: dict) -> float:
+    """Line capacity from the newest measurement; the saved setting is the fallback."""
     try:
-        from apps.channels.models import Channel
-        from apps.proxy.live_proxy.redis_keys import RedisKeys
-        from core.utils import RedisClient
+        measured = float(_load_schedule_state(settings).get("last_bandwidth_mbps") or 0)
+        if measured > 0:
+            return measured
+    except Exception as exc:
+        logger.debug("Could not load the last measured bandwidth: %s", exc)
+    return _float_setting(settings, "connection_bandwidth_mbps", 0)
 
-        client = RedisClient.get_client()
-        uuids = Channel.objects.filter(streams__custom_properties__owner="twitcharr").values_list("uuid", flat=True)
-        return any(client.exists(RedisKeys.channel_metadata(str(uuid))) for uuid in uuids.distinct())
-    except Exception:
-        logger.debug("Could not check for running Twitch channels", exc_info=True)
-        return False
+
+def _auto_quality_mbps(settings: dict) -> float | None:
+    """Capacity handed to the stream runner; None while a fixed maximum is set."""
+    if _max_quality(settings) != "auto":
+        return None
+    return _measured_capacity_mbps(settings) or None
 
 
 def _playing_logins() -> set[str] | None:
@@ -586,17 +584,74 @@ def _playing_logins() -> set[str] | None:
 
 
 def _bandwidth_check_due(settings: dict, state: dict, now: float) -> bool:
+    """Only the very first measurement is scheduled; later ones follow go-live events."""
     if _max_quality(settings) != "auto":
         return False
+    return not state.get("last_bandwidth_at")
+
+
+def _newly_live_logins(state: dict, entries: list[dict]) -> list[str]:
+    previous = state.get("last_live_logins")
+    if not isinstance(previous, list):
+        return []  # first check after a start: nothing "went" live
+    return sorted(set(_live_logins(entries)) - set(previous))
+
+
+def _record_bandwidth(settings: dict, result, *, trigger: str) -> dict:
+    """Store a measurement as line capacity: what was free plus what Twitcharr streams use.
+
+    Streams that play during the measurement share the line with it, so the
+    probe only sees the spare part. Their bitrate (from the variant each
+    runner reported) is added back.
+    """
+    from . import bandwidth
+
+    data_dir = _data_dir(settings)
+    running = bandwidth.running_streams(data_dir)
+    running_mbps = bandwidth.running_streams_mbps(running)
+    capacity = round(result.mbps + running_mbps, 2)
+    state = _load_schedule_state(settings)
+    state.update({
+        "last_bandwidth_mbps": capacity,
+        "last_bandwidth_free_mbps": round(result.mbps, 2),
+        "last_bandwidth_running_streams": len(running),
+        "last_bandwidth_running_mbps": round(running_mbps, 2),
+        "last_bandwidth_at": int(time.time()),
+        "last_bandwidth_source": result.source,
+        "last_bandwidth_trigger": trigger,
+    })
+    _save_schedule_state(settings, state)
+    if _max_quality(settings) == "auto":
+        bandwidth.write_auto_quality(data_dir, capacity, safety_margin_pct=BANDWIDTH_SAFETY_MARGIN_PCT)
+    return {"capacity_mbps": capacity, "free_mbps": round(result.mbps, 2),
+            "running_streams": len(running), "running_mbps": round(running_mbps, 2)}
+
+
+def _measure_on_go_live(settings: dict, logins: list[str]) -> dict | None:
+    """Measure the line when channels went live, at most GO_LIVE_MAX_SECONDS."""
+    if _max_quality(settings) != "auto" or not logins:
+        return None
+    from . import bandwidth, streamlink_setup
+
     try:
-        last = float(state.get("last_bandwidth_at") or 0)
-    except (TypeError, ValueError):
-        last = 0.0
-    if now - last < BANDWIDTH_RECHECK_SECONDS:
-        return False
-    # A running stream would share the line with the speed test and make the
-    # measurement (the slowest of several probes) too low: try again later.
-    return not _twitch_channel_playing()
+        result = bandwidth.measure_bandwidth_quick()
+    except Exception as exc:
+        logger.warning("Twitcharr bandwidth measurement after %s went live failed: %s", ", ".join(logins), exc)
+        return {"status": "error", "message": str(exc)}
+    recorded = _record_bandwidth(settings, result, trigger="live:" + ",".join(logins))
+    # New starts take the new chain from the profile (the runner also reads
+    # the capacity file directly); running streams keep their variant.
+    streamlink_setup.get_or_create_stream_profile(
+        data_dir=_data_dir(settings),
+        proxy_servers=_effective_proxy_servers(settings),
+        quality=_resolve_stream_quality(settings),
+        low_latency=False,
+        fast_startup=False,
+        player_type=_player_type(settings),
+        auto_mbps=_auto_quality_mbps(settings),
+    )
+    logger.info("Twitcharr bandwidth after %s went live: %s", ", ".join(logins), recorded)
+    return {"status": "ok", **recorded}
 
 
 # ---------------------------------------------------------------------------
@@ -797,6 +852,7 @@ def _sync_channels_from_entries(settings: dict, entries: list[dict], *, prune: b
         ),
         proxy_servers=_effective_proxy_servers(settings),
         quality=_resolve_stream_quality(settings),
+        auto_mbps=_auto_quality_mbps(settings),
         low_latency=False,
         fast_startup=False,
         player_type=_player_type(settings),
@@ -995,6 +1051,7 @@ def _run_setup(settings: dict) -> dict:
         low_latency=False,
         fast_startup=False,
         player_type=_player_type(settings),
+        auto_mbps=_auto_quality_mbps(settings),
     )
     output_profile = streamlink_setup.get_or_create_media_server_output_profile()
 
@@ -1296,49 +1353,38 @@ def _run_test_proxies(settings: dict) -> dict:
 
 
 def _run_measure_bandwidth(settings: dict) -> dict:
-    """Probe Cloudflare's speedtest endpoint, persist the slowest reading,
-    and report what quality chain that maps to.
+    """Measure the line now (at most GO_LIVE_MAX_SECONDS) and update the StreamProfile.
+
+    Same measurement as when a channel goes live; streams that are playing
+    are added back to the free bandwidth the probe sees.
     """
     from . import bandwidth
 
     try:
-        result = bandwidth.measure_bandwidth_mbps()
+        result = bandwidth.measure_bandwidth_quick()
     except Exception as exc:
         logger.exception("Bandwidth probe failed")
         return {"status": "error", "message": str(exc)}
 
     try:
-        state = _load_schedule_state(settings)
-        state["last_bandwidth_mbps"] = round(result.mbps, 2)
-        state["last_bandwidth_at"] = int(time.time())
-        state["last_bandwidth_source"] = result.source
-        _save_schedule_state(settings, state)
-    except Exception:
-        logger.exception("Could not persist bandwidth probe result")
-
-    measured_mbps = round(result.mbps, 2)
-    saved_setting = False
-    save_error = ""
-    effective_settings = dict(settings)
-    effective_settings["connection_bandwidth_mbps"] = measured_mbps
-    try:
-        _save_setting("connection_bandwidth_mbps", measured_mbps)
-        saved_setting = True
+        recorded = _record_bandwidth(settings, result, trigger="action")
     except Exception as exc:
-        save_error = str(exc)
-        logger.exception("Could not persist measured connection bandwidth")
+        logger.exception("Could not persist bandwidth probe result")
+        return {"status": "error", "message": f"Measured {result.mbps:.2f} Mbps but could not save it: {exc}"}
+    capacity = recorded["capacity_mbps"]
 
     profile_update: dict[str, Any] = {"stream_profile_updated": False}
     try:
         from . import streamlink_setup
 
         profile = streamlink_setup.get_or_create_stream_profile(
-            data_dir=_data_dir(effective_settings),
-            proxy_servers=_effective_proxy_servers(effective_settings),
-            quality=_resolve_stream_quality(effective_settings),
+            data_dir=_data_dir(settings),
+            proxy_servers=_effective_proxy_servers(settings),
+            quality=_resolve_stream_quality(settings),
             low_latency=False,
             fast_startup=False,
-            player_type=_player_type(effective_settings),
+            player_type=_player_type(settings),
+            auto_mbps=_auto_quality_mbps(settings),
         )
         output_profile = streamlink_setup.get_or_create_media_server_output_profile()
         profile_update = {
@@ -1350,27 +1396,22 @@ def _run_measure_bandwidth(settings: dict) -> dict:
         logger.exception("Could not update StreamProfile after bandwidth probe")
         profile_update = {"stream_profile_updated": False, "stream_profile_error": str(exc)}
 
-    margin = BANDWIDTH_SAFETY_MARGIN_PCT
-    description = bandwidth.describe_chain_for(result.mbps, safety_margin_pct=margin)
-
+    description = bandwidth.describe_chain_for(capacity, safety_margin_pct=BANDWIDTH_SAFETY_MARGIN_PCT)
+    running = recorded["running_streams"]
     return {
         "status": "ok",
         "message": (
-            f"Measured {measured_mbps} Mbps. Preferred quality: "
-            f"{description.get('preferred_quality')} (chain: {description.get('fallback_chain')})."
+            f"Measured {capacity} Mbps"
+            + (f" ({recorded['free_mbps']} free + {recorded['running_mbps']} used by {running} running stream(s))"
+               if running else "")
+            + f". Preferred quality: {description.get('preferred_quality')}"
+            f" (chain: {description.get('fallback_chain')})."
         ),
         **result.as_dict(),
+        **recorded,
         **description,
-        "connection_bandwidth_mbps": measured_mbps,
-        "saved_setting": saved_setting,
-        "save_error": save_error,
         **profile_update,
         "active_now": _max_quality(settings) == "auto",
-        "next": (
-            "Saved to 'Connection bandwidth' and StreamProfile updated."
-            if saved_setting and profile_update.get("stream_profile_updated")
-            else "Measured. Reload plugin settings and sync once if values look stale."
-        ),
     }
 
 
@@ -1832,6 +1873,7 @@ def _run_scheduled_tick() -> None:
                             state = _load_schedule_state(settings)
                             state["last_media_server_attempt_at"] = int(time.time())
                             _save_schedule_state(settings, state)
+                        previous_state = _load_schedule_state(settings)
                         sync_result = _run_sync_channels(
                             settings,
                             prebuilt=prebuilt,
@@ -1867,6 +1909,19 @@ def _run_scheduled_tick() -> None:
                                 "last_media_server_refresh_at": int(time.time()),
                             })
                         _save_schedule_state(settings, state)
+                        newly_live = _newly_live_logins(previous_state, prebuilt[2])
+                        if newly_live:
+                            # Automatic quality: every channel that goes live
+                            # triggers a measurement of at most 2 s, after the
+                            # sync so the new channel is not held up by it.
+                            try:
+                                bw = _measure_on_go_live(settings, newly_live)
+                                if bw is not None:
+                                    state = _load_schedule_state(settings)
+                                    state["last_bandwidth_status"] = bw.get("status")
+                                    _save_schedule_state(settings, state)
+                            except Exception:
+                                logger.exception("Twitcharr bandwidth measurement after going live failed")
                         try:
                             # After the sync: the media server's guide now
                             # holds the live programme to record.
@@ -1900,15 +1955,15 @@ def _run_scheduled_tick() -> None:
             finally:
                 _release_job_lock(lock)
 
-    if _bandwidth_check_due(settings, state, time.time()):
-        # Automatic quality: re-measure the connection once a day and update
-        # the StreamProfile; running streams keep their quality.
+    if _bandwidth_check_due(settings, _load_schedule_state(settings), time.time()):
+        # Automatic quality without any measurement yet (fresh install):
+        # measure once. Later measurements follow channels going live.
         lock = _job_lock(settings, "bandwidth", ttl_seconds=10 * 60)
         if lock:
             try:
                 result = _run_measure_bandwidth(settings)
                 if result.get("status") != "ok":
-                    # Retry tomorrow rather than every tick.
+                    # No retry every tick: the next go-live measures again.
                     state = _load_schedule_state(settings)
                     state["last_bandwidth_at"] = int(time.time())
                     _save_schedule_state(settings, state)

@@ -197,8 +197,17 @@ def get_or_create_stream_profile(
     low_latency: bool,
     fast_startup: bool = False,
     player_type: str = "site",
+    auto_mbps: float | None = None,
 ):
+    """Create or update the Twitcharr StreamProfile.
+
+    `auto_mbps` is the measured line capacity while Maximum quality is
+    Automatic; it goes into a file next to the Streamlink config, where the
+    runner reads it at each start. None (fixed maximum) removes that file.
+    """
     from core.models import StreamProfile
+
+    from . import bandwidth
 
     plugin_dirs = ttvlol.plugin_dir(data_dir)
     config_path = _write_streamlink_config(
@@ -210,6 +219,10 @@ def get_or_create_stream_profile(
         player_type=player_type,
     )
     parameters = build_streamlink_parameters(config_path=config_path, quality=quality)
+    try:
+        bandwidth.write_auto_quality(os.path.dirname(config_path), auto_mbps)
+    except OSError:
+        logger.warning("Could not write the automatic quality file", exc_info=True)
 
     wanted = {"command": "python3", "parameters": parameters, "is_active": True, "locked": False}
     profile = StreamProfile.objects.filter(name=PROFILE_NAME).first()
@@ -485,6 +498,7 @@ def sync_channels(
     player_type: str = "site",
     profile_names: list[str] | None = None,
     prune: bool = True,
+    auto_mbps: float | None = None,
 ) -> dict:
     """Create / update Channel + Stream rows for every entry.
 
@@ -508,6 +522,7 @@ def sync_channels(
         low_latency=low_latency,
         fast_startup=fast_startup,
         player_type=player_type,
+        auto_mbps=auto_mbps,
     )
     output_profile = get_or_create_media_server_output_profile()
     group = _channel_group(group_name)
