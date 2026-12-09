@@ -226,7 +226,9 @@ connection of the Dispatcharr server right before each Twitch stream starts:
    interrupt the picture for a few seconds.
 
 If the measurement fails, the stream gets an equal share of the last measured
-capacity. The measurement covers the internet line of the server only. The
+capacity. The measurement sees the line as it is at that moment: while other
+traffic on the server (for example a large download) uses the line, it
+measures less and the stream keeps the lower quality until it is restarted. The measurement covers the internet line of the server only. The
 connection from Emby or Jellyfin to the playback device is the media server's
 business (its own bitrate limit per device or user).
 

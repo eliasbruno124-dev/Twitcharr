@@ -39,7 +39,9 @@ DEFAULT_PROBES = 2  # take the *minimum* throughput across N back-to-back probes
 # most this many seconds in total (connection set-up included), also on a bad
 # line. A payload that finishes early still gives the right rate.
 QUICK_MAX_SECONDS = 2.0
-QUICK_PAYLOAD_BYTES = 25_000_000
+# 8 MB: Cloudflare answered the 25 MB download with HTTP 429 after about 35
+# measurements in 10 minutes (tested 2026-12-09); 1 MB and 8 MB kept working.
+QUICK_PAYLOAD_BYTES = 8_000_000
 QUICK_WARMUP_BYTES = 256 * 1024
 
 # Files in the data directory shared with streamlink_runner.py (same container).
@@ -52,16 +54,17 @@ RUNNING_DIRNAME = "running"
 UNKNOWN_VARIANT_MBPS = 3.0
 
 
-# (label, approx upstream bitrate Mbps) — Twitch's published live encoder
-# targets. Order matters: highest quality first, with bitrate never increasing
+# (label, approx bitrate Mbps). 1080p is always the streamer's source, which
+# measured 6.3-8.5 Mbit/s on live channels (2026-12-09), so it is planned
+# with Twitch's 8.5 Mbit/s cap. Order matters: highest quality first, with bitrate never increasing
 # after a lower tier. Some streams expose HD only as 60fps labels, streams
 # from 50 Hz regions as 50fps labels (1080p50); adaptive must include those
 # or it picks a lower variant than the connection can carry.
 _TWITCH_VARIANT_BITRATES: list[tuple[str, float]] = [
-    ("1080p60", 6.0),
-    ("1080p50", 6.0),
-    ("1080p30", 4.5),
-    ("1080p", 4.5),
+    ("1080p60", 8.5),
+    ("1080p50", 8.5),
+    ("1080p30", 6.0),
+    ("1080p", 6.0),
     ("720p60", 4.5),
     ("720p50", 4.5),
     ("720p30", 3.0),
