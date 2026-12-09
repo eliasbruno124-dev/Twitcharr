@@ -361,6 +361,7 @@ def build_entries(
     schedules: dict | None = None,
     upcoming_lead_minutes: int = DEFAULT_UPCOMING_LEAD_MINUTES,
     upcoming_program_icon_url: str = "",
+    offline_programmes: bool = True,
     now: datetime | None = None,
 ) -> list[dict]:
     """Returns a list of dicts, one per channel.
@@ -371,6 +372,9 @@ def build_entries(
     the same artwork without the per-cycle cache-bust parameter — Logo and
     Stream rows must use it, otherwise every cycle mints a brand-new unique
     Logo URL and the logos table grows forever.
+
+    `offline_programmes=False` keeps offline channels in the lineup but leaves
+    their offline time empty in the guide (see `programmes_for_entry`).
     """
     users = client.get_users(logins)
     streams = client.get_streams(logins)
@@ -563,6 +567,7 @@ def build_entries(
             ) if not live else "",
             "bio": (u.description or "").strip(),
             "separator": separator,
+            "offline_programmes": bool(offline_programmes),
         })
     return entries
 
@@ -668,6 +673,20 @@ def _programme_window(e: dict, now: datetime) -> tuple[datetime, datetime]:
 
 
 def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
+    """Guide programmes of one channel, in time order.
+
+    With the entry's "offline_programmes" off, only the live programme and
+    planned streams that start in the future are kept: no "Offline", "Coming
+    up" or "Scheduled since" programmes. Jellyfin and Emby list every channel
+    with a programme airing now under "On Now", also an offline one.
+    """
+    programmes = _all_programmes_for_entry(e, now)
+    if e.get("offline_programmes", True):
+        return programmes
+    return [p for p in programmes if p["live"] or (p["scheduled"] and p["start"] > now)]
+
+
+def _all_programmes_for_entry(e: dict, now: datetime) -> list[dict]:
     """All guide programmes of one channel, in time order, without gaps.
 
     Channels without a schedule get one programme, as before. With a Twitch

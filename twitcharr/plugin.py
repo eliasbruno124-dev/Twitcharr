@@ -65,6 +65,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "starting_channel_number": 9000,
     "data_dir": "/app/data/plugins/twitcharr",
     "include_offline": True,
+    "offline_programmes": True,
     "show_schedule": True,
     "upcoming_lead_minutes": 30,
     "time_zone": "",
@@ -618,6 +619,7 @@ def _gather_entries(settings: dict, *, client=None):
         schedules=_load_schedules(settings, client, logins),
         upcoming_lead_minutes=_upcoming_lead_minutes(settings),
         upcoming_program_icon_url=_upcoming_program_icon_url(),
+        offline_programmes=_bool_setting(settings, "offline_programmes", True),
     )
     return client, logins, entries
 
@@ -1539,6 +1541,8 @@ def _guide_semantic_fingerprint(entries: list[dict]) -> str:
                 for seg in entry.get("schedule") or []
             ],
             "upcoming": [(entry.get("upcoming") or {}).get("start") or "", entry.get("upcoming_phase") or ""],
+            # Switching offline programmes on or off adds or removes guide rows.
+            "offline_programmes": bool(entry.get("offline_programmes", True)),
         })
     payload = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
