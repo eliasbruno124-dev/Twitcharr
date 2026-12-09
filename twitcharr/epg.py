@@ -362,6 +362,7 @@ def build_entries(
     upcoming_lead_minutes: int = DEFAULT_UPCOMING_LEAD_MINUTES,
     upcoming_program_icon_url: str = "",
     offline_programmes: bool = True,
+    record_logins: set[str] | frozenset[str] = frozenset(),
     now: datetime | None = None,
 ) -> list[dict]:
     """Returns a list of dicts, one per channel.
@@ -375,6 +376,10 @@ def build_entries(
 
     `offline_programmes=False` keeps offline channels in the lineup but leaves
     their offline time empty in the guide (see `programmes_for_entry`).
+
+    Channels in `record_logins` are recorded by the media server's DVR. Their
+    live programme keeps one start time per stream (the Twitch stream start)
+    and a title without the viewer count, see `_programme_window`.
     """
     users = client.get_users(logins)
     streams = client.get_streams(logins)
@@ -404,6 +409,7 @@ def build_entries(
             return template.replace("{name}", display_name)
         return f"{channel_name_prefix}{display_name}{channel_name_suffix}"
 
+    record = {str(login).strip().lower() for login in record_logins or ()}
     entries: list[dict] = []
     for login in logins:
         u = users.get(login)
@@ -469,7 +475,9 @@ def build_entries(
                 else u.display_name
             )
             title_parts = [display_title, game_name or "Live"]
-            if viewer_label:
+            if viewer_label and login.lower() not in record:
+                # A recording takes its folder and file name from the title;
+                # the viewer count would give every recording its own folder.
                 title_parts.append(viewer_label)
             title = " • ".join(title_parts)
             channel_name = channel_name_for(login, u.display_name)
@@ -568,6 +576,7 @@ def build_entries(
             "bio": (u.description or "").strip(),
             "separator": separator,
             "offline_programmes": bool(offline_programmes),
+            "record": live and login.lower() in record,
         })
     return entries
 
@@ -658,7 +667,17 @@ def write_xmltv(entries: list[dict], path: str, *, now: datetime | None = None) 
 # ---------------------------------------------------------------------------
 
 def _programme_window(e: dict, now: datetime) -> tuple[datetime, datetime]:
-    if e["live"]:
+    if e["live"] and e.get("record") and (stream_start := _parse_iso(e.get("started_at") or "")):
+        # A recorded channel keeps the Twitch stream start for the whole
+        # stream. Jellyfin and Emby name a programme by channel and start
+        # time; with a new start on every guide refresh, Jellyfin drops the
+        # recording timer of the "vanished" programme and the recording can
+        # no longer be stopped (Jellyfin DefaultLiveTvService.RefreshTimers).
+        if stream_start.tzinfo is None:
+            stream_start = stream_start.replace(tzinfo=timezone.utc)
+        started = min(stream_start, now - timedelta(minutes=LIVE_PROGRAMME_START_BACKDATE_MINUTES))
+        end = now + timedelta(hours=LIVE_PROGRAMME_HOURS)
+    elif e["live"]:
         # Emby keys current guide items primarily by channel and start time.
         # Reusing Twitch's original stream start for hours makes Emby retain
         # an older title/description when a setting or stream metadata changes.

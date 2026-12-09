@@ -57,7 +57,7 @@ change on Twitch's side can occasionally break a stream until it is fixed.
 | Offline channels | **Show offline channels** is on by default so Emby/Jellyfin lineups stay stable. Turn it off for a live-only lineup. **Offline programmes in the guide** off keeps the channels but leaves their offline time empty in the guide, so only live channels show under "On Now". |
 | Stream schedule | The guide shows the public Twitch stream schedule of each channel for the next 7 days, also after a live programme. Shortly before a planned stream the guide says `⏰ Coming up at 19:00`; with **Show offline channels** off, the channel appears that early. See [Stream Schedule](#stream-schedule). |
 | Images | Uses stable Twitch channel avatars for channel logos and the game/category box art for programme images by default. A live preview frame of the stream and category logos are selectable. |
-| Media servers | With URL and API key set, triggers the Emby/Jellyfin `Refresh Guide` task when the guide visibly changes, keeps the tagged Twitch M3U tuner on the safe URL and uploads changed channel logos. See [Emby and Jellyfin](#emby-and-jellyfin). |
+| Media servers | With URL and API key set, triggers the Emby/Jellyfin `Refresh Guide` task when the guide visibly changes, keeps the tagged Twitch M3U tuner on the safe URL and uploads changed channel logos. Optionally records selected streams with the Emby/Jellyfin DVR. See [Emby and Jellyfin](#emby-and-jellyfin). |
 
 ## Install
 
@@ -176,6 +176,7 @@ for example `gronkh, top:de,en:25`.
 | Ad blocker | `true` | Plays through the ad-free ttv.lol proxies: Twitcharr downloads the project's server list once a day, tests all servers every 10 minutes and uses the working ones best first (HTTP proxies only when no playlist proxy works). If Streamlink reports an ad anyway, before the first picture or mid-stream, Twitcharr switches once to a new session straight from Twitch as an embedded player, for which Twitch plays far fewer ads (in a test on 2026-11-24: no pre-roll in 24 starts, versus 4 of 24 through ttv.lol). Ads that still come through are filtered out by Streamlink; Twitcharr keeps the connection alive meanwhile. Off: plays the standard Twitch player. |
 | Emby / Jellyfin URL | empty | Optional media-server base URL, for example `http://emby:8096`. Without `http://` or `https://`, Twitcharr adds `http://`. Query parameters such as `?api_key=` are removed; the key belongs in the next field. |
 | Emby / Jellyfin API key | empty | Emby/Jellyfin API key, used for the guide refresh, the tuner URL and the logo upload. This is not a Twitch key. If only one of URL and key is set, actions report a warning. |
+| Record automatically | empty | Twitch names, separated by commas or line breaks, whose streams the Emby/Jellyfin DVR records while they are live; `*` records every channel. Needs URL and API key. See [Automatic recording](#automatic-recording). |
 
 ## Actions
 
@@ -219,6 +220,12 @@ server through its API. Emby 4.x and Jellyfin 10.8+ use the same calls.
   seconds for the run to finish. When a sync created or changed channels, it
   triggers the task a second time after the EPG repair pass, so the media
   server reads programmes that Dispatcharr re-parsed after the first run.
+- Jellyfin guide cache: Jellyfin keeps a downloaded XMLTV file for one hour, and
+  `Refresh Guide` alone re-reads that old copy. Before the refresh, Twitcharr
+  saves every Jellyfin XMLTV listing provider whose path contains `/output/epg`
+  (Dispatcharr's guide) or `twitch.xmltv` once more, unchanged. That is
+  Jellyfin's own way to drop the cached file, so live and offline changes show
+  up at once. Emby is not affected and left alone.
 - Tuner URL: every M3U tuner with the tag `Twitch` gets the Twitcharr
   media-server M3U path (`output_format=mpegts` and the managed OutputProfile).
   Host and port of the tuner stay as they are.
@@ -231,6 +238,37 @@ server through its API. Emby 4.x and Jellyfin 10.8+ use the same calls.
 
 Without URL and API key, all of this is skipped and Emby/Jellyfin read the
 guide on their own schedule.
+
+### Automatic recording
+
+**Record automatically** lists Twitch names (or `*` for every channel) whose
+streams the media server's DVR records, from going live to going offline. It
+needs URL and API key above and a recording folder set up in the media server.
+Tested end to end with Jellyfin; Emby uses the same API but needs Emby Premiere
+for recordings and has not been tested with this feature.
+
+- Going live: in the next live check after the guide refresh, Twitcharr creates
+  a one-off recording timer for the live programme (`POST /LiveTv/Timers`,
+  no pre-padding, 12 hours post-padding so a stream that runs past its planned
+  end is not cut). The media server starts recording at once.
+- Going offline: once the offline state is confirmed (about 30 seconds, as for
+  channels), Twitcharr cancels the timer, which stops the recording. The file
+  stays in the media server's recordings.
+- Stream drops: Jellyfin does not end a recording when the connection to
+  Dispatcharr closes; the file just stops growing. If a recorded channel has no
+  running Dispatcharr stream for 60 seconds while Twitch still reports it live,
+  Twitcharr ends that recording and starts a new one, in a new file. A recording
+  that ended on its own while the stream still runs is restarted the same way.
+- A recording you cancel in the media server is not restarted until the
+  streamer goes offline and live again.
+- The live programme of a recorded channel keeps the Twitch stream start as its
+  start time for the whole stream, and its title has no viewer count (the
+  description still has it). Jellyfin names recordings after the programme
+  title and drops a recording timer whose programme start changed, after which
+  the recording could no longer be stopped. In Emby a title change of a
+  recorded channel (new category) can show up later than on other channels.
+- Recordings are named like the programme, for example `Gronkh • Minecraft`,
+  and the category at the start of the recording stays in the name.
 
 ## Offline Behavior
 

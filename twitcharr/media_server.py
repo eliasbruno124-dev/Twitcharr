@@ -421,6 +421,49 @@ def sync_channel_logos(
             "skipped": skipped, "uploaded": result}
 
 
+# Path parts that mark an XMLTV listing provider as Dispatcharr's guide (or
+# Twitcharr's own file).
+DISPATCHARR_XMLTV_MARKERS = ("/output/epg", "twitch.xmltv")
+
+
+def _expire_jellyfin_xmltv_cache(base: str, headers: dict[str, str]) -> dict[str, Any]:
+    """Make Jellyfin download Dispatcharr's XMLTV again on the next guide refresh.
+
+    Jellyfin keeps a downloaded XMLTV file for one hour
+    (XmlTvListingsProvider._maxCacheAge); "Refresh Guide" alone re-reads that
+    cached copy, so a streamer who went live stayed "Offline" in Jellyfin for
+    up to an hour. Saving the listing provider unchanged is Jellyfin's own way
+    to drop the cache (ListingsManager.SaveListingProvider). Emby does not
+    cache like this and is left alone.
+    """
+    try:
+        session = requests.Session()
+        if not _is_jellyfin(session, base, headers):
+            return {"status": "skipped", "message": "not Jellyfin"}
+        config = session.get(f"{base}/System/Configuration/livetv", headers=headers, timeout=TUNER_HOST_TIMEOUT)
+        config.raise_for_status()
+        providers = [
+            p for p in (config.json().get("ListingProviders") or [])
+            if isinstance(p, dict)
+            and str(p.get("Type") or "").lower() == "xmltv"
+            and any(marker in str(p.get("Path") or "") for marker in DISPATCHARR_XMLTV_MARKERS)
+        ]
+        saved = 0
+        for provider in providers:
+            resp = session.post(
+                f"{base}/LiveTv/ListingProviders",
+                headers={**headers, "Content-Type": "application/json"},
+                params={"validateLogin": "false", "validateListings": "false"},
+                json=provider,
+                timeout=DEFAULT_TIMEOUT,
+            )
+            resp.raise_for_status()
+            saved += 1
+        return {"status": "ok", "message": f"{saved} XMLTV listing provider(s) re-read", "providers": saved}
+    except (requests.RequestException, ValueError) as exc:
+        return {"status": "error", "message": f"XMLTV cache refresh failed: {exc}"}
+
+
 def trigger_guide_refresh(
     *,
     base_url: str,
@@ -448,6 +491,8 @@ def trigger_guide_refresh(
         "status": "skipped",
         "message": "Tuner host check skipped",
     }
+
+    xmltv_cache = _expire_jellyfin_xmltv_cache(base, headers)
 
     try:
         list_resp = requests.get(f"{base}/ScheduledTasks", headers=headers, timeout=DEFAULT_TIMEOUT)
@@ -531,6 +576,7 @@ def trigger_guide_refresh(
             "task_name": target.get("Name", ""),
             "guide_completed": guide_completed,
             "tuner_update": tuner_update,
+            "xmltv_cache": xmltv_cache,
             "image_cache": warmup,
         }
 

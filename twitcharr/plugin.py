@@ -78,6 +78,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "connection_bandwidth_mbps": 0,
     "media_server_url": "",
     "media_server_api_key": "",
+    "auto_record": "",
 }
 
 # The media server is refreshed only when the guide visibly changes. The one
@@ -561,6 +562,29 @@ def _twitch_channel_playing() -> bool:
         return False
 
 
+def _playing_logins() -> set[str] | None:
+    """Twitch logins with a running Dispatcharr stream; None if unknown."""
+    try:
+        from apps.channels.models import Channel
+        from apps.proxy.live_proxy.redis_keys import RedisKeys
+        from core.utils import RedisClient
+
+        client = RedisClient.get_client()
+        rows = (
+            Channel.objects.filter(streams__custom_properties__owner="twitcharr", tvg_id__startswith="twitch.")
+            .values_list("uuid", "tvg_id")
+            .distinct()
+        )
+        return {
+            str(tvg_id)[len("twitch."):].lower()
+            for uuid, tvg_id in rows
+            if client.exists(RedisKeys.channel_metadata(str(uuid)))
+        }
+    except Exception:
+        logger.debug("Could not check for running Twitch channels", exc_info=True)
+        return None
+
+
 def _bandwidth_check_due(settings: dict, state: dict, now: float) -> bool:
     if _max_quality(settings) != "auto":
         return False
@@ -620,8 +644,68 @@ def _gather_entries(settings: dict, *, client=None):
         upcoming_lead_minutes=_upcoming_lead_minutes(settings),
         upcoming_program_icon_url=_upcoming_program_icon_url(),
         offline_programmes=_bool_setting(settings, "offline_programmes", True),
+        record_logins=_record_logins(settings, logins),
     )
     return client, logins, entries
+
+
+def _record_logins(settings: dict, logins: list[str]) -> set[str]:
+    """Channels the media server's DVR records automatically while live."""
+    if not _media_server_configured(settings):
+        return set()
+    from . import recorder
+
+    named, record_all = recorder.parse_record_setting(_raw_text_setting(settings, "auto_record"))
+    known = {str(login).lower() for login in logins}
+    return known if record_all else named & known
+
+
+def _recordings_wanted(settings: dict, state: dict, entries: list[dict], action: str) -> set[str]:
+    """Logins that should be recording after this live check.
+
+    Live now, plus channels that were recording and are not confirmed offline
+    yet: a short stream drop ("confirm-offline"), a partial Twitch answer, or a
+    channel Twitch did not answer for this time.
+    """
+    recording = set((state.get("recordings") or {}).keys())
+    configured = _record_logins(settings, [*(e["login"] for e in entries), *recording])
+    answered = {str(e.get("login") or "").lower() for e in entries}
+    wanted = {str(e["login"]).lower() for e in entries if e.get("live")} & configured
+    for login in recording & configured:
+        if login not in answered or action in {"confirm-offline", "lookup-incomplete"}:
+            wanted.add(login)
+    return wanted
+
+
+def _sync_recordings(settings: dict, entries: list[dict], action: str) -> None:
+    """Start and stop DVR recordings in Emby/Jellyfin (scheduler tick only)."""
+    state = _load_schedule_state(settings)
+    recordings = state.get("recordings") or {}
+    if not _media_server_configured(settings):
+        if recordings:
+            # Without URL/API key nothing can be stopped any more; forget them.
+            state.pop("recordings", None)
+            _save_schedule_state(settings, state)
+        return
+    wanted = _recordings_wanted(settings, state, entries, action)
+    if not wanted and not recordings:
+        return
+    from . import recorder
+
+    new_state, actions = recorder.sync_recordings(
+        base_url=_text_setting(settings, "media_server_url"),
+        api_key=_text_setting(settings, "media_server_api_key"),
+        entries=entries,
+        wanted=wanted,
+        recordings=recordings,
+        playing=_playing_logins() if recordings else None,
+    )
+    state = _load_schedule_state(settings)
+    state["recordings"] = new_state
+    if actions:
+        state["last_recording_actions"] = actions[-20:]
+        state["last_recording_at"] = int(time.time())
+    _save_schedule_state(settings, state)
 
 
 def _upcoming_lead_minutes(settings: dict) -> int:
@@ -1126,6 +1210,8 @@ def _validate_settings(settings: dict) -> dict:
     media_key = _text_setting(settings, "media_server_api_key")
     if bool(media_url) != bool(media_key):
         warnings.append("Set both Emby/Jellyfin URL and API key, or leave both empty.")
+    if _text_setting(settings, "auto_record") and not (media_url and media_key):
+        warnings.append("'Record automatically' needs the Emby/Jellyfin URL and API key.")
 
     indicator = _text_setting(settings, "live_indicator_mode", "xmltv", fallback_on_empty=True)
     if indicator not in {"xmltv", "emoji", "both", "none"}:
@@ -1732,6 +1818,10 @@ def _run_scheduled_tick() -> None:
                             state.pop("offline_pending", None)
                             state.pop("offline_pending_since", None)
                         _save_schedule_state(settings, state)
+                        try:
+                            _sync_recordings(settings, prebuilt[2], action)
+                        except Exception:
+                            logger.exception("Twitcharr DVR recording update failed")
                     else:
                         refresh_media_server = media_server and _scheduled_media_refresh_due(
                             state, fingerprint, now
@@ -1777,6 +1867,12 @@ def _run_scheduled_tick() -> None:
                                 "last_media_server_refresh_at": int(time.time()),
                             })
                         _save_schedule_state(settings, state)
+                        try:
+                            # After the sync: the media server's guide now
+                            # holds the live programme to record.
+                            _sync_recordings(settings, prebuilt[2], action)
+                        except Exception:
+                            logger.exception("Twitcharr DVR recording update failed")
                         try:
                             _sync_media_logos(
                                 settings,
