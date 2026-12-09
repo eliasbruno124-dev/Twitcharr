@@ -627,9 +627,9 @@ class Splicer:
     def _submit_embed(self) -> None:
         rotation = self.rotation
         rotation.stage = "embed"
-        embed = next(s for s in self.sources if s.label == EMBED)
+        embed = next((s for s in self.sources if s.label == EMBED), None)
         current = self.current.source.label if self.current else None
-        if EMBED not in rotation.asked and EMBED not in rotation.pool and current != EMBED:
+        if embed is not None and EMBED not in rotation.asked and EMBED not in rotation.pool and current != EMBED:
             self._submit(embed)
 
     def _rotation_step(self) -> Resolved | None:
