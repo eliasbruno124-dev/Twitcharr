@@ -74,7 +74,7 @@
         {"value": "720p", "label": "720p"},
         {"value": "480p", "label": "480p"}
       ],
-      "description": "Automatic measures your internet connection for up to 2 seconds whenever a channel goes live and picks the best quality it can carry, 50 and 60 fps included; simultaneous streams share the bandwidth. A fixed maximum helps when a device on weak Wi-Fi stutters. Streams without that exact quality fall back to the next lower one."
+      "description": "Automatic measures your internet connection for up to 2 seconds before each stream starts and plays the best quality it can carry, 50 and 60 fps included; the stream keeps it. A fixed maximum helps when a device on weak Wi-Fi stutters. Streams without that exact quality fall back to the next lower one."
     },
     {
       "id": "include_offline",

@@ -201,9 +201,10 @@ def get_or_create_stream_profile(
 ):
     """Create or update the Twitcharr StreamProfile.
 
-    `auto_mbps` is the measured line capacity while Maximum quality is
-    Automatic; it goes into a file next to the Streamlink config, where the
-    runner reads it at each start. None (fixed maximum) removes that file.
+    `auto_mbps` is the last measured line capacity while Maximum quality is
+    Automatic (0 without a measurement); it switches on the runner's
+    measurement before each start, through a file next to the Streamlink
+    config. None (fixed maximum) removes that file.
     """
     from core.models import StreamProfile
 
@@ -220,7 +221,7 @@ def get_or_create_stream_profile(
     )
     parameters = build_streamlink_parameters(config_path=config_path, quality=quality)
     try:
-        bandwidth.write_auto_quality(os.path.dirname(config_path), auto_mbps)
+        bandwidth.ensure_auto_quality(os.path.dirname(config_path), auto_mbps)
     except OSError:
         logger.warning("Could not write the automatic quality file", exc_info=True)
 

@@ -242,17 +242,21 @@ def _bandwidth_module():
     return bandwidth
 
 
-def _auto_quality(arguments: list[str], data_dir: str) -> list[str]:
-    """Replace the profile's quality chain with one for this stream's bandwidth share.
+def _auto_quality(arguments: list[str], data_dir: str, measure=None) -> list[str]:
+    """Measure the line (at most 2 s) and play the best quality it carries.
 
-    Only while Maximum quality is Automatic (the plugin then writes the
-    measured capacity next to the Streamlink config). Any problem keeps the
-    StreamProfile's chain.
+    Only while Maximum quality is Automatic (the plugin then writes a file
+    next to the Streamlink config). The chosen quality stays for the whole
+    stream: Streamlink cannot switch variants while playing. Any problem
+    keeps the StreamProfile's chain.
     """
     if not data_dir or len(arguments) < 2 or "://" in arguments[-1] or arguments[-1].startswith("-"):
         return arguments
     try:
-        chain = _bandwidth_module().chain_for_new_stream(data_dir, os.getpid())
+        chain = _bandwidth_module().chain_for_start(
+            data_dir, os.getpid(), measure=measure,
+            log=lambda text: print(f"Twitcharr: {text}", file=sys.stderr, flush=True),
+        )
     except Exception:
         return arguments
     if not chain:

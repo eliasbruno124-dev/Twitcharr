@@ -35,12 +35,12 @@ SPEEDTEST_URL_TEMPLATE = "https://speed.cloudflare.com/__down?bytes={bytes}"
 DEFAULT_PAYLOAD_BYTES = 8_000_000  # fast enough for plugin action timeouts
 DEFAULT_TIMEOUT_S = 8
 DEFAULT_PROBES = 2  # take the *minimum* throughput across N back-to-back probes
-# The measurement when a channel goes live: one download that ends after at
+# The measurement before each stream start: one download that ends after at
 # most this many seconds in total (connection set-up included), also on a bad
 # line. A payload that finishes early still gives the right rate.
-GO_LIVE_MAX_SECONDS = 2.0
-GO_LIVE_PAYLOAD_BYTES = 25_000_000
-GO_LIVE_WARMUP_BYTES = 256 * 1024
+QUICK_MAX_SECONDS = 2.0
+QUICK_PAYLOAD_BYTES = 25_000_000
+QUICK_WARMUP_BYTES = 256 * 1024
 
 # Files in the data directory shared with streamlink_runner.py (same container).
 # AUTO_QUALITY_FILENAME holds the measured line capacity while Maximum quality
@@ -174,9 +174,9 @@ def measure_bandwidth_mbps(
 
 def measure_bandwidth_quick(
     *,
-    max_seconds: float = GO_LIVE_MAX_SECONDS,
-    payload_bytes: int = GO_LIVE_PAYLOAD_BYTES,
-    warmup_bytes: int = GO_LIVE_WARMUP_BYTES,
+    max_seconds: float = QUICK_MAX_SECONDS,
+    payload_bytes: int = QUICK_PAYLOAD_BYTES,
+    warmup_bytes: int = QUICK_WARMUP_BYTES,
     _download=None,
 ) -> BandwidthResult:
     """One download, cut off after `max_seconds` wall time whatever happens.
@@ -321,15 +321,20 @@ def _write_json_atomic(path: str, payload: dict) -> None:
 
 
 def write_auto_quality(data_dir: str, mbps: float | None, *, safety_margin_pct: int = 50) -> None:
-    """Publish the measured line capacity for new streams; None removes it (fixed quality)."""
+    """Switch the runner's start measurement on (with the last capacity as fallback).
+
+    None removes the file: a fixed maximum quality, the runner plays the
+    StreamProfile chain without measuring. 0 means automatic without any
+    measurement yet.
+    """
     path = os.path.join(data_dir, AUTO_QUALITY_FILENAME)
-    if mbps is None or mbps <= 0:
+    if mbps is None:
         try:
             os.remove(path)
         except OSError:
             pass
         return
-    payload = {"mbps": round(float(mbps), 2), "safety_margin_pct": int(safety_margin_pct)}
+    payload = {"mbps": round(max(0.0, float(mbps)), 2), "safety_margin_pct": int(safety_margin_pct)}
     try:
         with open(path, encoding="utf-8") as f:
             if json.load(f) == payload:
@@ -339,14 +344,23 @@ def write_auto_quality(data_dir: str, mbps: float | None, *, safety_margin_pct: 
     _write_json_atomic(path, payload)
 
 
+def ensure_auto_quality(data_dir: str, mbps: float | None, *, safety_margin_pct: int = 50) -> None:
+    """Called on every sync: switch automatic mode on or off without overwriting
+    the fresher capacity that stream starts write back."""
+    if mbps is None:
+        write_auto_quality(data_dir, None)
+        return
+    current = read_auto_quality(data_dir)
+    if current is None or (current["mbps"] <= 0 < mbps) or current["safety_margin_pct"] != int(safety_margin_pct):
+        write_auto_quality(data_dir, mbps, safety_margin_pct=safety_margin_pct)
+
+
 def read_auto_quality(data_dir: str) -> dict | None:
     try:
         with open(os.path.join(data_dir, AUTO_QUALITY_FILENAME), encoding="utf-8") as f:
             payload = json.load(f)
-        mbps = float(payload.get("mbps") or 0)
+        mbps = max(0.0, float(payload.get("mbps") or 0))
     except (OSError, ValueError, TypeError, AttributeError):
-        return None
-    if mbps <= 0:
         return None
     return {"mbps": mbps, "safety_margin_pct": int(payload.get("safety_margin_pct") or 50)}
 
@@ -428,8 +442,41 @@ def chain_for_new_stream(data_dir: str, own_pid: int) -> str | None:
     Twitcharr streams already running.
     """
     auto = read_auto_quality(data_dir)
-    if auto is None:
+    if auto is None or auto["mbps"] <= 0:
         return None
     others = len(running_streams(data_dir, exclude_pid=own_pid))
     share = auto["mbps"] / (others + 1)
     return quality_chain_for_bandwidth(share, safety_margin_pct=auto["safety_margin_pct"])
+
+
+def chain_for_start(data_dir: str, own_pid: int, *, measure=None, log=None) -> str | None:
+    """Quality chain for a stream that starts now, measured right before it.
+
+    Only while Maximum quality is Automatic (the capacity file exists);
+    otherwise None and the runner plays the StreamProfile chain. The
+    measurement takes at most QUICK_MAX_SECONDS. Streams that already play
+    hold their part of the line, so what the probe finds free is this
+    stream's budget. The capacity (free plus running) is written back as the
+    fallback for a start whose measurement fails, which then gets an equal
+    share of it.
+    """
+    auto = read_auto_quality(data_dir)
+    if auto is None:
+        return None
+    margin = auto["safety_margin_pct"]
+    try:
+        result = (measure or measure_bandwidth_quick)()
+    except Exception as exc:
+        if log:
+            log(f"bandwidth measurement failed ({exc}); using the last value")
+        return chain_for_new_stream(data_dir, own_pid)
+    running = running_streams(data_dir, exclude_pid=own_pid)
+    chain = quality_chain_for_bandwidth(result.mbps, safety_margin_pct=margin)
+    try:
+        write_auto_quality(data_dir, result.mbps + running_streams_mbps(running), safety_margin_pct=margin)
+    except OSError:
+        pass
+    if log:
+        log(f"measured {result.mbps:.1f} Mbit/s free in {result.seconds:.1f} s"
+            f" ({len(running)} other stream(s) playing), quality {chain.split(',', 1)[0]}")
+    return chain
