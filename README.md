@@ -261,9 +261,11 @@ timestamps, so Emby and Jellyfin see one continuous stream:
   `back in m:ss` (the time left, from Twitch's ad markers), with silence. The
   search keeps running; when the content continues, or a source without the
   ad is found, Twitcharr copies Twitch's segments again. The content of the
-  ad break itself cannot be shown. The card is built once per stream in the
-  background right after the start (about 10 seconds of CPU at low priority,
-  a two-minute countdown; longer breaks show 2:00 until the rest fits).
+  ad break itself cannot be shown. Right after the start a short card without
+  the countdown is ready within about a second; the full card (a two-minute
+  countdown, longer breaks show 2:00 until the rest fits) is built once per
+  channel and format in the background (about 10 seconds of CPU at low
+  priority) and kept in the plugin's data folder (`cards/`, at most 30).
 - **Slow line.** Twitcharr watches how long each segment takes to download.
   When 3 of the last 5 segments took more than 70 % of their playing time, it
   switches to the next lower quality of the same Twitch session and scales it

@@ -62,6 +62,7 @@ PLAYLIST_TIMEOUT_SECONDS = 6.0
 # A failed resolve counts as this slow when proxies are ordered.
 FAILED_RESOLVE_SECONDS = 15.0
 SEGMENT_ATTEMPTS = 2
+TS_PACKET = 188
 DEFAULT_WEAVER_PROXIES = ("chromium.api.cdn-perfprod.com:2023", "firefox.api.cdn-perfprod.com:2023")
 # A variant playlist through an HTTP proxy took 1.1-1.2 s (at most 3.2 s).
 WEAVER_TIMEOUT_SECONDS = 6.0
@@ -480,6 +481,49 @@ class ProxyState:
 
 # --- the splicer -------------------------------------------------------------
 
+class _ContinuityFixer:
+    """MPEG-TS continuity counters that run on across everything written.
+
+    Card pieces, scaled and repacked segments start their counters at 0; the
+    muxer then marks the next packet of a PID as corrupt and drops it
+    (`+discardcorrupt`), which costs a video frame at every seam (15.12.2026:
+    1-5 decode errors per test). Counters are renumbered per PID; a packet cut
+    off by an abandoned download is never glued to the next segment.
+    """
+
+    def __init__(self, write):
+        self.out = write
+        self.rest = b""
+        self.cc: dict[int, int] = {}
+
+    def boundary(self) -> None:
+        self.rest = b""
+
+    def write(self, data: bytes) -> None:
+        buf = self.rest + data if self.rest else data
+        out = bytearray()
+        i, n = 0, len(buf)
+        while i + TS_PACKET <= n:
+            if buf[i] != 0x47:
+                j = buf.find(b"\x47", i + 1)
+                i = n if j < 0 else j
+                continue
+            packet = bytearray(buf[i:i + TS_PACKET])
+            pid = ((packet[1] & 0x1F) << 8) | packet[2]
+            last = self.cc.get(pid)
+            if pid != 0x1FFF and packet[3] & 0x10:  # has payload: the counter steps
+                count = packet[3] & 0x0F if last is None else (last + 1) & 0x0F
+                packet[3] = (packet[3] & 0xF0) | count
+                self.cc[pid] = count
+            elif pid != 0x1FFF and last is not None:  # adaptation field only: the counter stays
+                packet[3] = (packet[3] & 0xF0) | last
+            out += packet
+            i += TS_PACKET
+        self.rest = bytes(buf[i:]) if i < n else b""
+        if out:
+            self.out(bytes(out))
+
+
 @dataclass
 class _Rotation:
     """One search for an ad-free source.
@@ -581,6 +625,11 @@ class Splicer:
         self.progress_at = 0.0  # last time the current playlist had something new
         # Fixed output format (bridge.py). Without ffmpeg (tests, old setups) it is off.
         self.ffmpeg = ffmpeg
+        self.data_dir = data_dir
+        # With ffmpeg everything written is MPEG-TS (fMP4 is repacked): counters are renumbered.
+        self.ccfix = _ContinuityFixer(write) if ffmpeg else None
+        if self.ccfix is not None:
+            self.write = self.ccfix.write
         self.bridge_factory = bridge_factory
         self.share = share  # bandwidth.StreamShare: the other streams on the same line
         self.slow_since: float | None = None
@@ -958,6 +1007,11 @@ class Splicer:
 
     # writing -------------------------------------------------------------------
 
+    def _boundary(self) -> None:
+        """A new segment (or card piece) starts: drop a packet left half by an abandoned download."""
+        if self.ccfix is not None:
+            self.ccfix.boundary()
+
     def _init_section(self, uri: str) -> bytes | None:
         """The fMP4 initialization section (cached: every source and segment uses the same one)."""
         if uri not in self.inits:
@@ -977,6 +1031,7 @@ class Splicer:
         convert = bool(segment.map_uri and self.ffmpeg)
         if segment.map_uri and not convert:
             self.bridge_off = True
+        self._boundary()
         if self.lower is not None:
             return self._write_scaled(segment)
         init = b""
@@ -1076,7 +1131,8 @@ class Splicer:
             if fmt is None:
                 self.bridge_off = True
                 return None
-            factory = self.bridge_factory or (lambda f, info: _bridge_mod.Bridge(self.ffmpeg, f, info))
+            factory = self.bridge_factory or (
+                lambda f, info: _bridge_mod.Bridge(self.ffmpeg, f, info, cache_dir=self.data_dir))
             self.bridge = factory(fmt, self.ts_info)
         return self.bridge
 
@@ -1121,6 +1177,7 @@ class Splicer:
             self.log(f"no ad-free source found in {waited:.0f} s: the stream shows the ad break card "
                      f"({remaining:.0f} s of ad) until the content continues")
         data = bridge.filler(self.ts_info.video_end, duration, remaining)
+        self._boundary()
         if not data:
             self.filler_off = True
             self.log("ad in the stream: the ad break card did not work, the stream waits for the content")
@@ -1147,6 +1204,7 @@ class Splicer:
             return
         data = bridge.filler(self.ts_info.video_end, gap, gap)
         if data:
+            self._boundary()
             self.write(data)
             self.ts_info.video_end += gap
             self.log(f"{gap:.0f} s of the stream could not be loaded, bridged with the card")
@@ -1159,6 +1217,7 @@ class Splicer:
         duration = segment.duration or self.last_duration
         data = bridge.filler(self.ts_info.video_end, duration, duration)
         if data:
+            self._boundary()
             self.write(data)
             self.ts_info.video_end += duration
 

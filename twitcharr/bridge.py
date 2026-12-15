@@ -178,7 +178,7 @@ class Bridge:
     # ultrafast: several streams may scale at once on a busy server (15.12.2026: with
     # superfast four parallel streams needed 2.1-2.6 s per 2 s segment).
     def __init__(self, ffmpeg: str, fmt: tuple[int, int, int], info: TsInfo, *,
-                 preset: str = "ultrafast", run=subprocess.run, clock=time.monotonic):
+                 preset: str = "ultrafast", run=subprocess.run, clock=time.monotonic, cache_dir: str = ""):
         self.ffmpeg = ffmpeg
         self.width, self.height, self.fps = fmt
         self.info = info
@@ -189,6 +189,8 @@ class Bridge:
         self.last_seconds = 0.0
         self.workdir = tempfile.mkdtemp(prefix="twitcharr-bridge-")
         self.template: str | None = None
+        self.countdown = False  # template is the full countdown card (else a short card without one)
+        self.cache_dir = cache_dir
         self.measured = False  # width/height taken from a real picture of the stream
 
     def close(self) -> None:
@@ -259,48 +261,81 @@ class Bridge:
         self.measured = True
         return True
 
-    def prepare_card(self, channel: str) -> bool:
-        """Build the ad break card once per stream: CARD_SECONDS of a countdown, a keyframe every second.
-
-        "Ad break", the channel name and "back in m:ss" on a dark background,
-        with silence; a piece cut from it at the right second shows the time
-        left. About 10 s of CPU at low priority, in a worker thread.
-        """
-        template = os.path.join(self.workdir, "card.ts")
-        bold, regular = FONT_BOLD, FONT_REGULAR
-        if not (os.path.exists(bold) and os.path.exists(regular)):
-            return False
-        name = re.sub(r"[^A-Za-z0-9_ -]", "", channel)[:40]
+    def _card_command(self, name: str, seconds: int, countdown: bool, target: str) -> list[str]:
         scale = self.height / 1080.0
         size = lambda px: max(8, int(px * scale))  # noqa: E731
-        left = (f"%{{eif\\:trunc(({CARD_SECONDS}-t)/60)\\:d}}\\:"
-                f"%{{eif\\:mod(trunc({CARD_SECONDS}-t)\\,60)\\:d\\:2}}")
-        text = (f"drawtext=fontfile={bold}:text='Ad break':fontcolor=white:fontsize={size(96)}:"
+        left = (f"%{{eif\\:trunc(({seconds}-t)/60)\\:d}}\\:"
+                f"%{{eif\\:mod(trunc({seconds}-t)\\,60)\\:d\\:2}}")
+        text = (f"drawtext=fontfile={FONT_BOLD}:text='Ad break':fontcolor=white:fontsize={size(96)}:"
                 f"x=(w-tw)/2:y=h/2-{size(160)},"
-                f"drawtext=fontfile={regular}:text='{name}':fontcolor=0xbf94ff:fontsize={size(64)}:"
-                f"x=(w-tw)/2:y=h/2-{size(20)},"
-                f"drawtext=fontfile={regular}:text='back in {left}':fontcolor=0xadadb8:fontsize={size(56)}:"
-                f"x=(w-tw)/2:y=h/2+{size(90)},format=yuv420p")
+                f"drawtext=fontfile={FONT_REGULAR}:text='{name}':fontcolor=0xbf94ff:fontsize={size(64)}:"
+                f"x=(w-tw)/2:y=h/2-{size(20)}")
+        if countdown:
+            text += (f",drawtext=fontfile={FONT_REGULAR}:text='back in {left}':fontcolor=0xadadb8:"
+                     f"fontsize={size(56)}:x=(w-tw)/2:y=h/2+{size(90)}")
         layout = "stereo" if self.info.channels == 2 else ("mono" if self.info.channels == 1 else f"{self.info.channels}c")
-        command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                   "-f", "lavfi", "-i", f"color=c=0x18181b:s={self.width}x{self.height}:r={self.fps}",
-                   "-f", "lavfi", "-i", f"anullsrc=r={self.info.sample_rate}:cl={layout}",
-                   "-t", str(CARD_SECONDS), "-map", "1:a", "-map", "0:v", *self._pids(), "-vf", text,
-                   *self._x264(1.0, self.fps), "-preset", "ultrafast", "-tune", "stillimage",
-                   "-c:a", "aac", "-ar", str(self.info.sample_rate), "-b:a", "128k",
-                   "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", template]
+        return [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", f"color=c=0x18181b:s={self.width}x{self.height}:r={self.fps}",
+                "-f", "lavfi", "-i", f"anullsrc=r={self.info.sample_rate}:cl={layout}",
+                "-t", str(seconds), "-map", "1:a", "-map", "0:v", *self._pids(), "-vf", text + ",format=yuv420p",
+                *self._x264(1.0, self.fps), "-preset", "ultrafast", "-tune", "stillimage",
+                "-c:a", "aac", "-ar", str(self.info.sample_rate), "-b:a", "128k",
+                "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", target]
+
+    def _build(self, command: list[str], target: str, timeout: float) -> bool:
         try:
-            self.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120.0,
+            self.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout,
                      preexec_fn=self._nice)
         except (OSError, subprocess.SubprocessError):
             return False
-        if os.path.exists(template) and os.path.getsize(template) > 0:
-            self.template = template
-        return self.template is not None
+        return os.path.exists(target) and os.path.getsize(target) > 0
+
+    def prepare_card(self, channel: str) -> bool:
+        """Have the ad break card ready, as early as possible.
+
+        First a short card without the countdown (about 0.5 s of CPU), right
+        after the stream started. Then the full card: CARD_SECONDS of a
+        countdown with a keyframe every second, "Ad break", the channel name
+        and "back in m:ss", with silence. It is kept in the plugin's data
+        folder per channel and format, so only the first stream of a channel
+        builds it (about 10 s of CPU at low priority, in a worker thread).
+        """
+        if not (os.path.exists(FONT_BOLD) and os.path.exists(FONT_REGULAR)):
+            return False
+        name = re.sub(r"[^A-Za-z0-9_ -]", "", channel)[:40]
+        key = re.sub(r"[^A-Za-z0-9_-]", "_", f"{name}-{self.width}x{self.height}-{self.fps}-"
+                                              f"{self.info.sample_rate}-{self.info.channels}-{self.info.audio_pid}-"
+                                              f"{self.info.video_pid}-v1")
+        cache = os.path.join(self.cache_dir, "cards") if self.cache_dir else ""
+        cached = os.path.join(cache, f"{key}.ts") if cache else ""
+        if cached and os.path.exists(cached) and os.path.getsize(cached) > 0:
+            self.template, self.countdown = cached, True
+            return True
+        quick = os.path.join(self.workdir, "card-short.ts")
+        if self._build(self._card_command(name, int(PIECE_SECONDS) + 1, False, quick), quick, 20.0):
+            self.template, self.countdown = quick, False
+        full = os.path.join(self.workdir, "card.ts")
+        if not self._build(self._card_command(name, CARD_SECONDS, True, full), full, 120.0):
+            return self.template is not None
+        if cache:
+            try:
+                os.makedirs(cache, exist_ok=True)
+                tmp = f"{cached}.{os.getpid()}.tmp"
+                shutil.copyfile(full, tmp)
+                os.replace(tmp, cached)
+                full = cached
+                old = sorted((os.path.join(cache, n) for n in os.listdir(cache) if n.endswith(".ts")),
+                             key=os.path.getmtime)
+                for path in old[:-30]:  # at most 30 cards (about 13 MB each at 1080p)
+                    os.remove(path)
+            except OSError:
+                pass
+        self.template, self.countdown = full, True
+        return True
 
     def filler(self, start: float, duration: float, remaining: float) -> bytes | None:
         """`duration` seconds of the card, timestamps from `start`, countdown showing `remaining`."""
-        template = self.template
+        template, countdown = self.template, self.countdown
         if template is None:
             return None
         out = b""
@@ -309,7 +344,8 @@ class Bridge:
             # One frame short: the content after an ad must not start before the card ends.
             length = max(piece - 1.0 / self.fps, 1.0 / self.fps)
             # Whole seconds: the card has a keyframe at every second.
-            offset = min(max(0, int(round(CARD_SECONDS - remaining))), CARD_SECONDS - int(PIECE_SECONDS) - 1)
+            offset = min(max(0, int(round(CARD_SECONDS - remaining))), CARD_SECONDS - int(PIECE_SECONDS) - 1) \
+                if countdown else 0
             command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", str(offset), "-i", template,
                        "-t", f"{length:.3f}", "-map", "0:a", "-map", "0:v", *self._pids(),
                        "-c", "copy", "-output_ts_offset", f"{start % (PTS_WRAP / PTS_CLOCK):.6f}",
