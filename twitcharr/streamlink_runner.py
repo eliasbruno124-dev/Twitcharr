@@ -362,6 +362,7 @@ def _run_spliced(arguments: list[str], *, streamlink: str, ffmpeg: str, login: s
             streamlink=streamlink, config_path=config_path, login=login, chain=arguments[-1],
             options=arguments[:-2], write=write, stopped=stopped, data_dir=data_dir,
             on_variant=on_variant, ffmpeg=ffmpeg,
+            share=registry.StreamShare(data_dir, os.getpid(), login) if registry is not None else None,
         )
 
         def play() -> None:

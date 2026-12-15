@@ -272,7 +272,18 @@ timestamps, so Emby and Jellyfin see one continuous stream:
   have been fast enough for the next higher quality (under 50 % of the
   playing time), it goes one step back up, and finally back to copying. A
   segment that takes more than three times its playing time to download is
-  skipped instead of holding up the stream.
+  skipped instead of holding up the stream; if content is lost that way, the
+  card covers the gap so the timestamps stay continuous.
+- **Several streams on one line.** The running streams tell each other their
+  playing quality and whether their downloads are too slow (small files in
+  the plugin's `running` folder). When the line gets tight, the stream with
+  the highest bitrate steps down first, also if only another stream noticed
+  it; a slow stream that is not the highest waits 10 seconds for the others
+  before it steps down itself. Back up goes the stream with the lowest
+  bitrate first, and only while the next quality with a 50 % margin fits
+  into its fair share (last measured capacity divided by the number of
+  streams). So four streams on a line for three end up at the same lower
+  quality instead of one of them stuttering.
 
 The encode runs only while it is needed (no second stream is kept open). On a
 current CPU it runs about 3-9 times faster than real time (measured on 16
@@ -281,7 +292,8 @@ stream goes back to copying and stops scaling for that stream (the ad break
 card stays available). While scaling, download and encode together count as
 the segment's time. Channels that
 Twitch delivers as fragmented MP4 instead of MPEG-TS (rare) keep the behaviour
-of 1.4.4: the picture waits during an ad, no scaling. Without the DejaVu
+of 1.4.4: the picture waits during an ad, no scaling; their fragments are
+passed on only complete (a cut-off fragment would stop the muxer). Without the DejaVu
 fonts of the Dispatcharr image there is no card either.
 
 Dispatcharr's log shows each change as an info line, for example

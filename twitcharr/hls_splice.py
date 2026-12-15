@@ -78,6 +78,13 @@ UP_AFTER_SECONDS = 60.0
 UP_LOAD = 0.5
 # No other quality change within this long after the last one.
 SETTLE_SECONDS = 10.0
+# Several streams on one line: the one with the highest bitrate steps down
+# first. A slow stream that is not the highest waits this long for the others
+# before it steps down itself. Up only with the next quality (times this
+# margin) fitting into what the other streams leave of the measured capacity,
+# the lowest stream that can still go up first.
+SHARE_WAIT_SECONDS = 10.0
+SHARE_MARGIN = 1.5
 # Segments this close to the live end are held back. An ad shows up there
 # first, so the search for an ad-free source has these seconds before the
 # picture would need the ad segment (playback is ~20 s behind live anyway).
@@ -507,7 +514,7 @@ class Splicer:
     def __init__(self, *, streamlink: str, config_path: str, login: str, chain: str,
                  options: list[str], write, stopped: threading.Event, data_dir: str = "",
                  log=None, clock=time.monotonic, http_get=_http_get, resolver=None,
-                 on_variant=None, ffmpeg: str | None = None, bridge_factory=None):
+                 on_variant=None, ffmpeg: str | None = None, bridge_factory=None, share=None):
         self.streamlink = streamlink
         self.config_path = config_path
         self.login = login
@@ -575,6 +582,10 @@ class Splicer:
         # Fixed output format (bridge.py). Without ffmpeg (tests, old setups) it is off.
         self.ffmpeg = ffmpeg
         self.bridge_factory = bridge_factory
+        self.share = share  # bandwidth.StreamShare: the other streams on the same line
+        self.slow_since: float | None = None
+        self.lower_failures = 0
+        self.line_slow = False
         self.bridge = None
         self.bridge_off = not (ffmpeg or bridge_factory)  # no CPU work at all
         self.scale_off = False  # no lower variants (CPU too slow)
@@ -922,6 +933,8 @@ class Splicer:
             self.variant = result.variant
             if self.on_variant:
                 self.on_variant(result.variant)
+                if self.share is not None:
+                    self.share.last = {}  # on_variant rewrote the file: publish again
         self.rotation = None
         if before is None:
             self.log(f"stream from {result.source.label}, quality {self.variant or 'unknown'}")
@@ -971,20 +984,36 @@ class Splicer:
         parts: list[bytes] = []
         first = 0.0
 
+        whole = bool(segment.map_uri)
+
         def write(chunk: bytes) -> None:
-            if keep:
+            if keep or whole:
                 parts.append(chunk)
-            self.write(chunk)
+            if not whole:
+                self.write(chunk)
 
         for _ in range(SEGMENT_ATTEMPTS):
             if self.stopped.is_set():
                 return False
+            parts.clear()
             written, first, failed = self._fetch(segment.uri, self._segment_deadline(segment), write)
+            if whole:
+                # Fragmented MP4: a cut-off fragment stops the muxer for good (15.12.2026),
+                # so a fragment goes out only complete.
+                if failed:
+                    written = 0
+                elif parts:
+                    self.write(b"".join(parts))
+                if written or self.clock() - started > segment.duration:
+                    break
+                continue
             if written or not failed or self.clock() - started > segment.duration:
                 break  # done, or part of it is out already (a retry would repeat it), or no time left
         if not written:
             # Like Streamlink: a segment that cannot be downloaded is skipped.
             self.log(f"segment {segment.num} of the stream not downloaded, skipped")
+            self._cover_skip(segment)
+            self._note_load(max(self.clock() - started, segment.duration), segment.duration)  # counts as slow
         else:
             seconds = self.clock() - started
             self._note_load(seconds, segment.duration, None, first)
@@ -1103,6 +1132,17 @@ class Splicer:
             self.ts_info.video_end += gap
             self.log(f"{gap:.0f} s of the stream could not be loaded, bridged with the card")
 
+    def _cover_skip(self, segment: Segment) -> None:
+        """A skipped segment's time is shown as the card, so the timestamps do not jump."""
+        bridge = self._get_bridge()
+        if bridge is None or bridge.template is None or self.filler_off or self.ts_info.video_end is None:
+            return
+        duration = segment.duration or self.last_duration
+        data = bridge.filler(self.ts_info.video_end, duration, duration)
+        if data:
+            self.write(data)
+            self.ts_info.video_end += duration
+
     def _may_fill(self) -> bool:
         """Fill an ad segment only when the search had its chance (see FILL_AFTER_SECONDS)."""
         if self.rotation is None or self.rotation.rounds >= 1:
@@ -1157,7 +1197,19 @@ class Splicer:
         self.loads = (self.loads + [(self.clock(), seconds, duration or 2.0,
                                      seconds if total is None else total, min(first, seconds))])[-60:]
 
+    def _publish(self, line_slow: bool = False, can_up: bool = False) -> list:
+        """Tell the other streams what this one plays; returns theirs."""
+        if self.share is None or not self.variant:
+            return []
+        try:
+            self.share.publish(self.lower or self.variant, self.variant, line_slow, can_up)
+            return self.share.others()
+        except Exception:
+            return []
+
     def _bitrate(self, name: str) -> float:
+        if not name:
+            return 0.0
         try:
             try:
                 from . import bandwidth
@@ -1183,26 +1235,58 @@ class Splicer:
         spent = self.clock() - self.lower_since
         self.log(f"stream back at {self.variant} copied 1:1 after {spent:.0f} s at {self.lower} ({why})")
         self.lower = self.lower_url = None
+        self.lower_failures = 0
         self.changed_at = self.clock()
         self.loads = []
 
     def _adapt(self) -> None:
-        """Follow the line: one variant down when downloads get slow, back up when there is room again."""
-        if self.bridge_off or self.scale_off or self.current is None or not self.variant or not self.current.streams:
-            return
+        """Follow the line: one variant down when downloads get slow, back up when there is room again.
+
+        With several streams on the line they share it fairly (see SHARE_WAIT_SECONDS).
+        """
+        able = not (self.bridge_off or self.scale_off or self.current is None or not self.variant
+                    or not self.current.streams)
         now = self.clock()
-        if now - self.changed_at < SETTLE_SECONDS:
-            return
         recent = self.loads[-LINE_WINDOW:]
         slow = sum(1 for _, seconds, duration, total, _ in recent
                    if seconds > SLOW_LOAD * duration or total > SLOW_TOTAL * duration)
-        if len(recent) >= LINE_WINDOW and slow >= LINE_SLOW_COUNT:
-            lower = _bridge_mod.lower_variants(self.current.streams, self.lower or self.variant)
-            if lower:
-                self._enter_lower(lower[0], f"loads too slowly ({slow} of the last {len(recent)} segments "
-                                            f"took over {SLOW_LOAD:.0%} of their time)")
+        line_slow = len(recent) >= LINE_WINDOW and \
+            sum(1 for _, seconds, duration, _, _ in recent if seconds > SLOW_LOAD * duration) >= LINE_SLOW_COUNT
+        is_slow = able and len(recent) >= LINE_WINDOW and slow >= LINE_SLOW_COUNT
+        self.line_slow = able and line_slow
+        others = self._publish(self.line_slow, able and self.lower is not None)
+        if not able:
             return
-        if self.lower is None or now - self.changed_at < UP_AFTER_SECONDS:
+        playing = self.lower or self.variant
+        mine = self._bitrate(playing)
+        own_pid = getattr(self.share, "pid", 0)
+        known = [o for o in others if o.get("variant")]
+        rates = [self._bitrate(str(o["variant"])) for o in known]
+
+        def above(rate: float, other: dict) -> bool:
+            # Equal bitrates: the stream with the lower process number gives way first.
+            return rate > mine + 0.01 or (abs(rate - mine) <= 0.01 and int(other.get("pid") or 0) < own_pid)
+
+        highest = not any(above(r, o) for r, o in zip(rates, known))
+        if is_slow:
+            self.slow_since = self.slow_since or now
+        else:
+            self.slow_since = None
+        if now - self.changed_at < SETTLE_SECONDS:
+            return
+        others_slow = any(o.get("slow") for o in known)
+        lower = _bridge_mod.lower_variants(self.current.streams, playing)
+        if is_slow and lower and (highest or now - self.slow_since >= SHARE_WAIT_SECONDS):
+            why = (f"loads too slowly ({slow} of the last {len(recent)} segments took over {SLOW_LOAD:.0%} "
+                   f"of their time)")
+            self._enter_lower(lower[0], why if highest or not others else why + ", the other streams did not make room")
+            return
+        # Making room again only after the last step could show its effect in the others' downloads.
+        if (others_slow and not is_slow and lower and highest and any(r < mine - 0.01 for r in rates)
+                and now - self.changed_at >= SETTLE_SECONDS + 2 * LINE_WINDOW):
+            self._enter_lower(lower[0], "makes room for another stream on the line (it has the highest bitrate)")
+            return
+        if is_slow or others_slow or self.lower is None or now - self.changed_at < UP_AFTER_SECONDS:
             return
         window = [l for l in self.loads if l[0] >= now - UP_AFTER_SECONDS]
         if len(window) < 5:
@@ -1211,6 +1295,12 @@ class Splicer:
         between = [n for n in _bridge_mod.lower_variants(self.current.streams, self.variant)
                    if self.lower in _bridge_mod.lower_variants(self.current.streams, n)]
         target = between[-1] if between else self.variant
+        if known:
+            if any(r < mine - 0.01 and o.get("can_up") for r, o in zip(rates, known)):
+                return  # a stream with less that can still go up goes first
+            capacity = self.share.capacity_mbps() if self.share is not None else 0.0
+            if capacity > 0 and self._bitrate(target) * SHARE_MARGIN > capacity - sum(rates):
+                return  # the next quality does not fit into what the other streams leave
         factor = self._bitrate(target) / max(0.1, self._bitrate(self.lower))
         # The waiting time before the first byte stays; only the transfer grows with the bitrate.
         if sum(first + (seconds - first) * factor >= UP_LOAD * duration
@@ -1236,7 +1326,11 @@ class Splicer:
         if data:
             # Download and encode together must also fit into the segment's time.
             self._note_load(downloaded, segment.duration, self.clock() - started, first)
+        else:
+            self._note_load(max(downloaded, segment.duration or self.last_duration), segment.duration)  # counts as slow
+            self.lower_failures += 1
         if out:
+            self.lower_failures = 0
             self.write(out)
             self.written += len(out)
             self._content_written(out)
@@ -1244,6 +1338,7 @@ class Splicer:
             self.log(f"segment {segment.num} could not be scaled to {self.variant}, skipped")
         else:
             self.log(f"segment {segment.num} of the stream not downloaded, skipped")
+            self._cover_skip(segment)
         self.progress_at = self.clock()
         self.last_num = segment.num
         self.last_date = segment.date
@@ -1252,10 +1347,10 @@ class Splicer:
             self.scale_off = True
             self._leave_lower(f"the CPU needs {bridge.last_seconds:.1f} s for {segment.duration:.1f} s of video, "
                               f"scaling is off for this stream")
-        elif not data:
-            self._leave_lower("its segment did not load")
-        elif not out:
+        elif not out and data:
             self._leave_lower("scaling did not work")
+        elif self.lower_failures >= 3:
+            self._leave_lower(f"{self.lower_failures} of its segments in a row did not load")
         return True
 
     # main loop -----------------------------------------------------------------
@@ -1318,6 +1413,8 @@ class Splicer:
             self.current_ok = False
             self._start_rotation("playlist")
             return
+        # Keeps this stream counted while it writes nothing (ad card, search).
+        self._publish(self.line_slow, self.lower is not None and not self.scale_off)
         pending = self._pending(playlist)
         hold: set = set()
         if self.last_num is not None and not playlist.endlist:
