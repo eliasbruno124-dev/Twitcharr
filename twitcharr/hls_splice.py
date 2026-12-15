@@ -269,21 +269,29 @@ def proxy_label(proxy: str) -> str:
 
 
 def pick_variant(streams: dict, chain: str, wanted: str = "") -> str:
-    """Stream name to play: the one already playing if available, else the chain."""
+    """Stream name to play: the one already playing if available, else the chain.
+
+    The chain is read left to right twice. First only names the channel offers
+    as written ("720p" also as "720p30", Twitch's name for it), so a later,
+    lower entry wins over a guess: a chain measured for 1080p30 plays 720p60
+    on a channel without 1080p30, never its 1080p60 (15.12.2026). Only if no
+    entry matches, "720p" may stand for any frame rate of 720p.
+    """
     names = [n for n in streams if n not in ("best", "worst")]
     if wanted and wanted in streams:
         return wanted
-    for name in [c.strip() for c in chain.split(",") if c.strip()]:
+    entries = [c.strip() for c in chain.split(",") if c.strip()]
+    for name in entries:
         if name in ("best", "worst") and name in streams:
             url = streams[name].get("url")
             same = [n for n in names if streams[n].get("url") == url]
             return same[0] if same else name
-        if name in streams:
-            return name
-        # "720p" means the 30 fps variant on Twitch, otherwise any frame rate.
-        for candidate in (f"{name}30", *[n for n in names if re.fullmatch(rf"{re.escape(name)}\d+", n)]):
+        for candidate in (name, f"{name}30"):
             if candidate in streams:
                 return candidate
+    for name in entries:
+        for candidate in [n for n in names if re.fullmatch(rf"{re.escape(name)}\d+", n)]:
+            return candidate
     return pick_variant(streams, "best") if "best" in streams and chain != "best" else ""
 
 
