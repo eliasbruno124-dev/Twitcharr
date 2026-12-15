@@ -175,8 +175,10 @@ def remux_to_ts(ffmpeg: str, data: bytes, run=subprocess.run, timeout: float = 5
 class Bridge:
     """Runs the CPU encodes for one stream. Every call returns MPEG-TS bytes or None."""
 
+    # ultrafast: several streams may scale at once on a busy server (15.12.2026: with
+    # superfast four parallel streams needed 2.1-2.6 s per 2 s segment).
     def __init__(self, ffmpeg: str, fmt: tuple[int, int, int], info: TsInfo, *,
-                 preset: str = "superfast", run=subprocess.run, clock=time.monotonic):
+                 preset: str = "ultrafast", run=subprocess.run, clock=time.monotonic):
         self.ffmpeg = ffmpeg
         self.width, self.height, self.fps = fmt
         self.info = info
