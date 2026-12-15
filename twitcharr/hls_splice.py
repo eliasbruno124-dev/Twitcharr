@@ -586,6 +586,7 @@ class Splicer:
         self.slow_since: float | None = None
         self.lower_failures = 0
         self.line_slow = False
+        self.inits: dict = {}
         self.bridge = None
         self.bridge_off = not (ffmpeg or bridge_factory)  # no CPU work at all
         self.scale_off = False  # no lower variants (CPU too slow)
@@ -957,27 +958,38 @@ class Splicer:
 
     # writing -------------------------------------------------------------------
 
-    def _write_segment(self, segment: Segment) -> bool:
-        if segment.map_uri:
-            # Fragmented MP4 (a few channels): no MPEG-TS to re-encode or fill.
-            self.bridge_off = True
-        if self.lower is not None:
-            return self._write_scaled(segment)
-        if segment.map_uri and segment.map_uri != self.map_uri:
-            data = None
+    def _init_section(self, uri: str) -> bytes | None:
+        """The fMP4 initialization section (cached: every source and segment uses the same one)."""
+        if uri not in self.inits:
             for _ in range(SEGMENT_ATTEMPTS):
                 try:
-                    data = self.http_get(segment.map_uri, PLAYLIST_TIMEOUT_SECONDS)
+                    self.inits[uri] = self.http_get(uri, PLAYLIST_TIMEOUT_SECONDS)
                     break
                 except Exception:
                     continue
-            if data is None:
+            if len(self.inits) > 8:
+                self.inits.pop(next(iter(self.inits)))
+        return self.inits.get(uri)
+
+    def _write_segment(self, segment: Segment) -> bool:
+        # Fragmented MP4 (a few channels) becomes MPEG-TS before the muxer when
+        # ffmpeg is there; without it (tests, old setups) it passes as it is.
+        convert = bool(segment.map_uri and self.ffmpeg)
+        if segment.map_uri and not convert:
+            self.bridge_off = True
+        if self.lower is not None:
+            return self._write_scaled(segment)
+        init = b""
+        if segment.map_uri:
+            init = self._init_section(segment.map_uri)
+            if init is None:
                 return False
+        if segment.map_uri and not convert and segment.map_uri != self.map_uri:
             self.map_uri = segment.map_uri
             # Every source uses the same initialization section; write it only when it differs.
-            if data != self.map_bytes:
-                self.map_bytes = data
-                self.write(data)
+            if init != self.map_bytes:
+                self.map_bytes = init
+                self.write(init)
         written = 0
         keep = not self.bridge_off
         started = self.clock()
@@ -1002,6 +1014,13 @@ class Splicer:
                 # so a fragment goes out only complete.
                 if failed:
                     written = 0
+                elif parts and convert:
+                    ts = _bridge_mod.remux_to_ts(self.ffmpeg, init + b"".join(parts))
+                    parts[:] = [ts] if ts else []
+                    if ts:
+                        self.write(ts)
+                    else:
+                        written = 0
                 elif parts:
                     self.write(b"".join(parts))
                 if written or self.clock() - started > segment.duration:
@@ -1318,6 +1337,9 @@ class Splicer:
         buffer = bytearray()
         count, first, failed = self._fetch(segment.uri, self._segment_deadline(segment), buffer.extend)
         data = bytes(buffer) if count and not failed else None
+        if data and segment.map_uri:
+            init = self._init_section(segment.map_uri)
+            data = _bridge_mod.remux_to_ts(self.ffmpeg, init + data) if init and self.ffmpeg else None
         downloaded = self.clock() - started
         bridge = self._get_bridge()
         out = None

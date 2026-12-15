@@ -155,6 +155,23 @@ def _pes_pts(payload) -> int | None:
     return ((p[0] >> 1) & 0x07) << 30 | p[1] << 22 | (p[2] >> 1) << 15 | p[3] << 7 | p[4] >> 1
 
 
+def remux_to_ts(ffmpeg: str, data: bytes, run=subprocess.run, timeout: float = 5.0) -> bytes | None:
+    """One fragmented-MP4 segment (init + fragment) as MPEG-TS with Twitch's PIDs and its own timestamps.
+
+    A few channels come as fMP4 (measured 15.12.2026: all their variants,
+    with the same timestamps as each other). As MPEG-TS they get the same
+    handling as the others: ad break card, scaling, gap filling.
+    """
+    command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-copyts", "-i", "pipe:0",
+               "-map", "0:a:0", "-map", "0:v:0", "-streamid", "0:256", "-streamid", "1:257",
+               "-c", "copy", "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "pipe:1"]
+    try:
+        done = run(command, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 and done.stdout else None
+
+
 class Bridge:
     """Runs the CPU encodes for one stream. Every call returns MPEG-TS bytes or None."""
 

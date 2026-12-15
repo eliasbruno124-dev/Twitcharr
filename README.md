@@ -291,9 +291,10 @@ threads: 720p60 to 1080p60 2.7-4.6x, 360p to 1080p60 3.8-8.7x). If it takes more
 stream goes back to copying and stops scaling for that stream (the ad break
 card stays available). While scaling, download and encode together count as
 the segment's time. Channels that
-Twitch delivers as fragmented MP4 instead of MPEG-TS (rare) keep the behaviour
-of 1.4.4: the picture waits during an ad, no scaling; their fragments are
-passed on only complete (a cut-off fragment would stop the muxer). Without the DejaVu
+Twitch delivers as fragmented MP4 instead of MPEG-TS (a few, e.g. measured on
+three of 13 live channels) are repacked to MPEG-TS segment by segment before
+the muxer (no re-encode, original timestamps), so they get the same card,
+scaling and gap filling. Without the DejaVu
 fonts of the Dispatcharr image there is no card either.
 
 Dispatcharr's log shows each change as an info line, for example
