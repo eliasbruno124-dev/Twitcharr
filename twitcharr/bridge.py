@@ -1,0 +1,305 @@
+"""Keep one output resolution for the whole stream: re-encode on the CPU when needed.
+
+Emby's and Jellyfin's VAAPI transcoding aborts when the resolution changes
+mid-stream (measured 09.12.2026), so the stream keeps the format it started
+with (resolution and frame rate of the starting variant, "R"). Normally every
+segment is copied 1:1. Two cases go through the bridge instead:
+
+- The line gets too slow for R: a lower variant of the same session is
+  downloaded and each segment is scaled back to R with libx264. Twitch's
+  variants share segment numbers, timestamps and the audio track, so the
+  re-encoded segment keeps its original timestamps (-copyts) and audio
+  (copy) and slots in between copied segments without a jump.
+- No source is ad-free in time: instead of a frozen picture the stream shows
+  an "Ad break" card with the channel name and the time left, with silence,
+  one piece per ad segment, until the content continues.
+
+Twitch writes audio on PID 0x100 and video on PID 0x101; re-encoded segments
+use the same PIDs (the muxer reads one continuous MPEG-TS: other PIDs
+corrupt it).
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+
+TS_PACKET_SIZE = 188
+PTS_CLOCK = 90000.0
+PTS_WRAP = 1 << 33
+# Twitch's width for each variant height.
+WIDTHS = {1080: 1920, 936: 1664, 900: 1600, 720: 1280, 540: 960, 480: 852, 360: 640, 160: 284}
+ADTS_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+# A re-encode slower than this share of the segment duration cannot keep up for long.
+SLOW_SHARE = 0.8
+# The ad break card counts down from this many seconds; longer breaks show
+# the full time until the rest fits. Pieces are cut from it per ad segment.
+CARD_SECONDS = 120
+PIECE_SECONDS = 2.5
+FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+FONT_REGULAR = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+
+
+def variant_format(name: str) -> tuple[int, int, int] | None:
+    """(width, height, fps) of a Twitch variant name: "1080p60" -> (1920, 1080, 60), "720p" -> 30 fps."""
+    match = re.fullmatch(r"(\d+)p(\d+)?(?: \(source\))?", (name or "").strip())
+    if not match:
+        return None
+    height = int(match.group(1))
+    width = WIDTHS.get(height, int(round(height * 16 / 9 / 2)) * 2)
+    return width, height, int(match.group(2) or 30)
+
+
+def lower_variants(streams: dict, name: str) -> list[str]:
+    """Variants of this session below `name`, best first (lower resolution, or same with fewer fps)."""
+    top = variant_format(name)
+    if top is None:
+        return []
+    found = []
+    for other in streams:
+        fmt = variant_format(other)
+        if fmt is None or other == name:
+            continue
+        if (fmt[1], fmt[2]) < (top[1], top[2]):
+            found.append((fmt[1], fmt[2], other))
+    return [n for _, _, n in sorted(found, reverse=True)]
+
+
+class TsInfo:
+    """What the next filler segment has to match: PIDs, audio format and where the video ends."""
+
+    def __init__(self):
+        self.pmt_pid: int | None = None
+        self.video_pid: int | None = None
+        self.audio_pid: int | None = None
+        self.sample_rate = 48000
+        self.channels = 2
+        self.video_end: float | None = None  # seconds (PTS of the last frame + one frame)
+        self.frame = 1 / 30
+
+    def scan(self, data: bytes) -> None:
+        view = memoryview(data)
+        last = None
+        pts_seen: list[int] = []
+        for offset in range(0, len(view) - TS_PACKET_SIZE + 1, TS_PACKET_SIZE):
+            packet = view[offset:offset + TS_PACKET_SIZE]
+            if packet[0] != 0x47:
+                continue
+            pusi = packet[1] & 0x40
+            pid = ((packet[1] & 0x1F) << 8) | packet[2]
+            if not pusi:
+                continue
+            start = 4
+            if packet[3] & 0x20:
+                start += 1 + packet[4]
+            if start >= TS_PACKET_SIZE:
+                continue
+            payload = packet[start:]
+            if pid == 0:
+                self._pat(payload)
+            elif pid == self.pmt_pid:
+                self._pmt(payload)
+            elif pid in (self.video_pid, self.audio_pid) and len(payload) > 14 and payload[0:3] == b"\x00\x00\x01":
+                pts = _pes_pts(payload)
+                if pts is None:
+                    continue
+                if pid == self.video_pid:
+                    pts_seen.append(pts)
+                    last = pts if last is None or (pts - last) % PTS_WRAP < PTS_WRAP // 2 else last
+                else:
+                    self._adts(payload)
+        if last is not None:
+            ordered = sorted(pts_seen)
+            steps = [b - a for a, b in zip(ordered, ordered[1:]) if 0 < b - a < PTS_CLOCK]
+            if steps:
+                self.frame = sorted(steps)[len(steps) // 2] / PTS_CLOCK
+            self.video_end = last / PTS_CLOCK + self.frame
+
+    def _pat(self, payload) -> None:
+        section = payload[1 + payload[0]:]
+        if len(section) >= 12:
+            self.pmt_pid = ((section[10] & 0x1F) << 8) | section[11]
+
+    def _pmt(self, payload) -> None:
+        section = payload[1 + payload[0]:]
+        if len(section) < 12:
+            return
+        length = ((section[1] & 0x0F) << 8) | section[2]
+        info = ((section[10] & 0x0F) << 8) | section[11]
+        pos, end = 12 + info, min(len(section), 3 + length - 4)
+        while pos + 5 <= end:
+            kind = section[pos]
+            pid = ((section[pos + 1] & 0x1F) << 8) | section[pos + 2]
+            if kind in (0x1B, 0x24) and self.video_pid is None:
+                self.video_pid = pid
+            elif kind in (0x0F, 0x11) and self.audio_pid is None:
+                self.audio_pid = pid
+            pos += 5 + (((section[pos + 3] & 0x0F) << 8) | section[pos + 4])
+
+    def _adts(self, payload) -> None:
+        body = payload[9 + payload[8]:]
+        if len(body) >= 4 and body[0] == 0xFF and (body[1] & 0xF0) == 0xF0:
+            index = (body[2] >> 2) & 0x0F
+            if index < len(ADTS_RATES):
+                self.sample_rate = ADTS_RATES[index]
+            self.channels = ((body[2] & 0x01) << 2) | (body[3] >> 6) or 2
+
+
+def _pes_pts(payload) -> int | None:
+    if len(payload) < 14 or not payload[7] & 0x80:
+        return None
+    p = payload[9:14]
+    return ((p[0] >> 1) & 0x07) << 30 | p[1] << 22 | (p[2] >> 1) << 15 | p[3] << 7 | p[4] >> 1
+
+
+class Bridge:
+    """Runs the CPU encodes for one stream. Every call returns MPEG-TS bytes or None."""
+
+    def __init__(self, ffmpeg: str, fmt: tuple[int, int, int], info: TsInfo, *,
+                 preset: str = "superfast", run=subprocess.run, clock=time.monotonic):
+        self.ffmpeg = ffmpeg
+        self.width, self.height, self.fps = fmt
+        self.info = info
+        self.preset = preset
+        self.run = run
+        self.clock = clock
+        self.slow: list[bool] = []  # last encodes: slower than SLOW_SHARE of real time?
+        self.last_seconds = 0.0
+        self.workdir = tempfile.mkdtemp(prefix="twitcharr-bridge-")
+        self.template: str | None = None
+        self.measured = False  # width/height taken from a real picture of the stream
+
+    def close(self) -> None:
+        shutil.rmtree(self.workdir, ignore_errors=True)
+        self.template = None
+
+    def _pids(self) -> list[str]:
+        # Output stream 0 is audio, 1 is video (mapped in that order), like Twitch.
+        return ["-streamid", f"0:{self.info.audio_pid or 0x100}", "-streamid", f"1:{self.info.video_pid or 0x101}"]
+
+    def _x264(self, bitrate_mbps: float, gop: int) -> list[str]:
+        rate = f"{max(0.5, bitrate_mbps):.1f}M"
+        return ["-c:v", "libx264", "-preset", self.preset, "-profile:v", "high", "-pix_fmt", "yuv420p",
+                "-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0", "-bf", "0",
+                "-b:v", rate, "-maxrate", rate, "-bufsize", rate]
+
+    def _call(self, command: list[str], data: bytes | None, timeout: float) -> bytes | None:
+        try:
+            done = self.run(command, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return done.stdout if done.returncode == 0 and done.stdout else None
+
+    def too_slow(self) -> bool:
+        """Two of the last three encodes needed more than SLOW_SHARE of real time."""
+        return sum(self.slow[-3:]) >= 2
+
+    def scale(self, data: bytes, duration: float, bitrate_mbps: float) -> bytes | None:
+        """One segment of a lower variant, scaled to the stream's format, original timestamps."""
+        if not self.measured:
+            return None  # the stream's real size is not known yet (e.g. not 16:9)
+        gop = max(1, int(round(self.fps * max(duration, 0.5))))
+        command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-copyts", "-f", "mpegts", "-i", "pipe:0",
+                   # Audio is required: without it video would become output 0 and get the audio PID.
+                   "-map", "0:a:0", "-map", "0:v:0", *self._pids(),
+                   "-vf", f"scale={self.width}:{self.height}:flags=bicubic,fps={self.fps}",
+                   *self._x264(bitrate_mbps, gop), "-c:a", "copy",
+                   "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "pipe:1"]
+        started = self.clock()
+        out = self._call(command, data, max(4.0, duration * 2))
+        self.last_seconds = self.clock() - started
+        self.slow = (self.slow + [self.last_seconds > SLOW_SHARE * max(duration, 0.5)])[-5:]
+        return out
+
+    def _nice(self):
+        # Background work must not take CPU from the streams that are playing.
+        try:
+            os.nice(10)
+        except OSError:
+            pass
+
+    def measure(self, segment: bytes) -> bool:
+        """Take the stream's real size from one decoded picture (also for channels that are not 16:9)."""
+        picture = os.path.join(self.workdir, "size.png")
+        self._call([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i", "pipe:0",
+                    "-map", "0:v:0", "-frames:v", "1", "-f", "image2", picture], segment, 5.0)
+        try:
+            with open(picture, "rb") as f:
+                head = f.read(24)
+            os.remove(picture)
+        except OSError:
+            return False
+        if head[:8] != b"\x89PNG\r\n\x1a\n":
+            return False
+        self.width = int.from_bytes(head[16:20], "big")
+        self.height = int.from_bytes(head[20:24], "big")
+        self.measured = True
+        return True
+
+    def prepare_card(self, channel: str) -> bool:
+        """Build the ad break card once per stream: CARD_SECONDS of a countdown, a keyframe every second.
+
+        "Ad break", the channel name and "back in m:ss" on a dark background,
+        with silence; a piece cut from it at the right second shows the time
+        left. About 10 s of CPU at low priority, in a worker thread.
+        """
+        template = os.path.join(self.workdir, "card.ts")
+        bold, regular = FONT_BOLD, FONT_REGULAR
+        if not (os.path.exists(bold) and os.path.exists(regular)):
+            return False
+        name = re.sub(r"[^A-Za-z0-9_ -]", "", channel)[:40]
+        scale = self.height / 1080.0
+        size = lambda px: max(8, int(px * scale))  # noqa: E731
+        left = (f"%{{eif\\:trunc(({CARD_SECONDS}-t)/60)\\:d}}\\:"
+                f"%{{eif\\:mod(trunc({CARD_SECONDS}-t)\\,60)\\:d\\:2}}")
+        text = (f"drawtext=fontfile={bold}:text='Ad break':fontcolor=white:fontsize={size(96)}:"
+                f"x=(w-tw)/2:y=h/2-{size(160)},"
+                f"drawtext=fontfile={regular}:text='{name}':fontcolor=0xbf94ff:fontsize={size(64)}:"
+                f"x=(w-tw)/2:y=h/2-{size(20)},"
+                f"drawtext=fontfile={regular}:text='back in {left}':fontcolor=0xadadb8:fontsize={size(56)}:"
+                f"x=(w-tw)/2:y=h/2+{size(90)},format=yuv420p")
+        layout = "stereo" if self.info.channels == 2 else ("mono" if self.info.channels == 1 else f"{self.info.channels}c")
+        command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                   "-f", "lavfi", "-i", f"color=c=0x18181b:s={self.width}x{self.height}:r={self.fps}",
+                   "-f", "lavfi", "-i", f"anullsrc=r={self.info.sample_rate}:cl={layout}",
+                   "-t", str(CARD_SECONDS), "-map", "1:a", "-map", "0:v", *self._pids(), "-vf", text,
+                   *self._x264(1.0, self.fps), "-preset", "ultrafast", "-tune", "stillimage",
+                   "-c:a", "aac", "-ar", str(self.info.sample_rate), "-b:a", "128k",
+                   "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", template]
+        try:
+            self.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120.0,
+                     preexec_fn=self._nice)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if os.path.exists(template) and os.path.getsize(template) > 0:
+            self.template = template
+        return self.template is not None
+
+    def filler(self, start: float, duration: float, remaining: float) -> bytes | None:
+        """`duration` seconds of the card, timestamps from `start`, countdown showing `remaining`."""
+        template = self.template
+        if template is None:
+            return None
+        out = b""
+        while duration > 0.001:
+            piece = min(duration, PIECE_SECONDS)
+            # One frame short: the content after an ad must not start before the card ends.
+            length = max(piece - 1.0 / self.fps, 1.0 / self.fps)
+            # Whole seconds: the card has a keyframe at every second.
+            offset = min(max(0, int(round(CARD_SECONDS - remaining))), CARD_SECONDS - int(PIECE_SECONDS) - 1)
+            command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", str(offset), "-i", template,
+                       "-t", f"{length:.3f}", "-map", "0:a", "-map", "0:v", *self._pids(),
+                       "-c", "copy", "-output_ts_offset", f"{start % (PTS_WRAP / PTS_CLOCK):.6f}",
+                       "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "pipe:1"]
+            data = self._call(command, None, 3.0)
+            if not data:
+                return out or None
+            out += data
+            start += piece
+            duration -= piece
+            remaining -= piece
+        return out
