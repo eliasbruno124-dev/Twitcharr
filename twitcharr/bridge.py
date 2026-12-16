@@ -20,6 +20,7 @@ corrupt it).
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -192,6 +193,9 @@ class Bridge:
         self.countdown = False  # template is the full countdown card (else a short card without one)
         self.cache_dir = cache_dir
         self.measured = False  # width/height taken from a real picture of the stream
+        self.sar = "1/1"
+        self.color: dict = {"color_range": "tv", "color_space": "bt709", "color_primaries": "bt709",
+                            "color_transfer": "bt709"}
 
     def close(self) -> None:
         shutil.rmtree(self.workdir, ignore_errors=True)
@@ -205,7 +209,7 @@ class Bridge:
         rate = f"{max(0.5, bitrate_mbps):.1f}M"
         return ["-c:v", "libx264", "-preset", self.preset, "-profile:v", "high", "-pix_fmt", "yuv420p",
                 "-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0", "-bf", "0",
-                "-b:v", rate, "-maxrate", rate, "-bufsize", rate]
+                "-b:v", rate, "-maxrate", rate, "-bufsize", rate, *self._colour()]
 
     def _call(self, command: list[str], data: bytes | None, timeout: float) -> bytes | None:
         try:
@@ -227,7 +231,7 @@ class Bridge:
         command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-copyts", "-f", "mpegts", "-i", "pipe:0",
                    # Audio is required: without it video would become output 0 and get the audio PID.
                    "-map", "0:a:0", "-map", "0:v:0", *self._pids(),
-                   "-vf", f"scale={self.width}:{self.height}:flags=bicubic,fps={self.fps}",
+                   "-vf", f"scale={self.width}:{self.height}:flags=bicubic,fps={self.fps},{self._picture()}",
                    *self._x264(bitrate_mbps, gop), "-c:a", "copy",
                    "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "pipe:1"]
         started = self.clock()
@@ -244,22 +248,45 @@ class Bridge:
             pass
 
     def measure(self, segment: bytes) -> bool:
-        """Take the stream's real size from one decoded picture (also for channels that are not 16:9)."""
-        picture = os.path.join(self.workdir, "size.png")
-        self._call([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "mpegts", "-i", "pipe:0",
-                    "-map", "0:v:0", "-frames:v", "1", "-f", "image2", picture], segment, 5.0)
+        """Take the stream's real picture format from one decoded frame.
+
+        Size (also for channels that are not 16:9), aspect ratio and colour
+        description. Embys ffmpeg rebuilds its filters whenever one of them
+        changes between frames, and with VAAPI that rebuild fails ("Error
+        reinitializing filters", measured 16.12.2026 when a scaled segment had
+        no aspect ratio): card and scaled segments must carry exactly these values.
+        """
+        probe = os.path.join(os.path.dirname(self.ffmpeg), "ffprobe") if os.path.dirname(self.ffmpeg) else "ffprobe"
+        out = self._call([probe, "-v", "error", "-f", "mpegts", "-i", "pipe:0", "-select_streams", "v:0",
+                          "-read_intervals", "%+#1", "-show_entries",
+                          "frame=width,height,sample_aspect_ratio,color_range,color_space,color_primaries,color_transfer",
+                          "-of", "json"], segment, 5.0)
         try:
-            with open(picture, "rb") as f:
-                head = f.read(24)
-            os.remove(picture)
-        except OSError:
+            frame = json.loads(out or b"{}").get("frames", [])[0]
+            self.width, self.height = int(frame["width"]), int(frame["height"])
+        except (ValueError, IndexError, KeyError, TypeError):
             return False
-        if head[:8] != b"\x89PNG\r\n\x1a\n":
-            return False
-        self.width = int.from_bytes(head[16:20], "big")
-        self.height = int.from_bytes(head[20:24], "big")
+        sar = str(frame.get("sample_aspect_ratio") or "1:1")
+        self.sar = sar.replace(":", "/") if re.fullmatch(r"\d+:\d+", sar) and not sar.startswith("0") else "1/1"
+        self.color = {key: str(frame[key]) for key in ("color_range", "color_space", "color_primaries", "color_transfer")
+                      if frame.get(key) and frame.get(key) != "unknown"}
         self.measured = True
         return True
+
+    def _picture(self) -> str:
+        """Filter tail that gives every encoded frame the stream's aspect ratio."""
+        names = {"color_range": "range", "color_space": "colorspace", "color_primaries": "color_primaries",
+                 "color_transfer": "color_trc"}
+        tags = ":".join(f"{names[k]}={v}" for k, v in self.color.items())
+        return f"setsar={self.sar}" + (f",setparams={tags}" if tags else "")
+
+    def _colour(self) -> list[str]:
+        names = {"color_range": "-color_range", "color_space": "-colorspace",
+                 "color_primaries": "-color_primaries", "color_transfer": "-color_trc"}
+        args: list[str] = []
+        for key, value in self.color.items():
+            args += [names[key], value]
+        return args
 
     def _card_command(self, name: str, seconds: int, countdown: bool, target: str) -> list[str]:
         scale = self.height / 1080.0
@@ -277,7 +304,7 @@ class Bridge:
         return [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                 "-f", "lavfi", "-i", f"color=c=0x18181b:s={self.width}x{self.height}:r={self.fps}",
                 "-f", "lavfi", "-i", f"anullsrc=r={self.info.sample_rate}:cl={layout}",
-                "-t", str(seconds), "-map", "1:a", "-map", "0:v", *self._pids(), "-vf", text + ",format=yuv420p",
+                "-t", str(seconds), "-map", "1:a", "-map", "0:v", *self._pids(), "-vf", text + f",format=yuv420p,{self._picture()}",
                 *self._x264(1.0, self.fps), "-preset", "ultrafast", "-tune", "stillimage",
                 "-c:a", "aac", "-ar", str(self.info.sample_rate), "-b:a", "128k",
                 "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", target]
@@ -305,7 +332,7 @@ class Bridge:
         name = re.sub(r"[^A-Za-z0-9_ -]", "", channel)[:40]
         key = re.sub(r"[^A-Za-z0-9_-]", "_", f"{name}-{self.width}x{self.height}-{self.fps}-"
                                               f"{self.info.sample_rate}-{self.info.channels}-{self.info.audio_pid}-"
-                                              f"{self.info.video_pid}-v1")
+                                              f"{self.info.video_pid}-{self.sar}-{'-'.join(self.color.values())}-v2")
         cache = os.path.join(self.cache_dir, "cards") if self.cache_dir else ""
         cached = os.path.join(cache, f"{key}.ts") if cache else ""
         if cached and os.path.exists(cached) and os.path.getsize(cached) > 0:
