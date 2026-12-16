@@ -62,6 +62,7 @@ PLAYLIST_TIMEOUT_SECONDS = 6.0
 # A failed resolve counts as this slow when proxies are ordered.
 FAILED_RESOLVE_SECONDS = 15.0
 SEGMENT_ATTEMPTS = 2
+TEST_AD_FILENAME = "test_ad.json"  # TEST ONLY, see Splicer._read_test_ad
 TS_PACKET = 188
 DEFAULT_WEAVER_PROXIES = ("chromium.api.cdn-perfprod.com:2023", "firefox.api.cdn-perfprod.com:2023")
 # A variant playlist through an HTTP proxy took 1.1-1.2 s (at most 3.2 s).
@@ -627,6 +628,7 @@ class Splicer:
         self.ffmpeg = ffmpeg
         self.data_dir = data_dir
         # With ffmpeg everything written is MPEG-TS (fMP4 is repacked): counters are renumbered.
+        self.test_ad = self._read_test_ad(data_dir) if data_dir else None  # TEST ONLY
         self.ccfix = _ContinuityFixer(write) if ffmpeg else None
         if self.ccfix is not None:
             self.write = self.ccfix.write
@@ -734,7 +736,36 @@ class Splicer:
             text = self.http_get(url, WEAVER_TIMEOUT_SECONDS, via=via)
         else:
             text = self.http_get(url, PLAYLIST_TIMEOUT_SECONDS)
-        return parse_playlist(text.decode("utf-8", errors="replace"), url, self.parser)
+        playlist = parse_playlist(text.decode("utf-8", errors="replace"), url, self.parser)
+        if self.test_ad is not None:
+            self._mark_test_ad(playlist)
+        return playlist
+
+    # TEST ONLY: simulated ad break -------------------------------------------
+    # Twitch ads cannot be forced. For testing the ad break card through a
+    # media server, a file TEST_AD_FILENAME in the data folder makes every
+    # source "play an ad" for one channel: {"login": "...", "after": 60,
+    # "seconds": 30, "until": <Unix time>}. Only streams of that channel that
+    # start before "until" are affected; without the file nothing changes.
+
+    def _read_test_ad(self, data_dir: str) -> tuple[float, float] | None:
+        try:
+            with open(os.path.join(data_dir, TEST_AD_FILENAME), encoding="utf-8") as f:
+                spec = json.load(f)
+            if str(spec.get("login", "")).lower() != self.login.lower() or time.time() > float(spec["until"]):
+                return None
+            start = time.time() + float(spec.get("after", 60))
+            return start, start + float(spec.get("seconds", 30))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
+    def _mark_test_ad(self, playlist: Playlist) -> None:
+        start, end = self.test_ad
+        for segment in playlist.segments:
+            if segment.date is not None and start <= segment.date < end:
+                segment.ad = True
+        if not any(a == start for a, _ in playlist.ad_ranges):
+            playlist.ad_ranges.append((start, end))
 
     # positions -----------------------------------------------------------------
 
