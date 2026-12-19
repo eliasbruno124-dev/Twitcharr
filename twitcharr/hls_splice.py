@@ -26,6 +26,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -78,6 +79,14 @@ SLOW_TOTAL = 0.9
 # segment fast enough that the higher one would have needed < UP_LOAD.
 UP_AFTER_SECONDS = 60.0
 UP_LOAD = 0.5
+# A step up that has to be taken back within UP_HOLD_SECONDS failed: the next
+# attempt waits twice as long (at most UP_WAIT_MAX_SECONDS) and needs more room
+# (UP_LOAD times UP_FAIL_FACTOR per failure). On a busy line the quality
+# otherwise swung between two steps every 1-2 minutes (16.12.2026: 17 times in
+# 50 minutes). After UP_HOLD_SECONDS at the higher step everything resets.
+UP_HOLD_SECONDS = 600.0
+UP_WAIT_MAX_SECONDS = 960.0
+UP_FAIL_FACTOR = 0.8
 # No other quality change within this long after the last one.
 SETTLE_SECONDS = 10.0
 # Several streams on one line: the one with the highest bitrate steps down
@@ -635,7 +644,13 @@ class Splicer:
         self.bridge_factory = bridge_factory
         self.share = share  # bandwidth.StreamShare: the other streams on the same line
         self.slow_since: float | None = None
+        self.up_wait = UP_AFTER_SECONDS
+        self.up_fails = 0
+        self.last_up: float | None = None
         self.lower_failures = 0
+        self.scale_failed = False
+        self.encoder: threading.Thread | None = None
+        self.encode_queue = None
         self.line_slow = False
         self.inits: dict = {}
         self.bridge = None
@@ -1065,6 +1080,7 @@ class Splicer:
         self._boundary()
         if self.lower is not None:
             return self._write_scaled(segment)
+        self._drain_encoder()
         init = b""
         if segment.map_uri:
             init = self._init_section(segment.map_uri)
@@ -1195,6 +1211,7 @@ class Splicer:
 
     def _fill(self, segment: Segment, remaining: float) -> bool:
         """Replace one ad segment with a piece of the ad break card; False if that is not possible."""
+        self._drain_encoder()
         bridge = self._get_bridge()
         if bridge is None or self.filler_off:
             return False
@@ -1230,6 +1247,8 @@ class Splicer:
         if self.last_date is None or segment.date is None or self.ts_info is None or self.ts_info.video_end is None:
             return
         gap = segment.date - (self.last_date + self.last_duration)
+        if gap >= 1.0:
+            self._drain_encoder()
         bridge = self._get_bridge()
         if gap < 1.0 or bridge is None or bridge.template is None or self.filler_off:
             return
@@ -1333,6 +1352,7 @@ class Splicer:
         if not url or self.scale_off or self._get_bridge() is None:
             return
         before = self.lower or self.variant
+        self._note_step(up=self._bitrate(name) > self._bitrate(before))
         self.lower, self.lower_url = name, url
         self.lower_since = self.changed_at = self.clock()
         self.loads = []
@@ -1342,11 +1362,22 @@ class Splicer:
         if self.lower is None:
             return
         spent = self.clock() - self.lower_since
+        self._note_step(up=True)
         self.log(f"stream back at {self.variant} copied 1:1 after {spent:.0f} s at {self.lower} ({why})")
         self.lower = self.lower_url = None
         self.lower_failures = 0
         self.changed_at = self.clock()
         self.loads = []
+
+    def _note_step(self, up: bool) -> None:
+        """Hysteresis for steps up (see UP_HOLD_SECONDS)."""
+        now = self.clock()
+        if up:
+            self.last_up = now
+        elif self.last_up is not None and now - self.last_up < UP_HOLD_SECONDS:
+            self.up_fails += 1
+            self.up_wait = min(self.up_wait * 2, UP_WAIT_MAX_SECONDS)
+            self.last_up = None
 
     def _adapt(self) -> None:
         """Follow the line: one variant down when downloads get slow, back up when there is room again.
@@ -1395,7 +1426,9 @@ class Splicer:
                 and now - self.changed_at >= SETTLE_SECONDS + 2 * LINE_WINDOW):
             self._enter_lower(lower[0], "makes room for another stream on the line (it has the highest bitrate)")
             return
-        if is_slow or others_slow or self.lower is None or now - self.changed_at < UP_AFTER_SECONDS:
+        if self.last_up is not None and now - self.last_up >= UP_HOLD_SECONDS:
+            self.up_wait, self.up_fails, self.last_up = UP_AFTER_SECONDS, 0, None  # the step up held
+        if is_slow or others_slow or self.lower is None or now - self.changed_at < self.up_wait:
             return
         window = [l for l in self.loads if l[0] >= now - UP_AFTER_SECONDS]
         if len(window) < 5:
@@ -1412,7 +1445,8 @@ class Splicer:
                 return  # the next quality does not fit into what the other streams leave
         factor = self._bitrate(target) / max(0.1, self._bitrate(self.lower))
         # The waiting time before the first byte stays; only the transfer grows with the bitrate.
-        if sum(first + (seconds - first) * factor >= UP_LOAD * duration
+        need = UP_LOAD * UP_FAIL_FACTOR ** self.up_fails
+        if sum(first + (seconds - first) * factor >= need * duration
                for _, seconds, duration, _, first in window) <= 1:
             if target == self.variant:
                 self._leave_lower(f"the line has room again for {self.variant}")
@@ -1420,7 +1454,13 @@ class Splicer:
                 self._enter_lower(target, "has room again for more")
 
     def _write_scaled(self, segment: Segment) -> bool:
-        """Download a segment of the lower variant, scale it to the stream's format and write it."""
+        """Download a segment of the lower variant; a worker scales it to the stream's format and writes it.
+
+        Download and encode overlap: the next segment downloads while the
+        previous one is encoded. One after the other, a slow line plus the
+        encode added up to more than the segment's time (16.12.2026: 54 short
+        stalls in 50 minutes at 360p/480p).
+        """
         started = self.clock()
         if self.stopped.is_set():
             return False
@@ -1432,23 +1472,15 @@ class Splicer:
             data = _bridge_mod.remux_to_ts(self.ffmpeg, init + data) if init and self.ffmpeg else None
         downloaded = self.clock() - started
         bridge = self._get_bridge()
-        out = None
-        if data and bridge is not None:
-            out = bridge.scale(data, segment.duration or self.last_duration, self._bitrate(self.variant))
         if data:
-            # Download and encode together must also fit into the segment's time.
-            self._note_load(downloaded, segment.duration, self.clock() - started, first)
+            self._note_load(downloaded, segment.duration, None, first)
         else:
             self._note_load(max(downloaded, segment.duration or self.last_duration), segment.duration)  # counts as slow
             self.lower_failures += 1
-        if out:
-            self.lower_failures = 0
-            self.write(out)
-            self.written += len(out)
-            self._content_written(out)
-        elif data:
-            self.log(f"segment {segment.num} could not be scaled to {self.variant}, skipped")
+        if data and bridge is not None:
+            self._encode_async(segment, data, bridge)
         else:
+            self._drain_encoder()
             self.log(f"segment {segment.num} of the stream not downloaded, skipped")
             self._cover_skip(segment)
         self.progress_at = self.clock()
@@ -1456,14 +1488,63 @@ class Splicer:
         self.last_date = segment.date
         self.last_duration = segment.duration or self.last_duration
         if bridge is not None and bridge.too_slow():
+            self._drain_encoder()
             self.scale_off = True
             self._leave_lower(f"the CPU needs {bridge.last_seconds:.1f} s for {segment.duration:.1f} s of video, "
                               f"scaling is off for this stream")
-        elif not out and data:
+        elif self.scale_failed:
+            self.scale_failed = False
+            self._drain_encoder()
             self._leave_lower("scaling did not work")
         elif self.lower_failures >= 3:
+            self._drain_encoder()
             self._leave_lower(f"{self.lower_failures} of its segments in a row did not load")
         return True
+
+    def _encode_async(self, segment: Segment, data: bytes, bridge) -> None:
+        """Queue one segment for the encoder thread (at most two wait; the download waits then)."""
+        if self.encoder is None:
+            self.encode_queue = queue.Queue(maxsize=2)
+            self.encoder = threading.Thread(target=self._encoder_loop, daemon=True)
+            self.encoder.start()
+        while not self.stopped.is_set():
+            try:
+                self.encode_queue.put((segment, data, bridge), timeout=0.5)
+                return
+            except queue.Full:
+                continue
+
+    def _encoder_loop(self) -> None:
+        while not self.stopped.is_set():
+            try:
+                item = self.encode_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                segment, data, bridge = item
+                out = bridge.scale(data, segment.duration or self.last_duration, self._bitrate(self.variant))
+                if out and not self.stopped.is_set():
+                    self.lower_failures = 0
+                    self._boundary()
+                    self.write(out)
+                    self.written += len(out)
+                    self._content_written(out)
+                elif not out:
+                    self.log(f"segment {segment.num} could not be scaled to {self.variant}, skipped")
+                    self.scale_failed = True
+            except Exception as exc:  # never let the encoder thread die silently
+                self.log(f"segment could not be scaled ({type(exc).__name__}), skipped")
+                self.scale_failed = True
+            finally:
+                self.encode_queue.task_done()
+
+    def _drain_encoder(self) -> None:
+        """Wait until every queued segment is written: nothing else may go out in between."""
+        if self.encoder is None:
+            return
+        deadline = time.monotonic() + 15.0
+        while self.encode_queue.unfinished_tasks and time.monotonic() < deadline and not self.stopped.is_set():
+            time.sleep(0.02)
 
     # main loop -----------------------------------------------------------------
 
