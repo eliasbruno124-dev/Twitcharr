@@ -1,6 +1,6 @@
 {
   "name": "Twitcharr",
-  "version": "1.4.4",
+  "version": "1.4.5",
   "description": "A polished Twitch Live TV lineup for Dispatcharr. Add channels or discovery rules, then sync channels, streams and XMLTV guide data using anonymous Twitch metadata only. No OAuth, Client ID, Client Secret or Twitch sign-in required.",
   "author": "eliasbruno124",
   "maintainers": ["eliasbruno124-dev"],
@@ -74,7 +74,7 @@
         {"value": "720p", "label": "720p"},
         {"value": "480p", "label": "480p"}
       ],
-      "description": "Automatic measures your internet connection for up to 2 seconds before each stream starts and plays the best quality it can carry, 50 and 60 fps included; the stream keeps it. A fixed maximum helps when a device on weak Wi-Fi stutters. Streams without that exact quality fall back to the next lower one."
+      "description": "Automatic measures your internet connection for up to 2 seconds before each stream starts and plays the best quality it can carry, 50 and 60 fps included; the stream keeps that resolution, and on a slow line a lower quality is scaled up to it. A fixed maximum helps when a device on weak Wi-Fi stutters. Streams without that exact quality fall back to the next lower one."
     },
     {
       "id": "include_offline",
@@ -152,7 +152,7 @@
       "label": "Ad blocker",
       "type": "boolean",
       "default": true,
-      "description": "Plays through the ad-free ttv.lol proxies (server list fetched and tested automatically). If an ad comes through anyway, Twitcharr switches to another proxy that has the stream without the ad and continues at exactly the same point, without a jump or a change of resolution; only if no proxy is ad-free, it tries the embedded Twitch player. It keeps searching until a source has picture."
+      "description": "Plays through the ad-free ttv.lol proxies (server list fetched and tested automatically). If an ad comes through anyway, Twitcharr switches to another proxy that has the stream without the ad and continues at exactly the same point, without a jump or a change of resolution; only if no proxy is ad-free, it tries the embedded Twitch player. It keeps searching until a source has picture. Playlists are also asked for through the TTV LOL PRO HTTP proxies, which keeps Twitch's newer ads away; if nothing is ad-free in time, an 'Ad break' card with a countdown keeps the picture moving."
     },
     {
       "id": "media_server_url",

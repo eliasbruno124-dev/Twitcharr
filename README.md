@@ -51,7 +51,7 @@ change on Twitch's side can occasionally break a stream until it is fixed.
 | Channel profiles | Adds managed channels to Dispatcharr channel profiles: globally via the **Channel profiles** setting, per entry via `name(profile1, profile2)`. |
 | Dispatcharr objects | Creates and updates Twitcharr-owned Channels, Streams, a Channel Group, an EPG source, one StreamProfile, and an Emby-safe OutputProfile. |
 | Guide data | Writes Dispatcharr `EPGData` / `ProgramData` rows and `<data_dir>/twitch.xmltv`. |
-| Ad-free playback | Plays through the ttv.lol proxies and reads Twitch's playlist itself. When ad segments show up, Twitcharr asks all proxies at once and continues with the first one that has the stream without the ad, at exactly the next segment: all proxies and the embedded Twitch player serve the same segments, so there is no jump, no restart and no change of resolution. Only if no proxy is ad-free, it tries the embedded player. It keeps searching until a source has picture; proxies that played an ad are tried last for five minutes. A pre-roll at the start is skipped the same way. |
+| Ad-free playback | Plays through the ttv.lol proxies and reads Twitch's playlist itself. When ad segments show up, Twitcharr asks all proxies at once and continues with the first one that has the stream without the ad, at exactly the next segment: all proxies and the embedded Twitch player serve the same segments, so there is no jump, no restart and no change of resolution. Only if no proxy is ad-free, it tries the embedded player. It keeps searching until a source has picture; proxies that played an ad are tried last for five minutes. A pre-roll at the start is skipped the same way. Since December 2026 Twitch decides about ads where the playlist is requested from: Twitcharr asks for it through the TTV LOL PRO HTTP proxies first. If no source is ad-free in time, the picture does not freeze: an `Ad break` card with the channel name and a countdown fills the gap until the content continues. See [Ads and a slow line](#ads-and-a-slow-line). |
 | Fast start | Playback starts ten finished segments behind live, so the media server gets about 20 s of video at once and fills its start buffer right away (measured with Emby: cold start 5.5-8 s instead of 14 s). The picture runs about 14 s further behind Twitch than with Streamlink's default. This lead is also what lets an ad switch happen without a visible gap. |
 | ttv.lol | Checks for and installs the newest stable streamlink-ttvlol release after SHA-256 verification. |
 | Offline channels | **Show offline channels** is on by default so Emby/Jellyfin lineups stay stable. Turn it off for a live-only lineup. **Offline programmes in the guide** off keeps the channels but leaves their offline time empty in the guide, so only live channels show under "On Now". |
@@ -164,7 +164,7 @@ for example `gronkh, top:de,en:25`.
 | Per-channel name templates | empty | Optional `login = template` lines such as `handofblood = TTV \| {name}`. These replace the global prefix/suffix only for that login. |
 | Channel profiles | empty | Comma-separated Dispatcharr channel profile names applied to every Twitcharr-managed channel. `*` selects all profiles. |
 | Starting channel number | `9000` | First number used for new Twitcharr Channels. Existing Twitcharr channel numbers are kept stable when possible. |
-| Maximum quality | `Automatic` | Automatic measures the internet connection right before each stream starts (at most 2 seconds) and plays the best quality it can carry, 50 and 60 fps included; the stream keeps that quality. Streams already playing are taken into account. See [Automatic quality](#automatic-quality). `1080p`, `720p` or `480p` cap the quality, for example for a device on weak Wi-Fi; streams without that exact quality fall back to the next lower one. A quality chosen in an earlier version is converted automatically. |
+| Maximum quality | `Automatic` | Automatic measures the internet connection right before each stream starts (at most 2 seconds) and plays the best quality it can carry, 50 and 60 fps included; the stream keeps that resolution and frame rate. When the line gets too slow while playing, a lower quality is scaled up to it on the CPU and the stream returns to the full quality when the line allows (see [Ads and a slow line](#ads-and-a-slow-line)); this also applies below a fixed maximum. Streams already playing are taken into account. See [Automatic quality](#automatic-quality). `1080p`, `720p` or `480p` cap the quality, for example for a device on weak Wi-Fi; streams without that exact quality fall back to the next lower one. A quality chosen in an earlier version is converted automatically. |
 | Show offline channels | `true` | Offline configured channels stay in the lineup with offline guide data. Turn off to prune offline streamers during sync. |
 | Offline programmes in the guide | `true` | Fills offline time with `⚫ Offline`, `⏰ Coming up` and `⏰ Scheduled since` programmes. Off: offline channels stay in the lineup, but their offline time is empty in the guide, so Jellyfin and Emby list only live channels under "On Now". Live programmes and planned streams that have not started yet stay. |
 | Show stream schedule | `true` | Adds the public Twitch stream schedule to the guide for the next 7 days, for offline channels and after the live programme of live channels. Off: one live or `⚫ Offline` programme per channel as before. |
@@ -173,7 +173,7 @@ for example `gronkh, top:de,en:25`.
 | Live indicator | `XMLTV <live /> tag` | Select the XMLTV tag, red-dot title prefix, both, or neither. |
 | Channel logo | `Twitch channel avatar` | Stable profile avatar by default; current game/category artwork remains optional. |
 | Programme artwork | `Current game/category artwork` | Box art of the game or category being streamed. `Live preview of the stream` shows a fresh frame of the stream instead, updated with every guide refresh. |
-| Ad blocker | `true` | Plays through the ad-free ttv.lol proxies: Twitcharr downloads the project's server list once a day, tests all servers every 10 minutes and uses the working ones best first (HTTP proxies only when no playlist proxy works). Twitcharr reads the HLS playlist itself (Streamlink only looks up the playlist address for each proxy). When ad segments appear, before the first picture or mid-stream, it asks all proxies at once and continues with the first that has content at that point, from the next segment on; only if none has, it asks the embedded Twitch player. The search repeats until a source has picture, and the stream never ends because of an ad. Seamless works while an ad-free source is found within Twitch's playlist window (about 28 s, usually 1-3 s per proxy); if every source plays the ad longer than that, the skipped part is lost and playback continues right after the ad. Off: plays the standard Twitch player. |
+| Ad blocker | `true` | Plays through the ad-free ttv.lol proxies: Twitcharr downloads the project's server list once a day, tests all servers every 10 minutes and uses the working ones best first (HTTP proxies only when no playlist proxy works). Twitcharr reads the HLS playlist itself (Streamlink only looks up the playlist address for each proxy). When ad segments appear, before the first picture or mid-stream, it asks all proxies at once and continues with the first that has content at that point, from the next segment on; only if none has, it asks the embedded Twitch player. The search repeats until a source has picture, and the stream never ends because of an ad. Seamless works while an ad-free source is found within Twitch's playlist window (about 28 s, usually 1-3 s per proxy); if every source plays the ad longer than that, the skipped part is lost and playback continues right after the ad. If no source is ad-free about 3 seconds after the ad showed up, each ad segment is replaced by an `Ad break` card with silence, so the picture never stands still. Off: plays the standard Twitch player. |
 | Emby / Jellyfin URL | empty | Optional media-server base URL, for example `http://emby:8096`. Without `http://` or `https://`, Twitcharr adds `http://`. Query parameters such as `?api_key=` are removed; the key belongs in the next field. |
 | Emby / Jellyfin API key | empty | Emby/Jellyfin API key, used for the guide refresh, the tuner URL and the logo upload. This is not a Twitch key. If only one of URL and key is set, actions report a warning. |
 | Record automatically | empty | Twitch names, separated by commas or line breaks, whose streams the Emby/Jellyfin DVR records while they are live; `*` records every channel. Needs URL and API key. See [Automatic recording](#automatic-recording). |
@@ -221,16 +221,89 @@ connection of the Dispatcharr server right before each Twitch stream starts:
 2. It plays the highest quality whose bitrate plus a 50 % safety margin fits
    into what it measured. Streams that are already playing hold their part of
    the line, so a second stream gets what is left.
-3. The stream keeps that quality until it ends. Streamlink plays one quality
-   per stream and cannot switch while playing; switching by restarting would
-   interrupt the picture for a few seconds.
+3. The stream keeps that resolution and frame rate until it ends: Emby's and
+   Jellyfin's hardware transcoding (VAAPI) aborts when the resolution changes
+   mid-stream. When the line gets slow while playing, a lower quality is scaled
+   up to it instead (next section).
 
 If the measurement fails, the stream gets an equal share of the last measured
 capacity. The measurement sees the line as it is at that moment: while other
 traffic on the server (for example a large download) uses the line, it
-measures less and the stream keeps the lower quality until it is restarted. The measurement covers the internet line of the server only. The
+measures less and the stream cannot go above that lower quality until it is restarted. The measurement covers the internet line of the server only. The
 connection from Emby or Jellyfin to the playback device is the media server's
 business (its own bitrate limit per device or user).
+
+## Ads and a slow line
+
+Every Twitch stream keeps the format it started with (resolution and frame
+rate, "start quality"). Normally Twitcharr copies Twitch's segments unchanged.
+Two situations go through a short CPU encode (`libx264`, needs the `ffmpeg`
+of the Dispatcharr container) that produces the same format with the original
+timestamps, so Emby and Jellyfin see one continuous stream:
+
+- **Ads.** Since December 2026 Twitch stitches ads into the variant playlist
+  depending on where that request comes from; the ttv.lol playlist proxies
+  only fetch the master playlist, so their sessions get ads too (measured:
+  14 of 20 sessions with an ad when everything was fetched directly, 0 of 20
+  when only the variant playlist went through an HTTP proxy). Twitcharr
+  therefore tries the HTTP proxies of TTV LOL PRO first
+  (`chromium.api.cdn-perfprod.com:2023`, `firefox.api.cdn-perfprod.com:2023`,
+  or the `httpproxy://` entries of the daily proxy list): only the small
+  playlist requests (and the session lookup) go through them, the video comes
+  straight from Twitch. Mid-stream the playing session is asked again through
+  the proxy (no new session, no new pre-roll) and, in parallel, a new session
+  is opened through it, then the ttv.lol proxies and the embedded player as
+  before. The newest two segments (4 seconds) are held back, so this search
+  starts before the ad would be played.
+- **No ad-free source in time.** About 3 seconds after the ad showed up,
+  each ad segment is replaced by a piece of an `Ad break` card of the same
+  length: the stream's resolution and frame rate, the channel name and
+  `back in m:ss` (the time left, from Twitch's ad markers), with silence. The
+  search keeps running; when the content continues, or a source without the
+  ad is found, Twitcharr copies Twitch's segments again. The content of the
+  ad break itself cannot be shown. Right after the start a short card without
+  the countdown is ready within about a second; the full card (a two-minute
+  countdown, longer breaks show 2:00 until the rest fits) is built once per
+  channel and format in the background (about 10 seconds of CPU at low
+  priority) and kept in the plugin's data folder (`cards/`, at most 30).
+- **Slow line.** Twitcharr watches how long each segment takes to download.
+  When 3 of the last 5 segments took more than 70 % of their playing time, it
+  switches to the next lower quality of the same Twitch session and scales it
+  back up to the start quality (one step at a time, at most one change every
+  10 seconds). After 60 seconds in which all downloads but one would also
+  have been fast enough for the next higher quality (under 50 % of the
+  playing time), it goes one step back up, and finally back to copying. A
+  segment that takes more than three times its playing time to download is
+  skipped instead of holding up the stream; if content is lost that way, the
+  card covers the gap so the timestamps stay continuous.
+- **Several streams on one line.** The running streams tell each other their
+  playing quality and whether their downloads are too slow (small files in
+  the plugin's `running` folder). When the line gets tight, the stream with
+  the highest bitrate steps down first, also if only another stream noticed
+  it; a slow stream that is not the highest waits 10 seconds for the others
+  before it steps down itself. Back up goes the stream with the lowest
+  bitrate first, and only while the next quality with a 50 % margin fits
+  into its fair share (last measured capacity divided by the number of
+  streams). So four streams on a line for three end up at the same lower
+  quality instead of one of them stuttering.
+
+The encode runs only while it is needed (no second stream is kept open). On a
+current CPU it runs about 3-9 times faster than real time (measured on 16
+threads: 720p60 to 1080p60 2.7-4.6x, 360p to 1080p60 3.8-8.7x). If it takes more than 80 % of real time twice in three segments, the
+stream goes back to copying and stops scaling for that stream (the ad break
+card stays available). While scaling, download and encode together count as
+the segment's time. Channels that
+Twitch delivers as fragmented MP4 instead of MPEG-TS (a few, e.g. measured on
+three of 13 live channels) are repacked to MPEG-TS segment by segment before
+the muxer (no re-encode, original timestamps), so they get the same card,
+scaling and gap filling. Without the DejaVu
+fonts of the Dispatcharr image there is no card either.
+
+Dispatcharr's log shows each change as an info line, for example
+`stream at 1080p60 loads too slowly (...): continues at 720p60, scaled to 1080p60 on the CPU`,
+`stream back at 1080p60 copied 1:1 after 64 s at 720p60 (...)`,
+`no ad-free source found in 3 s: the stream shows the ad break card (30 s of ad) ...` and
+`ad break over after 30 s, the stream continues (...)`.
 
 ## Emby and Jellyfin
 
