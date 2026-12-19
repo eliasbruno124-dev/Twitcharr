@@ -647,8 +647,11 @@ class Splicer:
         self.up_wait = UP_AFTER_SECONDS
         self.up_fails = 0
         self.last_up: float | None = None
+        self.last_fail: float | None = None
         self.lower_failures = 0
         self.scale_failed = False
+        self.phase = 0  # changes with every quality step: encoder results of an old step do not count
+        self.content_pending = False
         self.encoder: threading.Thread | None = None
         self.encode_queue = None
         self.line_slow = False
@@ -1077,10 +1080,10 @@ class Splicer:
         convert = bool(segment.map_uri and self.ffmpeg)
         if segment.map_uri and not convert:
             self.bridge_off = True
-        self._boundary()
         if self.lower is not None:
             return self._write_scaled(segment)
         self._drain_encoder()
+        self._boundary()
         init = b""
         if segment.map_uri:
             init = self._init_section(segment.map_uri)
@@ -1149,12 +1152,24 @@ class Splicer:
 
     # fixed output format: filler and lower variants (bridge.py) -----------------
 
-    def _content_written(self, data: bytes) -> None:
-        """A content segment in the stream's format went out: remember picture and timestamps."""
+    def _content_written(self, data: bytes, encoder: bool = False) -> None:
+        """A content segment in the stream's format went out: remember picture and timestamps.
+
+        From the encoder thread only the timestamps and the picture are kept;
+        the rest changes the splicer's state and runs in the splicer thread
+        (_content_followup, after the next segment or a drain).
+        """
         if self.ts_info is None:
             self.ts_info = _bridge_mod.TsInfo()
         self.ts_info.scan(data)
         self.last_content = data
+        if encoder:
+            self.content_pending = True
+            return
+        self._content_followup()
+
+    def _content_followup(self) -> None:
+        self.content_pending = False
         self._prepare_card()
         if self.filling_since is not None:
             self.log(f"ad break over after {self.clock() - self.filling_since:.0f} s, the stream continues "
@@ -1246,6 +1261,8 @@ class Splicer:
         """
         if self.last_date is None or segment.date is None or self.ts_info is None or self.ts_info.video_end is None:
             return
+        if self.last_num is not None and segment.num - self.last_num <= 1:
+            return  # no segment missing: the dates of neighbouring segments may jitter, the content does not
         gap = segment.date - (self.last_date + self.last_duration)
         if gap >= 1.0:
             self._drain_encoder()
@@ -1347,22 +1364,30 @@ class Splicer:
         except Exception:
             return 3.0
 
-    def _enter_lower(self, name: str, why: str) -> None:
+    def _enter_lower(self, name: str, why: str, count: bool = True) -> None:
         url = (self.current.streams.get(name) or {}).get("url") if self.current else None
         if not url or self.scale_off or self._get_bridge() is None:
             return
         before = self.lower or self.variant
-        self._note_step(up=self._bitrate(name) > self._bitrate(before))
+        if count:
+            self._note_step(up=self._bitrate(name) > self._bitrate(before))
+        self.phase += 1
+        self.scale_failed = False
+        self.lower_failures = 0
         self.lower, self.lower_url = name, url
         self.lower_since = self.changed_at = self.clock()
         self.loads = []
         self.log(f"stream at {before} {why}: continues at {name}, scaled to {self.variant} on the CPU")
 
-    def _leave_lower(self, why: str) -> None:
+    def _leave_lower(self, why: str, count: bool = False) -> None:
+        """`count`: a step up because the line has room (only those count for the hysteresis)."""
         if self.lower is None:
             return
         spent = self.clock() - self.lower_since
-        self._note_step(up=True)
+        if count:
+            self._note_step(up=True)
+        self.phase += 1
+        self.scale_failed = False
         self.log(f"stream back at {self.variant} copied 1:1 after {spent:.0f} s at {self.lower} ({why})")
         self.lower = self.lower_url = None
         self.lower_failures = 0
@@ -1375,9 +1400,10 @@ class Splicer:
         if up:
             self.last_up = now
         elif self.last_up is not None and now - self.last_up < UP_HOLD_SECONDS:
-            self.up_fails += 1
+            self.up_fails = min(self.up_fails + 1, 3)
             self.up_wait = min(self.up_wait * 2, UP_WAIT_MAX_SECONDS)
             self.last_up = None
+            self.last_fail = now
 
     def _adapt(self) -> None:
         """Follow the line: one variant down when downloads get slow, back up when there is room again.
@@ -1424,10 +1450,13 @@ class Splicer:
         # Making room again only after the last step could show its effect in the others' downloads.
         if (others_slow and not is_slow and lower and highest and any(r < mine - 0.01 for r in rates)
                 and now - self.changed_at >= SETTLE_SECONDS + 2 * LINE_WINDOW):
-            self._enter_lower(lower[0], "makes room for another stream on the line (it has the highest bitrate)")
+            self._enter_lower(lower[0], "makes room for another stream on the line (it has the highest bitrate)",
+                              count=False)
             return
         if self.last_up is not None and now - self.last_up >= UP_HOLD_SECONDS:
             self.up_wait, self.up_fails, self.last_up = UP_AFTER_SECONDS, 0, None  # the step up held
+        if self.up_fails and self.last_fail is not None and now - self.last_fail >= 2 * UP_WAIT_MAX_SECONDS:
+            self.up_fails, self.last_fail = self.up_fails - 1, now  # an old failure counts less and less
         if is_slow or others_slow or self.lower is None or now - self.changed_at < self.up_wait:
             return
         window = [l for l in self.loads if l[0] >= now - UP_AFTER_SECONDS]
@@ -1449,7 +1478,7 @@ class Splicer:
         if sum(first + (seconds - first) * factor >= need * duration
                for _, seconds, duration, _, first in window) <= 1:
             if target == self.variant:
-                self._leave_lower(f"the line has room again for {self.variant}")
+                self._leave_lower(f"the line has room again for {self.variant}", count=True)
             else:
                 self._enter_lower(target, "has room again for more")
 
@@ -1479,6 +1508,8 @@ class Splicer:
             self.lower_failures += 1
         if data and bridge is not None:
             self._encode_async(segment, data, bridge)
+            if self.content_pending:
+                self._content_followup()
         else:
             self._drain_encoder()
             self.log(f"segment {segment.num} of the stream not downloaded, skipped")
@@ -1509,7 +1540,7 @@ class Splicer:
             self.encoder.start()
         while not self.stopped.is_set():
             try:
-                self.encode_queue.put((segment, data, bridge), timeout=0.5)
+                self.encode_queue.put((segment, data, bridge, self.phase), timeout=0.5)
                 return
             except queue.Full:
                 continue
@@ -1521,37 +1552,43 @@ class Splicer:
             except queue.Empty:
                 continue
             try:
-                segment, data, bridge = item
+                segment, data, bridge, phase = item
                 out = bridge.scale(data, segment.duration or self.last_duration, self._bitrate(self.variant))
                 if out and not self.stopped.is_set():
-                    self.lower_failures = 0
                     self._boundary()
                     self.write(out)
                     self.written += len(out)
-                    self._content_written(out)
-                elif not out:
+                    self._content_written(out, encoder=True)
+                    if phase == self.phase:
+                        self.lower_failures = 0
+                elif not out and phase == self.phase:
                     self.log(f"segment {segment.num} could not be scaled to {self.variant}, skipped")
                     self.scale_failed = True
             except Exception as exc:  # never let the encoder thread die silently
                 self.log(f"segment could not be scaled ({type(exc).__name__}), skipped")
-                self.scale_failed = True
+                if item[3] == self.phase:
+                    self.scale_failed = True
             finally:
                 self.encode_queue.task_done()
 
     def _drain_encoder(self) -> None:
         """Wait until every queued segment is written: nothing else may go out in between."""
-        if self.encoder is None:
-            return
-        deadline = time.monotonic() + 15.0
-        while self.encode_queue.unfinished_tasks and time.monotonic() < deadline and not self.stopped.is_set():
-            time.sleep(0.02)
+        if self.encoder is not None:
+            # No time limit: each encode is limited itself (Bridge.scale), and nothing
+            # else may be written while the encoder still writes.
+            while self.encode_queue.unfinished_tasks and not self.stopped.is_set():
+                time.sleep(0.02)
+        if self.content_pending:
+            self._content_followup()
 
     # main loop -----------------------------------------------------------------
 
     def run(self) -> int:
         """Play until the viewer leaves, the stream ends or the channel is offline."""
         try:
-            return self._run()
+            result = self._run()
+            self._drain_encoder()  # the last scaled segments still go out
+            return result
         finally:
             self.stop_resolves()
 
