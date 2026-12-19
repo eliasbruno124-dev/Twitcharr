@@ -793,6 +793,12 @@ class Splicer:
     def _is_after_last(self, segment: Segment) -> bool:
         if self.last_num is None:
             return True
+        if segment.num == self.last_num + 1:
+            # The next number is the next segment, whatever its date says: with
+            # uneven segment lengths the dates of a variant do not always match
+            # the lengths (19.12.2026, gronkhtv: after a step down a segment
+            # was taken for already written and 4 s of the stream were missing).
+            return True
         if segment.date is not None and self.last_date is not None:
             return segment.date > self.last_date + self.last_duration / 2
         return segment.num > self.last_num
