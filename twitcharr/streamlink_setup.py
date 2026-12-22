@@ -1,25 +1,28 @@
 """Manages the StreamProfile / Channel / Stream / Logo / ChannelGroup rows
 used to play Twitch streams via streamlink + the auto-updated streamlink-ttvlol.
 
-The plugin marks every object it owns with a custom_properties tag so it can
-clean up safely on uninstall. Channels for logins that are no longer live (and
-'show offline channels' is OFF) are pruned each cycle so the lineup tracks the
-actual live state.
+Streams carry a custom_properties tag, channels a "twitch.<login>" tvg_id and
+the Twitcharr StreamProfile (`managed_channels`): only those are ever changed
+or deleted. Channels for logins that are no longer live (and 'show offline
+channels' is OFF) are pruned each cycle so the lineup tracks the actual live
+state.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 import shlex
-import threading
 from urllib.parse import urlencode
 
 from django.db import transaction
+from django.db.models import Q
 
 from . import ttvlol
-from .epg import channel_tvg_id
+from .epg import TVG_ID_PREFIX, channel_tvg_id, find_epg_source, lock_for_writing
+from .files import write_if_changed
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +45,7 @@ LEGACY_PLACEHOLDER_TVG_ID = "twitch._placeholder_"
 MAX_DB_URL_LENGTH = 500
 MAX_STREAM_PROFILE_PARAMETERS = 500
 STREAMLINK_CONFIG_FILENAME = "twitcharr.streamlinkrc"
+PLAYER_SETTINGS_FILENAME = "player.json"
 
 
 # ---------------------------------------------------------------------------
@@ -84,6 +88,11 @@ def build_streamlink_config_lines(
     and it rides out short stalls. Since 1.3.9 it starts ten segments back
     (``hls-live-edge=10``) so a media server's start buffer fills at once.
     The parameters remain for callers.
+
+    Without `plugin_dirs` (ttv.lol's Twitch plugin is missing, does not load,
+    or the ad blocker is off) Streamlink plays with its own Twitch plugin. It
+    does not know the ``twitch-proxy-...`` options and refuses to start with
+    them.
     """
     base_http_timeout = "5" if fast_startup else "10"
     base_segment_timeout = "4" if fast_startup else "6"
@@ -93,7 +102,7 @@ def build_streamlink_config_lines(
     lines: list[str] = [
         "loglevel=warning",
         "stdout",
-        f"plugin-dir={plugin_dirs}",
+        *([f"plugin-dir={plugin_dirs}"] if plugin_dirs else []),
         f"http-timeout={base_http_timeout}",
         f"stream-segment-attempts={base_segment_attempts}",
         f"stream-segment-timeout={base_segment_timeout}",
@@ -102,7 +111,7 @@ def build_streamlink_config_lines(
         # ttv.lol playlist proxies, Streamlink does not need client-integrity.
         "webbrowser=no",
         *(["twitch-disable-ads"] if _needs_disable_ads_flag(_streamlink_version()) else []),
-        "twitch-proxy-playlist-fallback",
+        *(["twitch-proxy-playlist-fallback"] if plugin_dirs else []),
         # Twitch plays far fewer pre-roll ads for embedded players (measured
         # 2026-11-24: 0 of 24 starts with "embed", 3 of 9 with "site", 4 of 24
         # through ttv.lol proxies) while offering the same qualities.
@@ -122,7 +131,7 @@ def build_streamlink_config_lines(
             "hls-playlist-reload-attempts=2",
             "hls-playlist-reload-time=segment",
         ])
-    if proxy_servers.strip():
+    if plugin_dirs and proxy_servers.strip():
         lines.append(f"twitch-proxy-playlist={proxy_servers.strip()}")
     if low_latency:
         lines.extend([
@@ -137,33 +146,29 @@ def build_streamlink_config_lines(
 def _write_streamlink_config(
     *,
     data_dir: str,
-    plugin_dirs: str,
     proxy_servers: str,
     low_latency: bool,
     fast_startup: bool,
     player_type: str = "site",
 ) -> str:
-    os.makedirs(data_dir, exist_ok=True)
     path = streamlink_config_path(data_dir)
     lines = build_streamlink_config_lines(
-        plugin_dirs=plugin_dirs,
+        plugin_dirs=ttvlol.plugin_dir(data_dir) if proxy_servers.strip() and ttvlol.usable(data_dir) else "",
         proxy_servers=proxy_servers,
         low_latency=low_latency,
         fast_startup=fast_startup,
         player_type=player_type,
     )
-    content = "\n".join(lines) + "\n"
-    try:
-        with open(path, encoding="utf-8") as f:
-            if f.read() == content:
-                return path  # unchanged: no rewrite on every scheduler tick
-    except OSError:
-        pass
-    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(content)
-    os.replace(tmp, path)
+    write_if_changed(path, "\n".join(lines) + "\n")
     return path
+
+
+def write_player_settings(data_dir: str, *, adblock: bool, http_proxies: list[str]) -> bool:
+    """Settings the player reads at every stream start; True when the file changed."""
+    return write_if_changed(
+        os.path.join(data_dir, PLAYER_SETTINGS_FILENAME),
+        json.dumps({"version": 1, "adblock": bool(adblock), "http_proxies": list(http_proxies)}),
+    )
 
 
 def build_streamlink_parameters(
@@ -210,10 +215,8 @@ def get_or_create_stream_profile(
 
     from . import bandwidth
 
-    plugin_dirs = ttvlol.plugin_dir(data_dir)
     config_path = _write_streamlink_config(
         data_dir=data_dir,
-        plugin_dirs=plugin_dirs,
         proxy_servers=proxy_servers,
         low_latency=low_latency,
         fast_startup=fast_startup,
@@ -242,15 +245,16 @@ def get_or_create_media_server_output_profile():
     """
     from core.models import OutputProfile
 
-    profile, _ = OutputProfile.objects.update_or_create(
-        name=OUTPUT_PROFILE_NAME,
-        defaults={
-            "command": OUTPUT_PROFILE_COMMAND,
-            "parameters": OUTPUT_PROFILE_PARAMETERS,
-            "is_active": True,
-            "locked": False,
-        },
-    )
+    wanted = {
+        "command": OUTPUT_PROFILE_COMMAND,
+        "parameters": OUTPUT_PROFILE_PARAMETERS,
+        "is_active": True,
+        "locked": False,
+    }
+    profile = OutputProfile.objects.filter(name=OUTPUT_PROFILE_NAME).first()
+    if profile is not None and all(getattr(profile, field) == value for field, value in wanted.items()):
+        return profile
+    profile, _ = OutputProfile.objects.update_or_create(name=OUTPUT_PROFILE_NAME, defaults=wanted)
     return profile
 
 
@@ -301,18 +305,29 @@ def media_server_integration_info(output_profile_id: int | str) -> dict:
 # Channels & streams
 # ---------------------------------------------------------------------------
 
-def _logo_for(login: str, display_name: str, icon_url: str):
+def managed_channels():
+    """The channels Twitcharr created: a Twitch tvg_id and the Twitcharr StreamProfile.
+
+    A channel of the user that merely plays a Twitcharr stream, or that was
+    created from one in Dispatcharr, is not among them.
+    """
+    from apps.channels.models import Channel
+
+    return Channel.objects.filter(tvg_id__startswith=TVG_ID_PREFIX, stream_profile__name=PROFILE_NAME)
+
+
+def _logo_for(channel_name: str, icon_url: str | None, known: dict):
+    """The Logo row for `icon_url`; `known` (URL -> row) holds the ones read before."""
     from apps.channels.models import Logo
 
-    icon_url = _db_safe_url(icon_url)
     if not icon_url:
         return None
-    managed_name = f"Twitcharr: {display_name or login}"
-    logo, created = Logo.objects.get_or_create(
-        url=icon_url,
-        defaults={"name": managed_name},
-    )
-    if not created and logo.name.startswith(("Twitcharr: ", "Twitch: ")) and logo.name != managed_name:
+    managed_name = f"Twitcharr: {channel_name}"
+    logo = known.get(icon_url)
+    if logo is None:
+        logo, _ = Logo.objects.get_or_create(url=icon_url, defaults={"name": managed_name})
+        known[icon_url] = logo
+    if logo.name != managed_name and logo.name.startswith(("Twitcharr: ", "Twitch: ")):
         logo.name = managed_name
         logo.save(update_fields=["name"])
     return logo
@@ -391,6 +406,7 @@ def _custom_m3u_account():
     """Dispatcharr ships a built-in 'custom' M3UAccount for user-created streams.
     Channel.get_stream() requires every Stream to be linked to one — without it,
     playback returns 'No active profiles found'. We piggyback on this account.
+    It is the user's too: a stream limit set there stays.
     """
     from apps.m3u.models import M3UAccount
 
@@ -402,10 +418,9 @@ def _custom_m3u_account():
             defaults={"is_active": True, "locked": True, "max_streams": 0},
         )
 
-    if not account.is_active or account.max_streams != 0:
+    if not account.is_active:
         account.is_active = True
-        account.max_streams = 0
-        account.save(update_fields=["is_active", "max_streams"])
+        account.save(update_fields=["is_active"])
 
     _ensure_custom_account_profile(account)
     return account
@@ -425,15 +440,9 @@ def _ensure_custom_account_profile(account):
             "replace_pattern": "$1",
         },
     )
-    updates = []
     if not profile.is_active:
         profile.is_active = True
-        updates.append("is_active")
-    if profile.max_streams != 0:
-        profile.max_streams = 0
-        updates.append("max_streams")
-    if updates:
-        profile.save(update_fields=updates)
+        profile.save(update_fields=["is_active"])
 
 
 def _next_channel_number(starting_from: float, used: set[float]) -> float:
@@ -470,20 +479,6 @@ def _delete_legacy_placeholder() -> tuple[int, int]:
     return channel_count, stream_count
 
 
-def _managed_logo_ids() -> set[int]:
-    """Return only logos currently attached to channels owned by Twitcharr."""
-    from apps.channels.models import Channel
-    from django.db.models import Q
-
-    return set(
-        Channel.objects.filter(streams__custom_properties__owner=OWNER_TAG)
-        .filter(Q(logo__name__startswith="Twitcharr: ") | Q(logo__name__startswith="Twitch: "))
-        .exclude(logo_id__isnull=True)
-        .values_list("logo_id", flat=True)
-    )
-
-
-@transaction.atomic
 def sync_channels(
     entries: list[dict],
     *,
@@ -493,126 +488,183 @@ def sync_channels(
     proxy_servers: str,
     quality: str,
     low_latency: bool,
-    offline_icon_url: str = "",
-    offline_program_icon_url: str = "",
     fast_startup: bool = False,
     player_type: str = "site",
     profile_names: list[str] | None = None,
-    prune: bool = True,
+    keep: set[str] | frozenset[str] = frozenset(),
+    numbers: dict[str, float] | None = None,
+    channel_ids: dict[str, int] | None = None,
     auto_mbps: float | None = None,
 ) -> dict:
     """Create / update Channel + Stream rows for every entry.
 
-    Idempotent: re-running matches existing rows by Stream.url and Channel.tvg_id.
-    Channels for logins outside the current entry list are pruned (so toggling
-    'show offline' OFF actually removes those channels).
+    Idempotent: reads everything at once, compares, and writes only what
+    differs. Channels for logins outside the current entry list are pruned (so
+    toggling 'show offline' OFF actually removes those channels), except those
+    in `keep`: Twitch gave no usable answer for them, they stay as they are.
+
+    `numbers` and `channel_ids` are what the lineup memory knows per login: the
+    channel number a streamer had before, and the id of the channel Twitcharr
+    created, which finds it even when its StreamProfile was changed by hand.
 
     `profile_names` (global setting) plus each entry's `profiles` list control
     Dispatcharr channel-profile membership: channels are added to those
     profiles with enabled=True. Membership is only ever *added* — a user who
     manually removed or disabled a channel in some profile keeps that choice.
 
-    Returns counts plus a list of synced logins (for logging / UI).
+    Returns counts plus a list of synced logins (for logging / UI) and
+    `lineup_rows`, login -> (channel id, number), for the lineup memory.
     """
-    from apps.channels.models import Channel, ChannelProfileMembership, ChannelStream, Stream
-
-    profile = get_or_create_stream_profile(
-        data_dir=data_dir,
-        proxy_servers=proxy_servers,
-        quality=quality,
-        low_latency=low_latency,
-        fast_startup=fast_startup,
-        player_type=player_type,
-        auto_mbps=auto_mbps,
+    stay = {channel_tvg_id(e["login"]) for e in entries} | {channel_tvg_id(login) for login in keep}
+    # Deleting a channel that is being watched stops its proxy session, which
+    # may close the database connection. Inside the transaction below that
+    # would abort the whole sync, so stop those sessions first.
+    _stop_proxy_sessions(
+        _with_running_session(managed_channels().exclude(tvg_id__in=stay).values_list("uuid", flat=True))
     )
+    return _sync_channels(
+        entries,
+        data_dir=data_dir,
+        group_name=group_name,
+        starting_channel_number=starting_channel_number,
+        profile_options={
+            "proxy_servers": proxy_servers,
+            "quality": quality,
+            "low_latency": low_latency,
+            "fast_startup": fast_startup,
+            "player_type": player_type,
+            "auto_mbps": auto_mbps,
+        },
+        profile_names=profile_names or [],
+        stay=stay,
+        numbers=numbers or {},
+        channel_ids=channel_ids or {},
+    )
+
+
+@transaction.atomic
+def _sync_channels(
+    entries: list[dict],
+    *,
+    data_dir: str,
+    group_name: str,
+    starting_channel_number: int,
+    profile_options: dict,
+    profile_names: list[str],
+    stay: set[str],
+    numbers: dict[str, float],
+    channel_ids: dict[str, int],
+) -> dict:
+    from apps.channels.models import Channel, ChannelOverride, ChannelStream, Logo, Stream
+    from apps.epg.models import EPGData
+
+    lock_for_writing()
+    profile = get_or_create_stream_profile(data_dir=data_dir, **profile_options)
     output_profile = get_or_create_media_server_output_profile()
     group = _channel_group(group_name)
     custom_account = _custom_m3u_account()
 
-    created_channels = 0
-    updated_channels = 0
-    created_streams = 0
-    synced_logins: list[str] = []
-    real_entries = list(entries)
-    synced_tvg_ids: set[str] = {channel_tvg_id(e["login"]) for e in real_entries}
-    legacy_placeholder_channels, legacy_placeholder_streams = _delete_legacy_placeholder()
-    previously_managed_logo_ids = _managed_logo_ids()
-    # Without a complete Twitch answer, missing entries are not "removed".
-    pruned_channels, pruned_streams = _prune_unmanaged(synced_tvg_ids) if prune else (0, 0)
-    pruned_channels += legacy_placeholder_channels
-    pruned_streams += legacy_placeholder_streams
-
-    global_profile_names = [p for p in (profile_names or []) if (p or "").strip()]
-    wants_profiles = bool(global_profile_names) or any(e.get("profiles") for e in real_entries)
-    profile_lookup = _channel_profiles_by_name() if wants_profiles else {}
-    memberships_added = 0
-    unknown_profiles: set[str] = set()
-
-    # Prefetch every EPGData row for the upcoming tvg_ids in one query so we
-    # can attach `epg_data` at Channel creation time. Without this, channels
-    # are created with a NULL epg_data_id and then patched a few lines later,
-    # which leaves a brief window where the UI shows the channel without its
-    # guide data.
-    epg_by_tvg: dict[str, "object"] = {}
-    try:
-        from apps.epg.models import EPGData
-
-        all_tvg_ids = [channel_tvg_id(e["login"]) for e in real_entries]
-        epg_by_tvg = {
-            row.tvg_id: row
-            for row in EPGData.objects.filter(tvg_id__in=all_tvg_ids)
-        }
-    except Exception:
-        logger.exception("Could not prefetch EPGData rows; channels will be linked after creation")
-
-    existing_channels = list(
-        Channel.objects.filter(
-            tvg_id__in=synced_tvg_ids,
-            streams__custom_properties__owner=OWNER_TAG,
-        ).distinct()
+    # --- read -------------------------------------------------------------
+    wanted_tvg_ids = {channel_tvg_id(e["login"]) for e in entries}
+    owned_streams = list(Stream.objects.filter(custom_properties__owner=OWNER_TAG).order_by("id"))
+    twitch_channels = list(
+        Channel.objects.filter(tvg_id__startswith=TVG_ID_PREFIX).select_related("logo").order_by("id")
     )
-    existing_by_tvg = {channel.tvg_id: channel for channel in existing_channels}
+    placeholder_channels, placeholder_streams = 0, 0
+    if any(c.tvg_id == LEGACY_PLACEHOLDER_TVG_ID for c in twitch_channels) or any(
+        s.custom_properties.get("is_placeholder") for s in owned_streams
+    ):
+        placeholder_channels, placeholder_streams = _delete_legacy_placeholder()
+
+    known_ids = set(channel_ids.values())
+    managed: dict[str, Channel] = {}
+    stale_channels: list[int] = []
+    for channel in twitch_channels:
+        ours = channel.stream_profile_id == profile.id
+        if channel.tvg_id in wanted_tvg_ids:
+            if channel.id in known_ids or (ours and channel.tvg_id not in managed):
+                managed[channel.tvg_id] = channel
+        elif ours and channel.tvg_id not in stay and channel.tvg_id != LEGACY_PLACEHOLDER_TVG_ID:
+            stale_channels.append(channel.id)
+    previous_logo_ids = {
+        c.logo_id for c in twitch_channels
+        if c.logo_id and c.stream_profile_id == profile.id and c.logo.name.startswith(("Twitcharr: ", "Twitch: "))
+    }
+    stale_streams = [
+        s.id for s in owned_streams if s.tvg_id not in stay and not s.custom_properties.get("is_placeholder")
+    ]
+    streams_by_url: dict[str, Stream] = {}
+    for stream in owned_streams:
+        if stream.is_custom:
+            streams_by_url.setdefault(stream.url, stream)
+    channel_streams = set(
+        ChannelStream.objects.filter(channel_id__in=[c.id for c in managed.values()]).values_list(
+            "channel_id", "stream_id"
+        )
+    )
+    source = find_epg_source(data_dir)
+    epg_by_tvg = {
+        row.tvg_id: row for row in EPGData.objects.filter(epg_source=source, tvg_id__in=wanted_tvg_ids)
+    } if source is not None else {}
+    logos = {
+        logo.url: logo
+        for logo in Logo.objects.filter(
+            url__in={e.get("icon_url_stable") or e["icon_url"] for e in entries} - {"", None}
+        )
+    }
 
     # Keep existing channel numbers stable across syncs. Renumbering caused
     # Emby/Jellyfin to show stale guide data on the channel that took over
     # a freed slot (e.g. with include_offline=False, B moving from 9001 to
-    # 9000 inherits A's cached programme for a while). New entries get the
-    # next free slot above starting_channel_number; offline streamers leave
-    # a numeric gap until they come back online.
-    used_numbers: set[float] = set(
-        Channel.objects.exclude(id__in=[channel.id for channel in existing_channels]).values_list(
-            "channel_number", flat=True
-        )
+    # 9000 inherits A's cached programme for a while). A streamer who comes
+    # back online gets the old number again, so numbers of hidden offline
+    # channels stay reserved. New entries get the next free number above
+    # starting_channel_number, also free of the user's channel overrides.
+    used_numbers = {float(n) for n in Channel.objects.values_list("channel_number", flat=True) if n is not None}
+    used_numbers.update(
+        float(n)
+        for n in ChannelOverride.objects.filter(channel_number__isnull=False).values_list("channel_number", flat=True)
     )
-    for ch in existing_channels:
-        if ch.channel_number:
-            used_numbers.add(float(ch.channel_number))
-
+    reserved_numbers = set(numbers.values())
     next_free_cursor = float(starting_channel_number)
 
-    for idx, e in enumerate(real_entries):
+    # --- delete what left the lineup --------------------------------------
+    if stale_channels:
+        Channel.objects.filter(id__in=stale_channels).delete()
+    if stale_streams:
+        Stream.objects.filter(id__in=stale_streams).delete()
+
+    # --- create and update --------------------------------------------------
+    created_channels = 0
+    updated_channels = 0
+    created_streams = 0
+    recounted_streams: list[Stream] = []
+    rows: dict[str, tuple[int, float]] = {}
+    for e in entries:
         login = e["login"]
         tvg = channel_tvg_id(login)
         channel_name = e.get("channel_name") or e["display_name"]
+        channel = managed.get(tvg)
 
-        twitch_url = f"https://twitch.tv/{login}"
         # Logos must use the stable URL: cache-busted URLs change every cycle
         # and Logo.url is unique, so each refresh would mint a new Logo row.
-        stable_icon_url = e.get("icon_url_stable") or e["icon_url"]
-        logo = _logo_for(login, channel_name, stable_icon_url)
+        stable_icon_url = _db_safe_url(e.get("icon_url_stable") or e["icon_url"])
+        logo = _logo_for(channel_name, stable_icon_url, logos)
 
-        existing_for_number = existing_by_tvg.get(tvg)
-        if existing_for_number and existing_for_number.channel_number:
-            number = float(existing_for_number.channel_number)
+        if channel is not None and channel.channel_number:
+            number = float(channel.channel_number)
+        elif numbers.get(login) and numbers[login] not in used_numbers:
+            number = numbers[login]
         else:
-            number = _next_channel_number(next_free_cursor, used_numbers)
-            used_numbers.add(number)
+            number = _next_channel_number(next_free_cursor, used_numbers | reserved_numbers)
             next_free_cursor = number + 1
+        used_numbers.add(number)
 
+        twitch_url = f"https://twitch.tv/{login}"
         stream_defaults = {
             "name": channel_name,
             "url": twitch_url,
-            "logo_url": _db_safe_url(stable_icon_url),
+            "logo_url": stable_icon_url,
             "tvg_id": tvg,
             "stream_profile": profile,
             "is_custom": True,
@@ -624,22 +676,19 @@ def sync_channels(
                 "twitch_viewers": int(e.get("viewer_count") or 0),
             },
         }
-        stream = Stream.objects.filter(
-            url=twitch_url,
-            is_custom=True,
-            custom_properties__owner=OWNER_TAG,
-        ).first()
-        if stream:
-            changed = _changed_fields(stream, stream_defaults)
-            if changed:
-                for k in changed:
-                    setattr(stream, k, stream_defaults[k])
-                stream.save(update_fields=changed)
-        else:
+        stream = streams_by_url.get(twitch_url)
+        if stream is None:
             stream = Stream.objects.create(**stream_defaults)
             created_streams += 1
+        else:
+            changed = _changed_fields(stream, stream_defaults)
+            for k in changed:
+                setattr(stream, k, stream_defaults[k])
+            if changed == ["custom_properties"]:
+                recounted_streams.append(stream)  # viewer counts change on every sync
+            elif changed:
+                stream.save(update_fields=changed)
 
-        epg_row = epg_by_tvg.get(tvg)
         ch_defaults = {
             "name": channel_name,
             "channel_group": group,
@@ -648,10 +697,12 @@ def sync_channels(
             "logo": logo,
             "channel_number": number,
         }
-        if epg_row is not None:
-            ch_defaults["epg_data"] = epg_row
-        channel = existing_by_tvg.get(tvg)
-        if channel:
+        if tvg in epg_by_tvg:
+            ch_defaults["epg_data"] = epg_by_tvg[tvg]
+        if channel is None:
+            channel = Channel.objects.create(**ch_defaults)
+            created_channels += 1
+        else:
             changed = _changed_fields(channel, ch_defaults)
             if changed:
                 for k in changed:
@@ -661,37 +712,22 @@ def sync_channels(
                 # this channel right away instead of waiting for the next cycle.
                 channel.save(update_fields=changed)
                 updated_channels += 1
-        else:
-            channel = Channel.objects.create(**ch_defaults)
-            created_channels += 1
 
-        ChannelStream.objects.update_or_create(
-            channel=channel, stream=stream, defaults={"order": 0}
-        )
+        if (channel.id, stream.id) not in channel_streams:
+            # The order is only set here: the user may add backup streams.
+            ChannelStream.objects.get_or_create(channel=channel, stream=stream, defaults={"order": 0})
+        rows[login] = (channel.id, number)
 
-        if wants_profiles:
-            wanted, unknown = _select_profiles(
-                global_profile_names + list(e.get("profiles") or []),
-                profile_lookup,
-            )
-            unknown_profiles.update(unknown)
-            for channel_profile in wanted:
-                _, membership_created = ChannelProfileMembership.objects.get_or_create(
-                    channel_profile=channel_profile,
-                    channel=channel,
-                    defaults={"enabled": True},
-                )
-                if membership_created:
-                    memberships_added += 1
+    if recounted_streams:
+        Stream.objects.bulk_update(recounted_streams, ["custom_properties"], batch_size=500)
+    memberships_added, unknown_profiles = _add_profile_memberships(entries, profile_names, rows)
+    used_logo_ids = {logo.id for logo in logos.values()}
+    pruned_logos = _prune_owned_orphaned_logos(previous_logo_ids - used_logo_ids)
 
-        synced_logins.append(login)
-
-    pruned_logos = _prune_owned_orphaned_logos(previously_managed_logo_ids)
-
-    message = f"Synced {len(synced_logins)} Twitch channels."
+    message = f"Synced {len(rows)} Twitch channels."
     if unknown_profiles:
         message += (
-            f" Unknown channel profiles ignored: {', '.join(sorted(unknown_profiles))}."
+            f" Unknown channel profiles ignored: {', '.join(unknown_profiles)}."
             " Create them in Dispatcharr first."
         )
 
@@ -699,77 +735,115 @@ def sync_channels(
         "message": message,
         "channels_created": created_channels,
         "channels_updated": updated_channels,
-        "channels_pruned": pruned_channels,
+        "channels_pruned": len(stale_channels) + placeholder_channels,
         "streams_created": created_streams,
-        "streams_pruned": pruned_streams,
+        "streams_pruned": len(stale_streams) + placeholder_streams,
         "logos_pruned": pruned_logos,
-        "channel_names": synced_logins,
+        "channel_names": list(rows),
         "stream_profile_id": profile.id,
         **media_server_integration_info(output_profile.id),
         "channel_group_id": group.id,
         "profile_memberships_added": memberships_added,
+        "lineup_rows": rows,
     }
     if unknown_profiles:
-        result["unknown_profiles"] = sorted(unknown_profiles)
-        logger.warning("Twitcharr: unknown channel profiles ignored: %s", ", ".join(sorted(unknown_profiles)))
+        result["unknown_profiles"] = unknown_profiles
     return result
 
 
-def _prune_unmanaged(keep_tvg_ids: set[str]) -> tuple[int, int]:
-    """Delete managed Channels and Streams whose tvg_id isn't in `keep_tvg_ids`."""
-    from apps.channels.models import Channel, Stream
+def _add_profile_memberships(
+    entries: list[dict], global_names: list[str], rows: dict[str, tuple[int, float]]
+) -> tuple[int, list[str]]:
+    """Add the channels to their Dispatcharr channel profiles; returns (added, unknown names)."""
+    from apps.channels.models import ChannelProfileMembership
 
-    stale_channels = (
-        Channel.objects.filter(streams__custom_properties__owner=OWNER_TAG)
-        .exclude(tvg_id__in=keep_tvg_ids)
-        .distinct()
+    global_names = [name for name in global_names if (name or "").strip()]
+    if not global_names and not any(e.get("profiles") for e in entries):
+        return 0, []
+    lookup = _channel_profiles_by_name()
+    unknown: set[str] = set()
+    wanted: set[tuple[int, int]] = set()
+    for e in entries:
+        profiles, not_found = _select_profiles(global_names + list(e.get("profiles") or []), lookup)
+        unknown.update(not_found)
+        wanted.update((profile.id, rows[e["login"]][0]) for profile in profiles)
+    existing = set(
+        ChannelProfileMembership.objects.filter(
+            channel_id__in={channel_id for _, channel_id in wanted}
+        ).values_list("channel_profile_id", "channel_id")
     )
-    channel_count = stale_channels.count()
-    stale_channels.delete()
+    missing = sorted(wanted - existing)
+    if missing:
+        ChannelProfileMembership.objects.bulk_create(
+            [
+                ChannelProfileMembership(channel_profile_id=profile_id, channel_id=channel_id, enabled=True)
+                for profile_id, channel_id in missing
+            ],
+            ignore_conflicts=True,
+        )
+    return len(missing), sorted(unknown)
 
-    stale_streams = Stream.objects.filter(
-        custom_properties__owner=OWNER_TAG,
-    ).exclude(tvg_id__in=keep_tvg_ids)
-    stream_count = stale_streams.count()
-    if stream_count:
-        stale_streams.delete()
 
-    return channel_count, stream_count
+def _logos_in_use(logo_ids: set[int]) -> set[int]:
+    """Which of these logos any row still shows, per-channel overrides included."""
+    from apps.channels.models import Logo
+
+    used: set[int] = set()
+    # include_hidden: ChannelOverride.logo has no reverse name on Logo.
+    for relation in Logo._meta.get_fields(include_hidden=True):
+        if relation.auto_created and not relation.concrete and relation.field.many_to_one:
+            column = relation.field.attname
+            rows = relation.related_model._base_manager.filter(**{f"{column}__in": logo_ids})
+            used.update(rows.values_list(column, flat=True))
+    return used
 
 
-def _prune_owned_orphaned_logos(previously_managed_logo_ids: set[int]) -> int:
+def _prune_owned_orphaned_logos(candidates: set[int]) -> int:
     """Delete orphaned logos that were demonstrably owned by Twitcharr.
 
-    Capturing IDs before channel/logo updates lets category mode change artwork
-    without leaking one Logo row per category. The second query removes the
-    unmistakable cache-busted rows created by Twitcharr releases before 1.3.0.
+    `candidates`: logos of managed channels that no entry uses any more.
+    Capturing them before channel/logo updates lets category mode change
+    artwork without leaking one Logo row per category. The second query finds
+    the unmistakable cache-busted rows created by Twitcharr releases before
+    1.3.0.
     """
     from apps.channels.models import Logo
 
-    owned = Logo.objects.filter(
-        id__in=previously_managed_logo_ids,
-        channels__isnull=True,
+    stale_ids = candidates | set(
+        Logo.objects.filter(name__startswith="Twitch: ", url__contains="twarr_ts=").values_list("id", flat=True)
     )
-    legacy = Logo.objects.filter(
-        name__startswith="Twitch: ",
-        url__contains="twarr_ts=",
-        channels__isnull=True,
-    )
-    owned_ids = set(owned.values_list("id", flat=True))
-    legacy_ids = set(legacy.values_list("id", flat=True))
-    stale_ids = owned_ids | legacy_ids
-    count = len(stale_ids)
-    if count:
+    if stale_ids:
+        stale_ids -= _logos_in_use(stale_ids)
+    if stale_ids:
         Logo.objects.filter(id__in=stale_ids).delete()
-        logger.info("Pruned %d orphaned Twitcharr logos", count)
-    return count
+        logger.info("Pruned %d orphaned Twitcharr logos", len(stale_ids))
+    return len(stale_ids)
 
 
 # ---------------------------------------------------------------------------
 # Uninstall
 # ---------------------------------------------------------------------------
 
+def _with_running_session(channel_uuids) -> list:
+    """The channels Dispatcharr is streaming right now; all of them when that is unknown."""
+    channel_uuids = list(channel_uuids)
+    if not channel_uuids:
+        return []
+    try:
+        from apps.proxy.live_proxy.redis_keys import RedisKeys
+        from core.utils import RedisClient
+
+        client = RedisClient.get_client()
+        return [uuid for uuid in channel_uuids if client.exists(RedisKeys.channel_metadata(str(uuid)))]
+    except Exception:
+        logger.debug("Could not check for running channels", exc_info=True)
+        return channel_uuids
+
+
 def _stop_proxy_sessions(channel_uuids) -> int:
+    channel_uuids = list(channel_uuids)
+    if not channel_uuids:
+        return 0
     try:
         from apps.proxy.live_proxy.services.channel_service import ChannelService
     except Exception:
@@ -786,48 +860,45 @@ def _stop_proxy_sessions(channel_uuids) -> int:
     return stopped
 
 
-def uninstall_managed_objects() -> dict:
-    from apps.channels.models import Channel, Stream
-    from apps.epg.models import EPGSource
+def uninstall_managed_objects(data_dir: str = "") -> dict:
+    from apps.channels.models import Channel, Logo, Stream
     from core.models import OutputProfile, StreamProfile
-    from django.db.models import Q
-    streams = Stream.objects.filter(custom_properties__owner=OWNER_TAG).distinct()
-    stream_count = streams.count()
 
-    channels = Channel.objects.filter(streams__custom_properties__owner=OWNER_TAG).distinct()
-    channel_count = channels.count()
+    streams = Stream.objects.filter(custom_properties__owner=OWNER_TAG)
+    channels = managed_channels()
     managed_logo_ids = set(
         channels.filter(
             Q(logo__name__startswith="Twitcharr: ") | Q(logo__name__startswith="Twitch: ")
-        ).exclude(logo_id__isnull=True).values_list("logo_id", flat=True)
+        ).values_list("logo_id", flat=True)
     )
     # Dispatcharr's Channel pre-delete signal stops active proxy sessions. If
     # that happens inside Django's delete transaction, the proxy service may
     # close the current DB connection and abort the collector with
     # "Cannot open a new connection in an atomic block". Stop every managed
     # proxy first, in autocommit mode, so the signal becomes a harmless no-op.
-    _stop_proxy_sessions(channels.values_list("uuid", flat=True))
+    _stop_proxy_sessions(
+        Channel.objects.filter(streams__custom_properties__owner=OWNER_TAG).distinct().values_list("uuid", flat=True)
+    )
+    channel_count = channels.count()
     channels.delete()
+    stream_count = streams.count()
     streams.delete()
 
     profile_count = StreamProfile.objects.filter(name=PROFILE_NAME).delete()[0]
     output_profile_count = OutputProfile.objects.filter(name=OUTPUT_PROFILE_NAME).delete()[0]
+    source = find_epg_source(data_dir)
+    if source is not None:
+        source.delete()
 
-    from .epg import EPG_SOURCE_NAME
-
-    source_count = EPGSource.objects.filter(name=EPG_SOURCE_NAME).delete()[0]
-
-    from apps.channels.models import Logo
-
-    logo_count = Logo.objects.filter(
-        id__in=managed_logo_ids, channels__isnull=True
-    ).delete()[0]
+    unused_logo_ids = managed_logo_ids - _logos_in_use(managed_logo_ids) if managed_logo_ids else set()
+    if unused_logo_ids:
+        Logo.objects.filter(id__in=unused_logo_ids).delete()
 
     return {
         "channels_deleted": channel_count,
         "streams_deleted": stream_count,
         "stream_profile_deleted": profile_count,
         "output_profile_deleted": output_profile_count,
-        "epg_source_deleted": source_count,
-        "logos_deleted": logo_count,
+        "epg_source_deleted": int(source is not None),
+        "logos_deleted": len(unused_logo_ids),
     }
