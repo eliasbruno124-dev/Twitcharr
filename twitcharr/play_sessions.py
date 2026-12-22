@@ -20,8 +20,9 @@ PLAYLIST_LIMIT = 6.0
 # A request without an answer for this long may be stuck: a second one starts over another connection.
 HUNG_SECONDS = 2.5
 REMEMBER_SECONDS = 120.0
-# An unused session stays valid for 10 minutes.
-SPARE_SECONDS = 600.0
+# A session nobody asked for goes on without an ad of its own for 5 minutes, after 10 it may begin with one (measured
+# December 2026).
+SPARE_SECONDS = 300.0
 MAX_SPARES = 3
 # During an ad break a new session is tried after this time, then after twice as long and so on, and only where that
 # can help.
@@ -223,9 +224,9 @@ class Sessions:
 
     def read_playlist(self, feed: Feed, quality: Variant) -> None:
         variant = play_quality.match(feed.session.variants, quality)
-        # The session belongs to the address that opens it: only the first request goes over the proxy.
-        via = feed.via if feed.answered is None else ""
-        feed.polls.append(self.engine.start("playlist", feed.session, variant, via, limit=PLAYLIST_LIMIT,
+        # Twitch puts the ads in by the address that asks for the playlist, each time: a session opened over a proxy and
+        # read directly had every ad (measured December 2026).
+        feed.polls.append(self.engine.start("playlist", feed.session, variant, feed.via, limit=PLAYLIST_LIMIT,
                                             done=lambda job: self._playlist_loaded(feed, quality, job)))
 
     def _playlist_loaded(self, feed: Feed, quality: Variant, job: Job) -> None:

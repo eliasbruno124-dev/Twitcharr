@@ -28,8 +28,9 @@ from .play_video import Encoder, Target
 GRACE_SECONDS = 0.3
 PLAYLIST_BYTES = 8_000_000  # the recording of a very long broadcast
 HEAD_BYTES = 16384  # the picture format is in the first packets of a segment
-# Twitch keeps an unused session for 10 minutes.
-SESSION_SECONDS = 600.0
+# A session that was not used for 5 minutes goes on without an ad, one of 10 minutes may begin with one (measured
+# December 2026).
+SESSION_SECONDS = 300.0
 # A stream that had to start again because the line got slow starts with what it found out, not with a measurement.
 RESTART_SECONDS = 60.0
 SPEED_SECONDS = 86400.0

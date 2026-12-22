@@ -201,7 +201,7 @@ class Feed:
     label: str
     session: Session
     opened: float
-    via: str = ""  # proxy for the first playlist
+    via: str = ""  # proxy for its playlists
     watch: AdWatch = field(default_factory=AdWatch)
     known: dict[str, dict[int, Segment]] = field(default_factory=dict)  # quality -> live number -> segment
     seen: dict[int, float] = field(default_factory=dict)  # live number -> when Twitch published it

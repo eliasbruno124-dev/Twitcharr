@@ -29,7 +29,17 @@ from .play_live import Downloads, Live
 from .play_quality import MARGIN, Cpu
 from .play_recording import Recording
 from .play_sessions import Sessions
-from .play_state import SEGMENT_SECONDS, Choice, EdgeClock, Feed, Job, Known, Pause, Piece, Reserve
+from .play_state import (
+    SEGMENT_SECONDS,
+    Choice,
+    EdgeClock,
+    Feed,
+    Job,
+    Known,
+    Pause,
+    Piece,
+    Reserve,
+)
 from .play_ts import TsInfo
 
 OFFLINE_ANSWERS = 2
