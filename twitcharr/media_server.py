@@ -589,14 +589,14 @@ def sync_channel_logos(
         except ServerError as exc:
             # Twice in a row: the server is gone or redirects, and the other uploads would fail the same way.
             problems.append(str(exc))
-            failed.append(name)
+            (late if time.monotonic() >= server.deadline else failed).append(name)
     for name in list(result):
         if name not in logos:
             result.pop(name)
     if not changed:
         failed += late  # Nothing got through in all that time. Otherwise the next call goes on with them.
     message = f"Updated {len(changed)} channel logo(s)" + (f", {len(failed)} failed" if failed else "")
-    if problems:
+    if failed and problems:
         message += f": {problems[-1]}"
     return {"status": "error" if failed and not changed else "ok", "message": message,
             "changed": changed, "failed": failed, "skipped": skipped, "uploaded": result}
