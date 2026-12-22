@@ -61,6 +61,10 @@ class Target:
     audio_rate: int
     channels: int  # 0 = no audio
 
+    @property
+    def usable(self) -> bool:
+        return bool(self.picture and self.picture.width and self.picture.height and self.fps)
+
 
 @lru_cache(maxsize=4)
 def _font(name: str) -> str:
@@ -155,7 +159,7 @@ class Encoder:
         are not doubled to 60. `half_rate` leaves out every second one when
         there are more than half as many as the stream has.
         """
-        if info.start is None or info.end is None or not info.frames:
+        if info.start is None or info.end is None or not info.frames or not target.usable:
             return None
         picture, seconds = target.picture, max(0.1, info.end - info.start)
         steps = max(1, round(float((info.fps or target.fps) * 2 / target.fps))) if half_rate else 1
@@ -200,7 +204,7 @@ class Encoder:
         It is made once per break. A small 16-bit picture is enough, because
         only soft shapes are left of it.
         """
-        if not info.frames:
+        if not info.frames or not target.usable:
             return None
         if info.keyframes:  # decode the last group only
             data = play_ts.cut(data, info, info.keyframes[-1][1], None) or data
@@ -233,6 +237,8 @@ class Encoder:
         the picture does not jump where they meet. Above 30 pictures per second
         every second one is left out; nothing on the card moves faster.
         """
+        if not target.usable:
+            return None
         picture, fps = target.picture, target.fps / (2 if target.fps > 30 else 1)
         count = max(1, round(seconds * fps))
         texts: list[tuple[int, str]] = []  # (first frame, countdown)
@@ -300,9 +306,10 @@ def _neutral() -> list[str]:
 def _x264(target: Target, group: int) -> list[str]:
     """Encoder options and the fields that make the result look like the stream.
 
-    ultrafast: several streams may need it at once on a busy server. It also
-    keeps to tools every H.264 profile knows, so a hardware decoder that was
-    set up for the stream's own profile goes on without a change.
+    ultrafast: several streams may need it at once on a busy server. On its own
+    it produces the Baseline profile. A stream can begin with the card, and a
+    hardware decoder set up for Baseline is not made for the High profile that
+    follows. The 8x8 transform turns it into High and costs nothing measurable.
     """
     picture = target.picture
     fields = []
@@ -315,7 +322,7 @@ def _x264(target: Target, group: int) -> list[str]:
                                         (picture.primaries, picture.transfer, picture.matrix), strict=True):
             fields.append(f"{option}={codes.get(value, 2)}")
     return ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", str(max(1, group)), "-bf", "0",
-            "-sc_threshold", "0", *(["-bsf:v", "h264_metadata=" + ":".join(fields)] if fields else [])]
+            "-sc_threshold", "0", "-8x8dct", "1", *(["-bsf:v", "h264_metadata=" + ":".join(fields)] if fields else [])]
 
 
 def _fit(source: Picture | None, target: Picture) -> str:

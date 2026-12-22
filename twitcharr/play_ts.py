@@ -33,6 +33,10 @@ PMT_PID = 0x1000
 JOIN_GAP = CLOCK // 4
 # How much audio from around it a cut part takes along; LATE_AUDIO is one AAC frame at 32 kHz or more.
 EARLY_AUDIO, LATE_AUDIO = CLOCK // 10, CLOCK // 30
+# Two qualities do not end their audio at the same frame. Players that count samples would run ahead of
+# the picture by every frame that is missing, so a hole up to this long is filled with silence.
+AUDIO_HOLE = CLOCK // 2
+STRAY = 2 * CLOCK  # audio this far outside its own piece has broken time stamps
 CODECS = {0x1B: "h264", 0x24: "hevc"}
 AUDIO_TYPES = (0x0F, 0x11)  # AAC as ADTS, AAC as LATM
 ADTS_RATES = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
@@ -641,6 +645,15 @@ def _audio_packets(pts: int, body: bytes) -> list[bytes]:
     return packets
 
 
+def _silent_frame(frame: bytes, channels: int) -> bytes:
+    """An AAC frame like `frame` with nothing in it (ISO 14496-3: no bands, so no scale factors and no data)."""
+    body = {1: b"\x00\x00\x00\x07", 2: b"\x21\x00\x00\x00\x00\x1c"}.get(channels)
+    if not body:
+        return b""  # Twitch has mono and stereo only
+    size = 7 + len(body)
+    return bytes((0xFF, frame[1] | 1, frame[2], frame[3] & 0xC0, size >> 3, size << 5 & 0xFF | 0x1F, 0xFC)) + body
+
+
 class TsWriter:
     """Writes pieces one after the other as a single stream.
 
@@ -658,6 +671,7 @@ class TsWriter:
         self._last_pts = 0
         self._last_dts: int | None = None
         self._audio_end: int | None = None
+        self._audio_lag = 0  # where the audio would end by its number of samples, minus _audio_end
         self._counters = {VIDEO: 0, AUDIO: 0}
         self._tracks: tuple[str, bool] | None = None
         self._version = 0
@@ -682,12 +696,15 @@ class TsWriter:
                 # The end of a PES that starts in another piece.
                 for packet in _find_all(marks, kind, 0, units[0].packet if units else None):
                     marks[packet] = 0
-        audio = self._new_audio(packets, out, marks, begin)
+        span = max(1, _ticks(info.end - info.start))
+        audio, silence = self._new_audio(packets, out, marks, begin, span)
         _move(out, marks, packets.video + audio, self._shift)
         self._order_decoding(out, packets.video, begin)
+        if silence:
+            out, marks = bytearray(silence) + out, bytes((AUDIO,)) * (len(silence) // PACKET) + marks
         self._label(out, marks)
         self._write(self._program(info) + _joined(out, marks))
-        self._end = place + max(1, _ticks(info.end - info.start))
+        self._end = place + span
         self.end = self._end / CLOCK
         self._last_pts = max((place + _around(unit.pts - begin) for unit in packets.video), default=self._end - 1)
         return moved / CLOCK
@@ -706,35 +723,63 @@ class TsWriter:
         self._written += 1
         return bytes(tables)
 
-    def _new_audio(self, packets: _Packets, out: bytearray, marks: bytearray, begin: int) -> list[_Pes]:
-        """Leave out audio from before the end of what was written; returns the PES packets that stay as they are.
+    def _new_audio(self, packets: _Packets, out: bytearray, marks: bytearray, begin: int,
+                   span: int) -> tuple[list[_Pes], bytes]:
+        """Make the audio go on where it ended: (PES packets that stay as they are, silence to put in front).
 
-        Counts single AAC frames, because a PES may hold old and new ones. The
-        same rule keeps the sound of skipped content out of the card.
+        Leaves out what comes before that point, in single AAC frames, because
+        a PES may hold old and new ones. The same rule keeps the sound of
+        skipped content out of the card.
+
+        Two sources do not share the same grid of frames, so half a frame too
+        much or too little remains at a seam. That is counted (`_audio_lag`) and
+        evened out at the next ones: many players go by the number of samples,
+        and after a minute of card pieces they would be 0.15 s off.
         """
-        units = packets.audio
-        if not units:
-            return units
-        times = [begin + self._shift + _around(unit.pts - begin) for unit in units]
-        aac = _aac(packets.unit(AUDIO, len(units) - 1)[1])
-        written = self._audio_end if self._audio_end is not None else begin + self._shift - CLOCK // 20
-        # Half a frame of tolerance: two sources do not share the same grid.
-        limit = written - aac.length // 2
-        kept = 0
-        while kept < len(units) and times[kept] < limit:
-            numbers, body = packets.unit(AUDIO, kept)
+        base, times = begin + self._shift, {}  # number of the PES: its time in the output
+        for number, unit in enumerate(packets.audio):
+            moment = base + _around(unit.pts - begin)
+            if -STRAY < moment - base < span + STRAY:
+                times[number] = moment
+            else:  # a broken time stamp; no player gets past it
+                for packet in packets.unit(AUDIO, number)[0]:
+                    marks[packet] = 0
+        if not times:
+            return [], b""
+        numbers = list(times)
+        tail = packets.unit(AUDIO, numbers[-1])[1]
+        aac = _aac(tail)
+        length, half = aac.length, aac.length // 2
+        due = base - CLOCK // 20 if self._audio_end is None else self._audio_end + self._audio_lag
+        first, missing = times[numbers[0]], times[numbers[0]] - due
+        silence, count = b"", 0
+        if self._audio_end is not None and aac.frames and half <= missing <= AUDIO_HOLE:
+            frame = _silent_frame(tail[aac.frames[0]:], aac.channels)
+            if frame:
+                count = (missing + half) // length
+                silence = b"".join(_audio_packets(self._audio_end, frame * count))
+        while numbers and times[numbers[0]] < due - half:
+            number = numbers.pop(0)
+            places, body = packets.unit(AUDIO, number)
             frames = _aac(body).frames
-            old = (limit - times[kept] + aac.length - 1) // aac.length
-            fresh = _audio_packets(times[kept] + old * aac.length, body[frames[old]:]) if old < len(frames) else []
-            for packet, content in zip(numbers, fresh, strict=False):
+            old = (due - half - times[number] + length - 1) // length
+            rest = []
+            if old < len(frames):
+                first = times[number] + old * length
+                rest = _audio_packets(first, body[frames[old]:])
+            for packet, content in zip(places, rest, strict=False):
                 out[packet * PACKET:(packet + 1) * PACKET] = content
-            for packet in numbers[len(fresh):]:
+            for packet in places[len(rest):]:
                 marks[packet] = 0
-            kept += 1
-        # A piece with broken audio times must not silence everything behind it.
-        self._audio_end = min(max(written, times[-1] + aac.length * max(1, len(aac.frames))),
-                              begin + self._shift + 30 * CLOCK)
-        return units[kept:]
+            if rest:
+                break
+            if not numbers:
+                return [], b""  # all of it was old
+            first = times[numbers[0]]
+        lag = due + count * length - first  # more than half a frame only behind a hole that stays
+        self._audio_lag = lag if -half < lag <= half and self._audio_end is not None else 0
+        self._audio_end = max(times.values()) + length * max(1, len(aac.frames))
+        return [packets.audio[number] for number in numbers], silence
 
     def _order_decoding(self, out: bytearray, video: list[_Pes], begin: int) -> None:
         """Keep the decoding times rising across the seam.
