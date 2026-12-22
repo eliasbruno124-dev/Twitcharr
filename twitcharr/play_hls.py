@@ -39,7 +39,7 @@ class Variant:
     fps: float
     mbps: float
     codecs: str
-    url: str
+    url: str = field(repr=False)  # contains an access token
 
     @property
     def portrait(self) -> bool:
@@ -55,7 +55,7 @@ class Master:
 
 @dataclass(frozen=True)
 class Segment:
-    url: str
+    url: str = field(repr=False)
     duration: float
     seq: int  # MEDIA-SEQUENCE number, only valid within the session
     num: int | None  # number of the live content, the same in every session; None for ads and in recordings
@@ -111,7 +111,8 @@ def _seconds(text: str | None) -> float | None:
     return value if value >= 0 else None
 
 
-def _date(text: str | None) -> float | None:
+def timestamp(text: str | None) -> float | None:
+    """Unix time of a date as Twitch writes it."""
     try:
         moment = datetime.fromisoformat(text or "")
         return (moment if moment.tzinfo else moment.replace(tzinfo=UTC)).timestamp()
@@ -181,6 +182,7 @@ def _variant(info: dict[str, str], names: dict[str, str], url: str) -> Variant |
     fps = _number(info.get("FRAME-RATE"))
     if name:
         lines, rate = _QUALITY.fullmatch(name).groups()
+        name = f"{lines}p" if rate == "30" else name  # "480p" and "480p30" are the same quality
         fps = fps or float(rate or 30)
         if not height:
             height, width = int(lines), round(int(lines) * 8 / 9) * 2
@@ -233,7 +235,7 @@ def parse_playlist(text: str, base_url: str) -> Playlist:
             length, _, title = line[8:].partition(",")
             duration = max(0.0, _number(length))
         elif line.startswith("#EXT-X-PROGRAM-DATE-TIME:"):
-            date = _date(line[25:])
+            date = timestamp(line[25:])
         elif line.startswith("#EXT-X-DATERANGE:"):
             _read_range(_attributes(line), playlist)
         elif line == "#EXT-X-DISCONTINUITY":
@@ -270,7 +272,7 @@ def parse_playlist(text: str, base_url: str) -> Playlist:
 def _read_range(attributes: dict[str, str], playlist: Playlist) -> None:
     kind = attributes.get("CLASS", "")
     marker = attributes.get("ID", "")
-    start = _date(attributes.get("START-DATE"))
+    start = timestamp(attributes.get("START-DATE"))
     if start is None:
         return
     if kind.endswith("stitched-ad") or marker.startswith("stitched-ad-"):

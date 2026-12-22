@@ -456,7 +456,7 @@ class Http:
             via = self._environment.get(parts.scheme) or self._environment.get("all") or ""
             if via and proxy_bypass_environment(host if parts.port is None else f"{host}:{port}", self._environment):
                 via = ""
-        route = _Route(secure, host, port, _proxy(via) if via else None)
+        route = _Route(secure, host, port, read_proxy(via) if via else None)
         if route.proxy is not None and not secure:
             target = f"http://{route.authority}{target}"
         return route, target, path
@@ -601,14 +601,17 @@ class _Redirect:
     location: str
 
 
-def _proxy(via: str) -> tuple[str, int, str]:
+def read_proxy(via: str) -> tuple[str, int, str]:
+    """Host, port and Proxy-Authorization of "http://[user:password@]host:port". Raises HttpProxyError."""
     try:
         parts = urlsplit(via if "://" in via else f"http://{via}")
         host, port = parts.hostname or "", parts.port or 80
     except ValueError:
         raise HttpProxyError("unusable proxy address") from None
-    if parts.scheme != "http" or not host:
+    if parts.scheme != "http":
         raise HttpProxyError("only HTTP proxies can be used")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+|[0-9a-fA-F:.]+", host):
+        raise HttpProxyError("unusable proxy address")
     login = ""
     if parts.username is not None:
         pair = f"{unquote(parts.username)}:{unquote(parts.password or '')}"
