@@ -39,6 +39,7 @@ TICK = 0.2  # a waiting request looks this often whether it was cancelled
 NAME_FRESH = 300.0
 NAME_RETRY = 30.0  # after a failed lookup the old addresses are used this long before asking again
 NAME_PATIENCE = 0.5  # how long a lookup may take when there are old addresses to go on with
+FAMILY_SECONDS = 600.0  # so long IPv6 comes last after it did not get through but IPv4 did (or the other way round)
 NAME_AGAIN = 1.5  # a lost DNS packet costs 5 s in the C library; a second lookup beside it usually answers at once
 MAX_LOOKUPS = 3
 MAX_REDIRECTS = 3
@@ -135,6 +136,7 @@ class _Names:
         self._clock = clock
         self._changed = threading.Condition()
         self._names: dict[tuple[str, int], _Name] = {}
+        self._avoided: dict[int, float] = {}  # address family -> until when
 
     def find(self, host: str, port: int, limits: _Limits) -> list[Address]:
         with self._changed:
@@ -154,7 +156,8 @@ class _Names:
                     threading.Thread(target=self._ask, args=(host, port, name), name="twitcharr-dns",
                                      daemon=True).start()
                 self._changed.wait(limits.tick())
-            return list(name.addresses)
+            now = self._clock()
+            return sorted(name.addresses, key=lambda address: self._avoided.get(address[0], 0.0) > now)
 
     def _ask(self, host: str, port: int, name: _Name) -> None:
         try:
@@ -179,6 +182,11 @@ class _Names:
             if name is not None and address in name.addresses:
                 name.addresses.remove(address)
                 name.addresses.insert(0 if good else len(name.addresses), address)
+
+    def avoid(self, families: set[int]) -> None:
+        """A container often has IPv6 addresses but no way out: do not find that out again for every server."""
+        with self._changed:
+            self._avoided.update(dict.fromkeys(families, self._clock() + FAMILY_SECONDS))
 
 
 # --- one connection ----------------------------------------------------------------
@@ -550,13 +558,17 @@ class Http:
         """A TCP connection to the first address that answers."""
         addresses = self._names.find(host, port, limits)
         limits.step = "connection to the proxy" if proxied else "connection"
+        silent: set[int] = set()
         for index, (family, address) in enumerate(addresses):
             seconds = limits.left()
             if index < len(addresses) - 1:
                 seconds = min(ADDRESS_SECONDS, seconds / 2)
             sock = _try_address(limits, family, address, seconds)
             if sock is not None:
+                if silent - {family}:
+                    self._names.avoid(silent - {family})
                 return sock, (family, address)
+            silent.add(family)
             self._names.rate(host, port, (family, address), good=False)
         raise HttpProxyError("no connection to the proxy") if proxied else HttpError("no connection to the server")
 
