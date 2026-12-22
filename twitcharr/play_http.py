@@ -1,0 +1,659 @@
+"""HTTP for the player: open connections, proxies, and a time limit that covers everything.
+
+`timeout` is the time for the whole request: name lookup, connection, proxy, TLS, headers and body. A server that
+sends one byte a second or a proxy that never answers cannot hold up the player for longer.
+
+Connections stay open between requests (measured December 2026: a segment took 0.9 instead of 3.0 s, a playlist
+0.09 instead of 0.29 s). A segment is never handed on in part: what is missing is loaded with a second request.
+
+Only the standard library. No exception text names an address, a proxy or its password, so callers may log it.
+"""
+from __future__ import annotations
+
+import base64
+import errno
+import http.client
+import io
+import json
+import re
+import select
+import socket
+import ssl
+import threading
+import time
+import zlib
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from urllib.parse import unquote, urljoin, urlsplit
+from urllib.request import getproxies_environment, proxy_bypass_environment
+
+# A current desktop browser: Twitch refuses the access token to unknown clients at times.
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:157.0) Gecko/20100101 Firefox/157.0"
+IDLE_SECONDS = 25.0  # Twitch's servers close an idle connection after 30 s
+IDLE_PER_TARGET = 4
+# A request over a connection that was open already gets this long for its first byte. The network may have dropped
+# the connection without telling us; a new one then has the rest of the time.
+REUSE_PATIENCE = 2.0
+ADDRESS_SECONDS = 1.5  # for each address of a name, while there is another one to try
+TICK = 0.2  # a waiting request looks this often whether it was cancelled
+NAME_FRESH = 300.0
+NAME_RETRY = 30.0  # after a failed lookup the old addresses are used this long before asking again
+NAME_PATIENCE = 0.5  # how long a lookup may take when there are old addresses to go on with
+NAME_AGAIN = 1.5  # a lost DNS packet costs 5 s in the C library; a second lookup beside it usually answers at once
+MAX_LOOKUPS = 3
+MAX_REDIRECTS = 3
+MAX_RESUMES = 4
+CHUNK = 65536
+ERROR_BODY = 8192
+WRONG_LOGIN = "the proxy wants another user name or password"
+
+
+class HttpError(OSError):
+    """No usable answer. The text is safe to log."""
+
+
+class HttpTimeout(HttpError, TimeoutError):
+    """The time for the whole request is over."""
+
+
+class HttpCancelled(HttpError):
+    """`Progress.cancelled` was set, or the client was closed."""
+
+
+class HttpProxyError(HttpError):
+    """The proxy did not pass the request on. Says nothing about the server behind it."""
+
+
+class HttpStatus(HttpError):
+    """The server answered with something other than success."""
+
+    def __init__(self, status: int, body: bytes = b""):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+        self.body = body  # its first bytes: Twitch explains there why it refuses a stream
+
+
+@dataclass
+class Progress:
+    """State of a running download. The download fills it; whoever started it may set `cancelled`."""
+
+    bytes: int = 0
+    size: int = 0  # as announced by the server, 0 = unknown
+    first: float | None = None  # when the first byte of the body arrived
+    cancelled: bool = False
+
+
+class _Dead(OSError):
+    """A kept-open connection turned out to be gone."""
+
+
+class _Limits:
+    """The time left for one request, checked wherever the request waits."""
+
+    def __init__(self, clock: Callable[[], float], timeout: float, progress: Progress | None, closed: threading.Event):
+        self.clock = clock
+        self.deadline = clock() + timeout
+        self.progress = progress
+        self.closed = closed
+        self.step = "name lookup"
+
+    def left(self) -> float:
+        if self.closed.is_set() or self.progress is not None and self.progress.cancelled:
+            raise HttpCancelled("cancelled")
+        left = self.deadline - self.clock()
+        if left <= 0:
+            raise HttpTimeout(f"timed out ({self.step})")
+        return left
+
+    def tick(self) -> float:
+        return min(TICK, self.left())
+
+
+# --- name lookup -----------------------------------------------------------------
+
+Address = tuple[int, tuple]  # family, socket address
+
+
+@dataclass
+class _Name:
+    addresses: list[Address] = field(default_factory=list)  # in the order to try them
+    until: float = 0.0  # fresh until then
+    running: int = 0
+    asked: float = 0.0
+    failures: int = 0
+
+
+class _Names:
+    """Name lookups that cannot hold up a request.
+
+    getaddrinfo() knows no time limit and blocks for up to 10-20 s when a DNS server does not answer. It runs in a
+    thread of its own; the request waits only as long as its time allows, or goes on with the addresses of the last
+    successful lookup.
+    """
+
+    def __init__(self, clock: Callable[[], float]):
+        self._clock = clock
+        self._changed = threading.Condition()
+        self._names: dict[tuple[str, int], _Name] = {}
+
+    def find(self, host: str, port: int, limits: _Limits) -> list[Address]:
+        with self._changed:
+            name = self._names.setdefault((host, port), _Name())
+            begun, failures = self._clock(), name.failures
+            while not (name.addresses and self._clock() < name.until):
+                now = self._clock()
+                failed = name.failures > failures
+                if name.addresses and (failed or now - begun >= NAME_PATIENCE):
+                    name.until = now + NAME_RETRY
+                    break
+                if failed and not name.running:
+                    raise HttpError("server name not found")
+                if not name.running or now - name.asked >= NAME_AGAIN and name.running < MAX_LOOKUPS:
+                    name.running += 1
+                    name.asked = now
+                    threading.Thread(target=self._ask, args=(host, port, name), name="twitcharr-dns",
+                                     daemon=True).start()
+                self._changed.wait(limits.tick())
+            return list(name.addresses)
+
+    def _ask(self, host: str, port: int, name: _Name) -> None:
+        try:
+            found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+        except (OSError, UnicodeError):
+            found = []
+        with self._changed:
+            name.running -= 1
+            if found:
+                fresh = list(dict.fromkeys((item[0], item[4]) for item in found))
+                known = [address for address in name.addresses if address in fresh]
+                name.addresses = known + [address for address in fresh if address not in known]
+                name.until = self._clock() + NAME_FRESH
+            else:
+                name.failures += 1
+            self._changed.notify_all()
+
+    def rate(self, host: str, port: int, address: Address, good: bool) -> None:
+        """Try an address that works first next time, and one that does not last."""
+        with self._changed:
+            name = self._names.get((host, port))
+            if name is not None and address in name.addresses:
+                name.addresses.remove(address)
+                name.addresses.insert(0 if good else len(name.addresses), address)
+
+
+# --- one connection ----------------------------------------------------------------
+
+@dataclass(frozen=True)
+class _Route:
+    """Where a request goes; connections are kept open per route."""
+
+    secure: bool
+    host: str
+    port: int
+    proxy: tuple[str, int, str] | None = field(default=None, repr=False)  # host, port, Proxy-Authorization
+
+    @property
+    def authority(self) -> str:
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return host if self.port == (443 if self.secure else 80) else f"{host}:{self.port}"
+
+
+class _Reader(io.BufferedReader):
+    """Belongs to the connection, not to one answer: http.client flushes and closes it after each of them."""
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+class _Socket(io.RawIOBase):
+    """The bytes from the socket as http.client reads them, within the limits of the current request."""
+
+    def __init__(self, link: _Link):
+        self.link = link
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        link = self.link
+        while True:
+            wait = link.limits.tick()
+            if link.patience is not None:
+                rest = link.patience - link.limits.clock()
+                if rest <= 0:
+                    raise _Dead("no answer over an open connection")
+                wait = min(wait, rest)
+            link.sock.settimeout(max(0.001, wait))
+            try:
+                count = link.sock.recv_into(buffer)
+            except TimeoutError:
+                continue
+            link.patience = None
+            return count
+
+
+class _Link:
+    """One connection to a server, direct or through a proxy."""
+
+    def __init__(self, sock: socket.socket, limits: _Limits, peer: tuple[str, int, Address] | None = None):
+        self.sock = sock
+        self.limits = limits
+        self.peer = peer  # host, port and the address in use
+        self.patience: float | None = None  # until then the first byte has to arrive
+        self.idle_since = 0.0
+        self.reader = _Reader(_Socket(self), CHUNK)
+
+    def makefile(self, *_args) -> _Reader:
+        return self.reader
+
+    def ask(self, limits: _Limits, method: str, target: str, headers: dict[str, str], body: bytes = b"",
+            kept: bool = False) -> http.client.HTTPResponse:
+        """Send a request and read the head of the answer. `kept`: the connection was open already."""
+        self.limits = limits
+        self.patience = limits.clock() + min(REUSE_PATIENCE, limits.left() * 0.4) if kept else None
+        lines = [f"{method} {target} HTTP/1.1", *(f"{name}: {value}" for name, value in headers.items())]
+        self.sock.settimeout(limits.left())
+        self.sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body)
+        response = http.client.HTTPResponse(self, method=method)
+        response.begin()
+        return response
+
+    def usable(self) -> bool:
+        """Nothing may arrive on an idle connection; if something does, it is the server closing it."""
+        poll = select.poll()
+        poll.register(self.sock, select.POLLIN)
+        return not poll.poll(0)
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+# --- the client ----------------------------------------------------------------------
+
+class Http:
+    """HTTP client for several threads at once."""
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic):
+        self._clock = clock
+        self._names = _Names(clock)
+        self._lock = threading.Lock()
+        self._idle: dict[_Route, list[_Link]] = {}
+        self._closed = threading.Event()
+        self._tls: ssl.SSLContext | None = None
+        self._environment = getproxies_environment()
+
+    def get(self, url: str, *, timeout: float, via: str = "", headers: dict | None = None, limit: int = 64_000_000,
+            progress: Progress | None = None) -> bytes:
+        """The whole answer, or an exception: never a part of it.
+
+        `via` is an HTTP proxy, "http://[user:password@]host:port"; without it the proxies of the environment
+        (HTTPS_PROXY, NO_PROXY) apply. More than `limit` bytes are refused.
+        """
+        limits = _Limits(self._clock, timeout, progress, self._closed)
+        for _ in range(MAX_REDIRECTS + 1):
+            answer = self._load(limits, "GET", url, via, headers or {}, b"", limit)
+            if isinstance(answer, bytes):
+                return answer
+            target = urljoin(url, answer.location)
+            if url.startswith("https:") and not target.startswith("https:"):
+                raise HttpError("redirected to an insecure address")
+            url = target
+        raise HttpError("too many redirects")
+
+    def post_json(self, url: str, payload, *, timeout: float, headers: dict | None = None, via: str = "") -> object:
+        """Send `payload` as JSON and return the decoded answer. Only for requests that may be repeated."""
+        limits = _Limits(self._clock, timeout, None, self._closed)
+        body = json.dumps(payload).encode()
+        answer = self._load(limits, "POST", url, via, {"Content-Type": "application/json", **(headers or {})}, body,
+                            4_000_000)
+        if not isinstance(answer, bytes):
+            raise HttpStatus(answer.status)
+        try:
+            return json.loads(answer)
+        except (ValueError, RecursionError):
+            raise HttpError("the answer is not JSON") from None
+
+    def close(self) -> None:
+        """Close all connections; running requests end within a moment."""
+        self._closed.set()
+        with self._lock:
+            links = [link for idle in self._idle.values() for link in idle]
+            self._idle.clear()
+        for link in links:
+            link.close()
+
+    # one request ---------------------------------------------------------------------
+
+    def _load(self, limits: _Limits, method: str, url: str, via: str, headers: dict, body: bytes,
+              limit: int) -> bytes | _Redirect:
+        route, target, path = self._route(url, via)
+        text = method == "POST" or path.endswith((".m3u8", ".json"))
+        headers = {"Host": route.authority, "User-Agent": USER_AGENT, "Accept": "*/*",
+                   "Accept-Encoding": "gzip" if text else "identity", **headers}
+        if body:
+            headers["Content-Length"] = str(len(body))
+        if route.proxy is not None and not route.secure and route.proxy[2]:
+            headers["Proxy-Authorization"] = route.proxy[2]
+        if any(re.search(r"[\r\n\0]", f"{name}{value}") for name, value in headers.items()):
+            raise HttpError("unusable header")
+        have = bytearray()
+        total = 0
+        for _ in range(MAX_RESUMES + 1):
+            if have:
+                headers["Range"] = f"bytes={len(have)}-"
+            link, response = self._send(limits, route, method, target, headers, body)
+            limits.step = "download"
+            keep = False
+            try:
+                if response.status == 407 and route.proxy is not None:
+                    raise HttpProxyError(WRONG_LOGIN)
+                if response.status in (301, 302, 303, 307, 308) and response.getheader("Location"):
+                    self._explanation(response)
+                    keep = _finished(response)
+                    return _Redirect(response.status, response.getheader("Location") or "")
+                size = response.length or 0
+                skip = 0
+                if have and response.status == 206 and _range_start(response) == len(have):
+                    size += len(have)
+                elif response.status == 200:
+                    skip = len(have)  # the server ignored the range and starts again
+                if response.status not in (200, 206) or response.status == 206 and not have:
+                    explanation = self._explanation(response)
+                    keep = _finished(response)
+                    raise HttpStatus(response.status, explanation)
+                if size > limit:
+                    raise HttpError("the answer is too large")
+                if have and size != total or skip and text:
+                    have, skip = bytearray(), 0  # another file, or a playlist that has moved on: from the start
+                    if response.status == 206:
+                        headers.pop("Range", None)
+                        continue
+                total = size
+                if self._read(limits, response, have, skip, limit):
+                    keep = not response.will_close
+                    return bytes(have)
+            except HttpTimeout:
+                self._names.rate(*link.peer, good=False)  # perhaps another server of the network does better
+                raise
+            except HttpError:
+                raise
+            except (OSError, ValueError, zlib.error, http.client.HTTPException):
+                limits.left()  # the connection broke: load the rest, if there is time
+            finally:
+                self._give_back(route, link, keep)
+            if text:
+                have = bytearray()
+                headers.pop("Range", None)
+        raise HttpError("the answer broke off")
+
+    def _read(self, limits: _Limits, response: http.client.HTTPResponse, have: bytearray, skip: int,
+              limit: int) -> bool:
+        """Append the body to `have`; False if the connection ended before the body did."""
+        progress = limits.progress
+        coding = (response.getheader("Content-Encoding") or "identity").lower()
+        if coding not in ("identity", "gzip", "x-gzip"):
+            raise HttpError("unknown content encoding")
+        unpack = zlib.decompressobj(16 + zlib.MAX_WBITS) if coding != "identity" else None
+        expected = response.length
+        if progress is not None:
+            progress.size = len(have) - skip + expected if expected is not None else 0
+            progress.bytes = len(have)
+        received = 0
+        while expected is None or received < expected:
+            chunk = response.read1(CHUNK)
+            if not chunk:
+                break
+            received += len(chunk)
+            if progress is not None and progress.first is None:
+                progress.first = self._clock()
+            if skip:
+                skip, chunk = max(0, skip - len(chunk)), chunk[skip:]
+            if unpack is not None:
+                chunk = unpack.decompress(chunk, limit - len(have) + 1)
+            have += chunk
+            if len(have) > limit:
+                raise HttpError("the answer is too large")
+            if progress is not None:
+                progress.bytes = len(have)
+        return (expected is None or received == expected) and (unpack is None or unpack.eof)
+
+    @staticmethod
+    def _explanation(response: http.client.HTTPResponse) -> bytes:
+        """The first bytes of an answer that is not a success. Reading them keeps the connection usable."""
+        data = bytearray()
+        try:
+            while len(data) < ERROR_BODY and (chunk := response.read1(ERROR_BODY - len(data))):
+                data += chunk
+            if (response.getheader("Content-Encoding") or "").lower() in ("gzip", "x-gzip"):
+                return zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(bytes(data), ERROR_BODY)
+        except (OSError, ValueError, zlib.error, http.client.HTTPException):
+            pass
+        return bytes(data)
+
+    # connections -----------------------------------------------------------------------
+
+    def _route(self, url: str, via: str) -> tuple[_Route, str, str]:
+        """Route, request target and path of `url`."""
+        if not re.fullmatch(r"https?://[\x21-\x7e]+", url):
+            raise HttpError("unusable address")
+        try:
+            parts = urlsplit(url)
+            secure = parts.scheme == "https"
+            host, port = parts.hostname or "", parts.port or (443 if secure else 80)
+        except ValueError:
+            raise HttpError("unusable address") from None
+        if not host:
+            raise HttpError("unusable address")
+        path = parts.path or "/"
+        target = f"{path}?{parts.query}" if parts.query else path
+        if not via:
+            via = self._environment.get(parts.scheme) or self._environment.get("all") or ""
+            if via and proxy_bypass_environment(host if parts.port is None else f"{host}:{port}", self._environment):
+                via = ""
+        route = _Route(secure, host, port, _proxy(via) if via else None)
+        if route.proxy is not None and not secure:
+            target = f"http://{route.authority}{target}"
+        return route, target, path
+
+    def _send(self, limits: _Limits, route: _Route, method: str, target: str, headers: dict,
+              body: bytes) -> tuple[_Link, http.client.HTTPResponse]:
+        """Send the request over an open connection, or over a new one if there is none or it is dead."""
+        limits.left()
+        link = self._take(route)
+        for kept in (True, False):
+            if link is None:
+                if kept:
+                    continue
+                link = self._connect(limits, route)
+            limits.step = "answer"
+            try:
+                return link, link.ask(limits, method, target, headers, body, kept)
+            except HttpError:
+                link.close()
+                raise
+            except (OSError, ValueError, http.client.HTTPException):
+                link.close()
+                link = None
+                limits.left()
+        raise HttpError("the connection broke before the answer")
+
+    def _take(self, route: _Route) -> _Link | None:
+        with self._lock:
+            stale = self._sweep()
+            idle = self._idle.get(route, [])
+            link = None
+            while idle and link is None:
+                link = idle.pop()
+                if not link.usable():
+                    stale.append(link)
+                    link = None
+        for old in stale:
+            old.close()
+        return link
+
+    def _give_back(self, route: _Route, link: _Link, keep: bool) -> None:
+        with self._lock:
+            stale = self._sweep()
+            if keep and not self._closed.is_set() and len(self._idle.get(route, ())) < IDLE_PER_TARGET:
+                link.idle_since = self._clock()
+                self._idle.setdefault(route, []).append(link)
+            else:
+                stale.append(link)
+        for old in stale:
+            old.close()
+
+    def _sweep(self) -> list[_Link]:
+        """Take the connections that were idle for too long out of the list."""
+        limit = self._clock() - IDLE_SECONDS
+        stale = []
+        for route, idle in list(self._idle.items()):
+            stale += [link for link in idle if link.idle_since < limit]
+            idle[:] = [link for link in idle if link.idle_since >= limit]
+            if not idle:
+                del self._idle[route]
+        return stale
+
+    def _connect(self, limits: _Limits, route: _Route) -> _Link:
+        host, port = route.proxy[:2] if route.proxy else (route.host, route.port)
+        limits.step = "name lookup"
+        sock, address = self._dial(limits, host, port, route.proxy is not None)
+        good = False
+        try:
+            if route.proxy is not None and route.secure:
+                limits.step = "proxy"
+                self._tunnel(limits, sock, route)
+            if route.secure:
+                limits.step = "TLS"
+                sock = self._encrypt(limits, sock, route.host)
+            good = True
+            return _Link(sock, limits, (host, port, address))
+        except HttpError:
+            raise
+        except ssl.SSLCertVerificationError:
+            raise HttpError("the certificate of the server is not valid") from None
+        except (OSError, ValueError, http.client.HTTPException):
+            if limits.step == "proxy":
+                raise HttpProxyError("the proxy closed the connection") from None
+            raise HttpError("the connection broke while it was set up") from None
+        finally:
+            self._names.rate(host, port, address, good)
+            if not good:
+                sock.close()
+
+    def _dial(self, limits: _Limits, host: str, port: int, proxied: bool) -> tuple[socket.socket, Address]:
+        """A TCP connection to the first address that answers."""
+        addresses = self._names.find(host, port, limits)
+        limits.step = "connection to the proxy" if proxied else "connection"
+        for index, (family, address) in enumerate(addresses):
+            seconds = limits.left()
+            if index < len(addresses) - 1:
+                seconds = min(ADDRESS_SECONDS, seconds / 2)
+            sock = _try_address(limits, family, address, seconds)
+            if sock is not None:
+                return sock, (family, address)
+            self._names.rate(host, port, (family, address), good=False)
+        raise HttpProxyError("no connection to the proxy") if proxied else HttpError("no connection to the server")
+
+    def _tunnel(self, limits: _Limits, sock: socket.socket, route: _Route) -> None:
+        assert route.proxy is not None
+        host = f"[{route.host}]" if ":" in route.host else route.host
+        headers = {"Host": f"{host}:{route.port}", "User-Agent": USER_AGENT}
+        if route.proxy[2]:
+            headers["Proxy-Authorization"] = route.proxy[2]
+        response = _Link(sock, limits).ask(limits, "CONNECT", f"{host}:{route.port}", headers)
+        if response.status == 407:
+            raise HttpProxyError(WRONG_LOGIN)
+        if not 200 <= response.status < 300:
+            raise HttpProxyError(f"the proxy refuses the connection (HTTP {response.status})")
+
+    def _encrypt(self, limits: _Limits, sock: socket.socket, host: str) -> ssl.SSLSocket:
+        with self._lock:
+            if self._tls is None:
+                self._tls = ssl.create_default_context()
+                self._tls.set_alpn_protocols(["http/1.1"])
+        secure = self._tls.wrap_socket(sock, server_hostname=host, do_handshake_on_connect=False)
+        done = False
+        try:
+            while not done:
+                secure.settimeout(limits.tick())
+                try:
+                    secure.do_handshake()
+                    done = True
+                except HttpError:
+                    raise
+                except TimeoutError:
+                    pass  # not in one go: the handshake goes on where it stopped
+            return secure
+        finally:
+            if not done:
+                secure.close()
+
+
+@dataclass(frozen=True)
+class _Redirect:
+    status: int
+    location: str
+
+
+def _proxy(via: str) -> tuple[str, int, str]:
+    try:
+        parts = urlsplit(via if "://" in via else f"http://{via}")
+        host, port = parts.hostname or "", parts.port or 80
+    except ValueError:
+        raise HttpProxyError("unusable proxy address") from None
+    if parts.scheme != "http" or not host:
+        raise HttpProxyError("only HTTP proxies can be used")
+    login = ""
+    if parts.username is not None:
+        pair = f"{unquote(parts.username)}:{unquote(parts.password or '')}"
+        login = "Basic " + base64.b64encode(pair.encode()).decode()
+    return host, port, login
+
+
+def _try_address(limits: _Limits, family: int, address: tuple, seconds: float) -> socket.socket | None:
+    """Connect to one address within `seconds`; None if that does not work."""
+    end = limits.clock() + seconds
+    try:
+        sock = socket.socket(family, socket.SOCK_STREAM)
+    except OSError:
+        return None  # no IPv6 on this machine
+    connected = False
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setblocking(False)
+        code = sock.connect_ex(address)
+        poll = select.poll()
+        poll.register(sock, select.POLLOUT)
+        while code in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY):
+            rest = min(limits.tick(), end - limits.clock())
+            if rest <= 0:
+                return None
+            if poll.poll(rest * 1000):
+                code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                break
+        connected = code == 0
+        return sock if connected else None
+    except HttpError:
+        raise
+    except OSError:
+        return None  # refused, or no route to it (IPv6 without a connection)
+    finally:
+        if not connected:
+            sock.close()
+
+
+def _finished(response: http.client.HTTPResponse) -> bool:
+    """The answer was read to its end and the server keeps the connection open."""
+    done = response.isclosed() if response.length is None else response.length == 0
+    return done and not response.will_close
+
+
+def _range_start(response: http.client.HTTPResponse) -> int:
+    match = re.match(r"bytes (\d+)-", response.getheader("Content-Range") or "")
+    return int(match.group(1)) if match else -1
