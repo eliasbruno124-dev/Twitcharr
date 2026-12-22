@@ -273,6 +273,10 @@ timestamps, so Emby and Jellyfin see one continuous stream:
   10 seconds). After 60 seconds in which all downloads but one would also
   have been fast enough for the next higher quality (under 50 % of the
   playing time), it goes one step back up, and finally back to copying. A
+  step up that has to be taken back within 10 minutes counts as failed: the
+  next try waits twice as long (up to 16 minutes) and needs more room; after
+  10 minutes at the higher step this resets. Without it the quality swung
+  between two steps every minute or two on a busy line. A
   segment that takes more than three times its playing time to download is
   skipped instead of holding up the stream; if content is lost that way, the
   card covers the gap so the timestamps stay continuous.
@@ -283,16 +287,18 @@ timestamps, so Emby and Jellyfin see one continuous stream:
   it; a slow stream that is not the highest waits 10 seconds for the others
   before it steps down itself. Back up goes the stream with the lowest
   bitrate first, and only while the next quality with a 50 % margin fits
-  into its fair share (last measured capacity divided by the number of
-  streams). So four streams on a line for three end up at the same lower
+  into what the other streams leave of the last measured capacity. So four streams on a line for three end up at the same lower
   quality instead of one of them stuttering.
 
 The encode runs only while it is needed (no second stream is kept open). On a
 current CPU it runs about 3-9 times faster than real time (measured on 16
 threads: 720p60 to 1080p60 2.7-4.6x, 360p to 1080p60 3.8-8.7x). If it takes more than 80 % of real time twice in three segments, the
 stream goes back to copying and stops scaling for that stream (the ad break
-card stays available). While scaling, download and encode together count as
-the segment's time. Channels that
+card stays available). While scaling, the next segment downloads while the
+previous one is encoded. Card and scaled segments carry the stream's own
+aspect ratio and colour description (read from its first picture), so Emby's
+and Jellyfin's hardware transcoding does not have to rebuild its filters.
+Channels that
 Twitch delivers as fragmented MP4 instead of MPEG-TS (a few, e.g. measured on
 three of 13 live channels) are repacked to MPEG-TS segment by segment before
 the muxer (no re-encode, original timestamps), so they get the same card,
