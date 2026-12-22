@@ -1,0 +1,264 @@
+"""The live segments: which one comes next, its download, and where it continues what went out."""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from .play_http import Progress
+from .play_quality import Load
+from .play_state import JOIN, SEGMENT_SECONDS, Feed, Job, Piece, near, reason
+
+if TYPE_CHECKING:
+    from .play_engine import Engine
+
+SEGMENT_LIMIT = 12.0
+SEGMENT_TRIES = 4
+# Another session may repeat content this far back.
+REPEAT_SECONDS = 45.0
+# Time stamps that jump by more than this belong to a new start of the encoder.
+AXIS_SECONDS = 10.0
+
+
+class Downloads:
+    """Loads pieces of video, live or recorded, and keeps count of how busy the line was with each."""
+
+    def __init__(self, engine: Engine) -> None:
+        self.engine = engine
+        self.active: list[Piece] = []
+        self.counted = engine.now
+        self.complained = False
+
+    def load(self, piece: Piece, limit: float) -> None:
+        self._count()
+        piece.state, piece.busy = "loading", 0.0
+        self.active.append(piece)
+        piece.job = self.engine.start("segment", piece.segment, limit=limit, progress=Progress(),
+                                      done=lambda job: self._loaded(piece, job))
+
+    def stop(self, piece: Piece) -> None:
+        if piece in self.active:
+            self._count()
+            self.active.remove(piece)
+            self.engine.cancel(piece.job)
+
+    def _count(self) -> None:
+        """Downloads at the same time share the line: each is charged its part of the time."""
+        now = self.engine.now
+        for piece in self.active:
+            piece.busy += (now - max(self.counted, piece.job.started)) / len(self.active)
+        self.counted = now
+
+    def _loaded(self, piece: Piece, job: Job) -> None:
+        self._count()
+        self.active.remove(piece)
+        self._take(piece, job)
+        if piece.num is None:
+            self.engine.recording.loaded(piece)
+
+    def _take(self, piece: Piece, job: Job) -> None:
+        progress = job.progress
+        waited = min(piece.busy, (progress.first or job.finished) - job.started)
+        load = Load(job.finished, piece.busy, waited, progress.bytes * 8e-6, piece.segment.duration,
+                    done=job.error is None)
+        if job.error is not None:
+            if isinstance(job.error, TimeoutError):
+                self.engine.quality.loaded(piece, load)
+            self.failed(piece, reason(job.error), gone=job.gone)
+            return
+        self.engine.quality.loaded(piece, load)
+        data, info = job.result
+        if info.start is None or info.end is None or info.end <= info.start:
+            self.failed(piece, "it has no picture")
+            return
+        piece.data, piece.info, piece.state = data, info, "loaded"
+        self.complained = False
+
+    def failed(self, piece: Piece, why: str, gone: bool = False) -> None:
+        """Try again, from another session if there is one, and in the end go on without it."""
+        piece.tries += 1
+        if piece.tries >= (2 if gone else SEGMENT_TRIES):
+            piece.state = "failed"
+            if not self.complained:
+                self.complained = True
+                self.engine.log(f"a part of the stream did not load ({why}), playback goes on after it")
+            return
+        piece.state = "new"
+        piece.again = self.engine.now + (0.0 if piece.tries < 2 else 0.5 * piece.tries)
+
+
+class Live:
+    def __init__(self, engine: Engine) -> None:
+        self.engine = engine
+        self.num: int | None = None  # number of the last segment that went out or was passed over
+        self.source: Feed | None = None  # its session
+        self.recorded = 0.0  # seconds from the recording that went out since then
+        self.anchor: tuple[int, float] | None = None  # number and time stamp of the last segment that went out
+        self.dated: tuple[int, float, float] | None = None  # its number, date and duration
+        self.offset: float | None = None  # time stamp minus broadcast time
+        self.pieces: dict[int, Piece] = {}
+
+    # --- downloads --------------------------------------------------------------------------
+
+    def plan(self) -> None:
+        engine = self.engine
+        sessions = engine.sessions
+        if not engine.quality.chosen:
+            return
+        if self.num is None:
+            first = sessions.first_number(engine.options.edge if engine.pos is None else None)
+            if first is None:
+                return
+            self.num = first - 1
+        self._skip_old()
+        numbers = sessions.listed(self.num)
+        for number in numbers:
+            if number not in self.pieces:
+                self.pieces[number] = Piece(None, engine.quality.wanted(), number)
+        active = sum(1 for piece in self.pieces.values() if piece.state == "loading")
+        for number in numbers:
+            piece = self.pieces[number]
+            if piece.state != "new":
+                continue
+            if active >= (2 if self._hurry(number) else 1):
+                break
+            if engine.now < piece.again:
+                engine.later(piece.again)
+            elif self._load(piece):
+                active += 1
+
+    def _load(self, piece: Piece) -> bool:
+        sessions = self.engine.sessions
+        found = sessions.find(piece.num, piece.feed if piece.tries >= 2 else None) or sessions.find(piece.num)
+        if found is None:
+            return False
+        piece.feed, piece.segment, piece.variant = found
+        piece.seen = piece.feed.seen.get(piece.num, self.engine.now)
+        self.engine.downloads.load(piece, SEGMENT_LIMIT)
+        return True
+
+    def _hurry(self, number: int) -> bool:
+        """At the start and when it is late: two downloads at once."""
+        engine = self.engine
+        if not engine.played or engine.clock.lag is None:
+            return True
+        return engine.now > engine.release_at(self.guess(number) + SEGMENT_SECONDS) - 1.5
+
+    def drop(self, piece: Piece) -> None:
+        self.engine.downloads.stop(piece)
+        self.pieces.pop(piece.num, None)
+
+    def _skip_old(self) -> None:
+        """After an interruption: do not play what lies too far back. The newest segments are never too old."""
+        late = self.engine.too_late()
+        if not late or self.anchor is None:
+            return
+        floor = self.engine.pos + late
+        keep = int((self.engine.hold + self.engine.MAX_LATE) / SEGMENT_SECONDS)
+        numbers = self.engine.sessions.listed(self.num)
+        for number in numbers[:-keep]:
+            if self.guess(number + 1) > floor + JOIN:
+                break
+            self._pass(number)
+
+    def _pass(self, number: int) -> None:
+        """Count a segment as done without playing it."""
+        self.num, self.source = number, None
+        if number in self.pieces:
+            self.drop(self.pieces[number])
+
+    # --- positions -----------------------------------------------------------------------------
+
+    def guess(self, number: int) -> float:
+        """Time stamp at the start of a segment that is not loaded."""
+        if self.anchor is None:
+            return self.engine.pos or 0.0
+        known, start = self.anchor
+        if number <= known:
+            return start
+        lengths = self.engine.sessions.durations()
+        usual = lengths.get(number, SEGMENT_SECONDS)
+        return start + sum(lengths.get(n, usual) for n in range(known, number))
+
+    def end_of_content(self) -> float | None:
+        """Time stamp where the content at hand ends because of an ad. None = it goes on."""
+        engine = self.engine
+        if self.anchor is None or self.num is None or self.recorded:
+            return engine.pos
+        end, last = engine.pos, self.num
+        for number in engine.sessions.listed(self.num):
+            piece = self.pieces.get(number)
+            if number != last + 1 or piece is not None and piece.state == "failed":
+                return end
+            end, last = self.guess(number + 1), number
+        return end if engine.sessions.ahead or last == self.num else None
+
+    def next_loaded(self) -> Piece | None:
+        """The first segment whose time stamps are known."""
+        return next((piece for number, piece in sorted(self.pieces.items())
+                     if piece.info is not None and piece.state != "failed"), None)
+
+    # --- output --------------------------------------------------------------------------------------
+
+    def next_piece(self) -> Piece | None:
+        """The next segment, whatever its state. What went out already or did not load is passed over."""
+        for number in sorted(self.pieces):
+            piece = self.pieces[number]
+            if piece.state == "failed" or piece.ready and self._is_old(piece):
+                self._pass(number)
+                continue
+            return piece
+        return None
+
+    def _follows(self, piece: Piece) -> bool:
+        """The number alone tells that this is the next segment, whatever its time stamps are."""
+        return not self.recorded and piece.num == (self.num or 0) + 1 and (
+            piece.numbered or piece.feed is self.source)
+
+    def _is_old(self, piece: Piece) -> bool:
+        """All of it went out already, from the recording or (without live numbers) from another session."""
+        position = self.engine.pos
+        if position is None or not self.recorded and (piece.numbered or self._follows(piece)):
+            return False
+        start = piece.start(position)
+        return start > position - self.recorded - REPEAT_SECONDS and piece.key_from(position - start) is None
+
+    def entry(self, piece: Piece) -> float | None:
+        """Where the piece continues what went out, in seconds after its start. None = something is missing before."""
+        position = self.engine.pos
+        if position is None or self._follows(piece):
+            return 0.0
+        ahead = position - piece.start(position)
+        return piece.key_from(ahead) if -JOIN <= ahead < REPEAT_SECONDS else None
+
+    def moment(self, piece: Piece) -> float:
+        """When the segment goes out."""
+        engine = self.engine
+        moment = piece.seen + engine.hold
+        lag = engine.clock.lag
+        if lag is not None:
+            released = engine.release_at(piece.start(engine.pos) + piece.length)
+            if abs(released - moment) < 60.0:  # otherwise the encoder was restarted: another time axis
+                moment = min(moment, released)
+        return moment
+
+    def wrote(self, piece: Piece, before: float | None) -> None:
+        """`piece` went out; `before` = where the output was until then."""
+        engine = self.engine
+        start = piece.start(before)
+        if self.anchor is not None and before is not None:
+            if abs(start - near(self.guess(piece.num), start)) > AXIS_SECONDS and abs(start - before) > AXIS_SECONDS:
+                engine.clock.reset()  # the encoder was restarted
+        engine.clock.note(piece.seen, start + piece.length)
+        self.anchor = (piece.num, start)
+        if piece.segment.date is not None:
+            self.dated = (piece.num, piece.segment.date, piece.segment.duration)
+        position = piece.feed.times.get(piece.num)
+        self.offset = start - position if position is not None else None
+        self.num, self.source, self.recorded = piece.num, piece.feed, 0.0
+        for number in [n for n in self.pieces if n <= piece.num]:
+            del self.pieces[number]
+
+    def new_axis(self, seconds: float) -> None:
+        """The recording went on with time stamps `seconds` lower than before."""
+        if self.anchor is not None:
+            self.anchor = (self.anchor[0], self.anchor[1] - seconds)
+        self.offset = None

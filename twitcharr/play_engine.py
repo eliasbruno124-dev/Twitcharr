@@ -1,0 +1,331 @@
+"""What goes out, and when: the heart of the player.
+
+One thread owns all state and never blocks. Everything slow (network, ffmpeg, files) is a job in a `World`; the loop
+sleeps until a job is done or the next moment has come. The tests replace the world with a simulated Twitch in virtual
+time.
+
+- Content has a position in the time stamps of the source. `pos` is the end of what went out last. Whatever continues
+  there goes out next, from whichever session, quality or recording: nothing is shown twice, and a change of the source
+  cannot be seen.
+- A segment goes out `hold` seconds after Twitch published it. That is the time to load it, and Twitch announces an ad
+  break about that much earlier, so there is something else at hand when it starts.
+- The "Ad break" card appears when an ad is the reason that nothing continues and the viewers would run dry
+  (`Reserve`), not before.
+
+The parts: `play_sessions` (sessions and playlists), `play_live` (live segments), `play_recording` (the same content
+without ads, a little later), `play_format` (quality and picture format), `play_card` (the card).
+"""
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Protocol
+
+from .play_card import Card
+from .play_format import Quality
+from .play_http import Progress
+from .play_live import Downloads, Live
+from .play_quality import MARGIN, Cpu
+from .play_recording import Recording
+from .play_sessions import Sessions
+from .play_state import (SEGMENT_SECONDS, Choice, EdgeClock, Feed, Job, Known, Pause, Piece, Reserve)
+from .play_ts import TsInfo
+
+OFFLINE_ANSWERS = 2
+OFFLINE_SECONDS = 6.0
+GIVE_UP_START_SECONDS = 90.0
+GIVE_UP_SECONDS = 300.0
+# An ad marker may vanish for a moment: a break is over when none was there for this long.
+QUIET_SECONDS = 3.0
+# Time stamps further apart than this belong to different starts of the encoder.
+AXIS_SECONDS = 60.0
+
+
+class World(Protocol):
+    """Everything outside the engine. `start` returns at once; a job past its limit ends with a TimeoutError.
+
+    Kinds of jobs and their results:
+    session(source) -> Session · playlist(session, variant, via) -> Playlist · segment(segment) -> (data, TsInfo)
+    head(segment) -> TsInfo · archive() -> Archive · index(archive, variant) -> Playlist
+    scale(data, info, target, mbps, half_rate) -> (data, TsInfo) · still(data, info, target) -> background
+    card(target, name, seconds, remaining, total, background) -> (data, TsInfo)
+    measure() -> Mbit/s · share(mbps, slow, can_up) -> (others, capacity) · remember(session, pictures, mbps) -> None
+    """
+
+    def now(self) -> float: ...
+    def start(self, kind: str, *args, limit: float, progress: Progress | None = None) -> Job: ...
+    def cancel(self, job: Job) -> None: ...
+    def wait(self, seconds: float) -> None: ...
+    def write(self, data: object, info: TsInfo, start: float | None, end: float | None, over: float) -> None: ...
+    def log(self, text: str) -> None: ...
+
+
+@dataclass
+class Options:
+    login: str
+    name: str = ""  # on the card
+    chain: str = "best"  # quality setting, its first entry is the upper limit
+    auto: bool = False  # start with what the measured bandwidth carries
+    margin: float = MARGIN
+    usual_mbps: float | None = None  # what the line usually carries
+    edge: int = 10  # a new stream starts this many segments before the newest one
+    adblock: bool = True
+    proxies: list[str] = field(default_factory=list)  # HTTP proxies
+    playlist_proxies: list[str] = field(default_factory=list)  # only for Streamlink
+    behind: float = 6.0  # Dispatcharr lets a new viewer start this far behind the newest data
+    known: Known = field(default_factory=Known)
+    cpu: Cpu = field(default_factory=Cpu)
+    pid: int = 0
+
+
+class Engine:
+    # A segment goes out this long after Twitch published it. Four seconds would do for loading and for the notice
+    # Twitch gives of an ad; eight let the recording arrive in time as well (its parts are 10 s long). The first viewer
+    # does not feel it: a stream starts 20 s behind live anyway, this only moves reserve from his buffer to here.
+    HOLD = 8.0
+    # For a stream that had to wait for the end of an ad with nothing to show.
+    SHORT_HOLD = 4.0
+    # What a late recording costs once is kept as distance to live, so the next ad break needs no card.
+    MAX_EXTRA_HOLD = 8.0
+    # After an interruption older content is skipped: nobody wants to be further behind live than this.
+    MAX_LATE = 12.0
+
+    def __init__(self, world: World, options: Options) -> None:
+        self.world = world
+        self.options = options
+        self.log = world.log
+        self.now = self.began = world.now()
+        self.code: int | None = None
+        self.wake = math.inf
+        self.jobs: list[tuple[Job, Callable[[Job], None]]] = []
+        # output
+        self.pos: float | None = None
+        self.clock = EdgeClock()  # time stamps -> clock
+        self.hold = self.HOLD
+        self.need = self.HOLD  # what the recording of this channel needs to be in time
+        self.reserve = Reserve(options.behind)
+        self.played = False
+        self.last_content = self.now
+        self.latest: Piece | None = None
+        self.pause: Pause | None = None
+        # parts
+        self.downloads = Downloads(self)
+        self.sessions = Sessions(self)
+        self.quality = Quality(self)
+        self.live = Live(self)
+        self.recording = Recording(self)
+        self.card = Card(self)
+
+    # --- the loop --------------------------------------------------------------------------------
+
+    def run(self) -> int:
+        """Play until the broadcast ends. 0 = it ended, 1 = nothing could be played."""
+        self.quality.begin()
+        known = self.options.known.session
+        if known is not None:
+            # The session of a few minutes ago still works, and it has its first ad behind it.
+            self.sessions.main = Feed("the session of the last stream", known, self.now)
+            self.sessions.open_at = self.now + 0.5
+        while self.code is None:
+            self.now = self.world.now()
+            self.wake = math.inf
+            self._harvest()
+            self.sessions.plan()
+            self.quality.plan()
+            self.live.plan()
+            self._watch_ads()
+            self.recording.plan()
+            self.quality.convert()
+            self._write()
+            self.card.plan()
+            self._check_end()
+            if self.code is None:
+                self.world.wait(max(0.0, self.wake - self.world.now()))
+        for job, _ in self.jobs:
+            self.world.cancel(job)
+        return self.code
+
+    def start(self, kind: str, *args, limit: float, done: Callable[[Job], None],
+              progress: Progress | None = None) -> Job:
+        job = self.world.start(kind, *args, limit=limit, progress=progress)
+        self.jobs.append((job, done))
+        return job
+
+    def cancel(self, job: Job) -> None:
+        self.jobs = [entry for entry in self.jobs if entry[0] is not job]
+        self.world.cancel(job)
+
+    def later(self, moment: float | None) -> None:
+        """Look again at this moment. A little later than now at the earliest, so that rounding never spins the loop."""
+        if moment is not None:
+            self.wake = min(self.wake, max(moment, self.now + 0.01))
+
+    def again(self) -> None:
+        """Look again at once: something went out."""
+        self.wake = self.now
+
+    def _harvest(self) -> None:
+        finished = [entry for entry in self.jobs if entry[0].finished is not None]
+        self.jobs = [entry for entry in self.jobs if entry[0].finished is None]
+        for job, done in sorted(finished, key=lambda entry: entry[0].finished):
+            done(job)
+
+    # --- when ----------------------------------------------------------------------------------------
+
+    def release_at(self, end: float) -> float:
+        """When content that ends at this time stamp goes out. After a card the stream takes the distance to live that
+        the recording of this channel needs."""
+        return end + (self.clock.lag or 0.0) + (self.need if self.card.running else self.hold)
+
+    def due_at(self, stamp: float) -> float:
+        """When the content from this time stamp on goes out in a stream without any delay."""
+        return stamp + SEGMENT_SECONDS + (self.clock.lag or 0.0) + self.HOLD
+
+    def too_late(self) -> float:
+        """Seconds of content to skip after an interruption."""
+        if self.pos is None or self.clock.lag is None or not self.card.running and self.now < self.reserve.dry:
+            return 0.0
+        return max(0.0, self.now - self.due_at(self.pos) - self.MAX_LATE)
+
+    # --- output ---------------------------------------------------------------------------------------
+
+    def _next(self) -> Choice | None:
+        """What goes out next. None = nothing is there, or waiting is better."""
+        live = self.live.next_piece()
+        if live is None or not live.ready:
+            return self.recording.choice(live)
+        if self.pos is None:
+            if self.pause is not None and self.recording.state == "none":
+                self.hold = self.need = self.SHORT_HOLD
+            self.clock.note(live.seen, live.start(None) + live.length)
+        entry = self.live.entry(live)
+        if entry is None:
+            choice = self.recording.choice(live)
+            if choice is not None:
+                return choice
+            if self.recording.helps:
+                # The card covers the time until the recording has caught up, as long as that is not hopeless.
+                patience = self.due_at(self.pos) + self.MAX_EXTRA_HOLD
+                if not self.card.running:
+                    patience = max(patience, self.reserve.dry)
+                if self.now < patience:
+                    self.later(patience)
+                    return None
+            entry = 0.0
+        return Choice(live, entry, live.length, self.live.moment(live))
+
+    def goes_on_until(self, moment: float) -> bool:
+        """Something real goes out before this moment."""
+        choice = self._next()
+        if choice is None or choice.at > moment:
+            return False
+        self.later(choice.at)
+        return True
+
+    def _write(self) -> None:
+        while self.code is None:
+            choice = self._next()
+            if choice is None:
+                return
+            if choice.at > self.now + 0.001:
+                self.later(choice.at)
+                return
+            self._put(choice)
+
+    def _put(self, choice: Choice) -> None:
+        piece, info = choice.piece, choice.piece.info
+        recorded = piece.num is None
+        seconds = choice.finish - choice.begin
+        before = self.pos
+        start = piece.start(before)
+        if recorded and before is not None and abs(start + choice.begin - before) > AXIS_SECONDS:
+            self.clock.move(before - start - choice.begin)  # the encoder was started again
+            self.live.new_axis(before - start - choice.begin)
+        if self.card.running:
+            # What the card made late stays late: the stream now has more in hand for the next ad.
+            late = self.now - self.due_at(start + choice.begin)
+            self.hold = max(self.need, self.HOLD + min(self.MAX_EXTRA_HOLD, late))
+            self.card.stop()
+        over = 0.0
+        if recorded:
+            over = min(max(0.0, self.release_at(start + choice.finish) - self.now), max(0.0, seconds - SEGMENT_SECONDS))
+        self.world.write(piece.data, info, info.start + choice.begin if choice.begin > 0.001 else None,
+                         info.start + choice.finish if choice.finish < piece.length - 0.001 else None, over)
+        self.reserve.wrote(self.now, seconds, over, usual=self.pause is None or not self.played)
+        if not self.played:
+            self.played = True
+            self.log(f"stream runs after {self.now - self.began:.1f} s with {piece.variant.name} from "
+                     f"{'the recording' if recorded else piece.feed.label}")
+        self.pos = start + choice.finish
+        self.latest, self.last_content = piece, self.now
+        if recorded:
+            self.recording.wrote(choice)
+            self.live.recorded += seconds
+            self.live.source = None
+            self.pause.recorded += seconds
+        else:
+            self.live.wrote(piece, before)
+            self.recording.reset()
+            self._pause_passed(piece)
+
+    # --- ads --------------------------------------------------------------------------------------------
+
+    def _watch_ads(self) -> None:
+        main = self.sessions.main
+        if main is None or not self.quality.chosen:
+            return
+        if self.pause is None:
+            if not main.ahead:
+                return
+            self.pause = Pause(self.now, not self.played)
+        length = main.watch.length()
+        if length > self.pause.length + 1.0:
+            self.pause.length = length
+            self.log(f"Twitch {'shows' if self.pause.first else 'announces'} an ad of {length:.0f} s in this stream, "
+                     "it is not shown")
+
+    def _pause_passed(self, piece: Piece) -> None:
+        """Live content goes out: the break is over when no ad is ahead any more."""
+        pause = self.pause
+        if pause is None:
+            return
+        if self.sessions.ahead or piece.feed.ahead:
+            pause.quiet = None
+            return
+        pause.quiet = pause.quiet or self.now
+        if self.now - pause.quiet < QUIET_SECONDS:
+            return
+        self.pause = None
+        self.card.clear()
+        parts = [f"{seconds:.0f} s {name}" for seconds, name in
+                 ((pause.recorded, "from the recording"), (pause.card, "of the card")) if seconds >= 0.5]
+        self.log(f"ad break over, the live stream goes on ({' and '.join(parts) or 'nothing was missing'})")
+
+    # --- the end ---------------------------------------------------------------------------------------------
+
+    def restart(self, why: str, mbps: float | None = None) -> None:
+        """Only a new stream helps. Dispatcharr starts it at once."""
+        self.log(f"the stream starts again: {why}")
+        if self.sessions.main is not None:
+            self.sessions.remember(self.sessions.main, mbps)
+        self.code = 0
+
+    def _check_end(self) -> None:
+        main = self.sessions.main
+        waiting = any(piece.state != "failed" for piece in self.live.pieces.values())
+        if main is not None and main.ended and not waiting:
+            self.log("the broadcast is over, the stream ends")
+            self.code = 0 if self.played else 1
+        elif len(self.sessions.offline) >= OFFLINE_ANSWERS and not waiting and (
+                main is None or self.sessions.trouble(main)):
+            quiet_until = main.fresh + OFFLINE_SECONDS if main is not None and self.played else self.now
+            if self.now >= quiet_until:
+                self.log("the channel is offline, the stream ends")
+                self.code = 0 if self.played else 1
+            self.later(quiet_until)
+        limit = GIVE_UP_SECONDS if self.played else GIVE_UP_START_SECONDS
+        self.later(self.last_content + limit)
+        if self.now - self.last_content >= limit and self.code is None:
+            self.log(f"no stream content for {limit:.0f} s, giving up")
+            self.code = 0 if self.played else 1

@@ -1,0 +1,315 @@
+"""The things the player works with: jobs, pieces of video, what a session lists, clocks. No decisions here."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from .play_hls import AdWatch, Playlist, Segment, Variant
+from .play_http import HttpStatus, Progress
+from .play_sources import NotAvailable, Offline, Session
+from .play_ts import CLOCK, WRAP, Picture, TsInfo
+
+# Time stamps start over after 26.5 hours.
+WRAP_SECONDS = WRAP / CLOCK
+# Pieces this close to each other continue one another.
+JOIN = 0.35
+# Usual length of a live segment.
+SEGMENT_SECONDS = 2.0
+# Twitch keeps segments loadable for a while after they left the playlist.
+KEEP_NUMBERS = 30
+
+
+def near(time_stamp: float, reference: float | None) -> float:
+    """`time_stamp` on the axis of `reference`, whatever happened at the wrap."""
+    if reference is None:
+        return time_stamp
+    return time_stamp + round((reference - time_stamp) / WRAP_SECONDS) * WRAP_SECONDS
+
+
+def reason(error: Exception | None) -> str:
+    """Why something did not work, as text for the log: no addresses, no tokens."""
+    if error is None:
+        return "empty answer"
+    if isinstance(error, HttpStatus):
+        return f"HTTP {error.status}"
+    if isinstance(error, TimeoutError):
+        return "took too long"
+    if isinstance(error, NotAvailable | Offline):
+        return str(error) or type(error).__name__
+    return type(error).__name__
+
+
+@dataclass(eq=False)
+class Job:
+    """Slow work in the world. Exactly one of `result` and `error` is set once `finished` is."""
+
+    kind: str
+    args: tuple
+    started: float
+    limit: float
+    progress: Progress | None = None
+    finished: float | None = None
+    result: object = None
+    error: Exception | None = None
+
+    @property
+    def gone(self) -> bool:
+        """The server says that this address leads nowhere (any more)."""
+        return isinstance(self.error, HttpStatus) and self.error.status in (403, 404, 410)
+
+
+@dataclass(eq=False)
+class Piece:
+    """A live segment or a part of the recording on its way from Twitch to the output."""
+
+    segment: Segment | None
+    variant: Variant
+    num: int | None = None  # live number, None = from the recording
+    feed: Feed | None = None
+    seen: float = 0.0  # when Twitch published it
+    state: str = "new"  # new, loading, loaded, scaling, ready, failed
+    data: object = None
+    info: TsInfo | None = None
+    job: Job | None = None
+    tries: int = 0
+    again: float = 0.0  # next attempt not before
+    busy: float = 0.0  # seconds the line was busy with it
+
+    @property
+    def ready(self) -> bool:
+        return self.state == "ready"
+
+    @property
+    def numbered(self) -> bool:
+        """Twitch gave it a live number, which is the same in every session."""
+        return self.segment is not None and self.segment.num is not None
+
+    @property
+    def length(self) -> float:
+        return self.info.end - self.info.start
+
+    def start(self, reference: float | None) -> float:
+        """Time stamp of its start on the axis of `reference`."""
+        return near(self.info.start, reference)
+
+    def key_from(self, seconds: float) -> float | None:
+        """The first key frame at `seconds` after the start or later. None = there is none before the end."""
+        if seconds <= JOIN:
+            return 0.0
+        for _, key in self.info.keyframes:
+            key -= self.info.start
+            if seconds - JOIN <= key < self.length - JOIN:
+                return key
+        return None
+
+    def key_near(self, seconds: float) -> float:
+        """The key frame closest to `seconds` after the start; the end counts as one."""
+        keys = [key - self.info.start for _, key in self.info.keyframes]
+        return min([0.0, self.length, *keys], key=lambda key: abs(key - seconds))
+
+
+@dataclass(frozen=True)
+class Choice:
+    """What goes out next: `piece` from `begin` to `finish` (seconds after its start), not before the moment `at`."""
+
+    piece: Piece
+    begin: float
+    finish: float
+    at: float
+
+
+class EdgeClock:
+    """When does Twitch publish the content that ends at a given time stamp (or date)?
+
+    `lag` = clock minus time stamp. The smallest value of the last minute is the true one: what lies above it is
+    our own delay in looking.
+    """
+
+    KEEP_SECONDS = 60.0
+
+    def __init__(self) -> None:
+        self.samples: list[tuple[float, float]] = []
+        self.assumed: float | None = None
+
+    def note(self, seen: float, end: float) -> None:
+        self.samples.append((seen, seen - end))
+        while len(self.samples) > 5 and self.samples[0][0] < seen - self.KEEP_SECONDS:
+            self.samples.pop(0)
+
+    def assume(self, seen: float, end: float) -> None:
+        """A first guess, used until there is a real sample."""
+        self.assumed = seen - end
+
+    def reset(self) -> None:
+        self.samples, self.assumed = [], None
+
+    def move(self, seconds: float) -> None:
+        """The time stamps go on `seconds` further down."""
+        self.samples = [(seen, lag + seconds) for seen, lag in self.samples]
+        self.assumed = None if self.assumed is None else self.assumed + seconds
+
+    @property
+    def lag(self) -> float | None:
+        return min(lag for _, lag in self.samples) if self.samples else self.assumed
+
+
+class Reserve:
+    """Playing time left for a viewer who joined at a bad moment, right after a write.
+
+    A new viewer starts `behind` seconds before the newest data. `total` is what went out in seconds; total minus
+    clock is the level, and nobody joined at a higher one than `peak`. What goes out in a hurry around an ad break
+    does not count for that: too few join in just that second.
+    """
+
+    def __init__(self, behind: float) -> None:
+        self.behind = behind
+        self.total = 0.0
+        self.peak: float | None = None
+        self.step = SEGMENT_SECONDS  # length of the last piece: the level swings by this much all the time
+
+    def wrote(self, now: float, seconds: float, over: float = 0.0, usual: bool = True) -> None:
+        """`seconds` went out, the last `over` of them spread over as many seconds from now on.
+
+        `usual` = in the normal flow, not around an ad break.
+        """
+        level = self.total - now
+        first = self.peak is None
+        self.peak = level if first else min(self.peak, level + self.behind)  # empty is empty
+        self.total += seconds
+        if usual or first:
+            self.peak = max(self.peak, self.total - over - now)
+        self.step = min(seconds, SEGMENT_SECONDS)
+
+    @property
+    def due(self) -> float:
+        """When the next piece goes out if everything runs as usual."""
+        return self.total - (self.peak or 0.0) + self.step
+
+    @property
+    def dry(self) -> float:
+        """When the first viewer has nothing left to play."""
+        return self.total - (self.peak or 0.0) + max(self.behind, self.step)
+
+
+@dataclass(eq=False)
+class Feed:
+    """One session: what its playlists list."""
+
+    label: str
+    session: Session
+    opened: float
+    via: str = ""  # proxy for the first playlist
+    watch: AdWatch = field(default_factory=AdWatch)
+    known: dict[str, dict[int, Segment]] = field(default_factory=dict)  # quality -> live number -> segment
+    seen: dict[int, float] = field(default_factory=dict)  # live number -> when Twitch published it
+    times: dict[int, float] = field(default_factory=dict)  # live number -> broadcast time at its start
+    after_ads: int | None = None  # first content number after the last ad in the playlist
+    polls: list[Job] = field(default_factory=list)
+    next_poll: float = 0.0
+    asked: float = 0.0  # start of the newest answered request
+    answered: float | None = None
+    fresh: float = 0.0  # when something new turned up in the playlist, content or ad
+    last: str = ""  # address of the newest segment
+    errors: int = 0
+    ended: bool = False
+
+    def __post_init__(self) -> None:
+        self.fresh = self.opened
+
+    @property
+    def ahead(self) -> bool:
+        """An ad runs or comes next."""
+        return self.watch.ahead
+
+    @property
+    def newest(self) -> int | None:
+        return max(self.seen, default=None)
+
+    def take(self, quality: str, playlist: Playlist, now: float,
+             reference: tuple[int, float, float] | None = None) -> bool:
+        """Read a playlist of `quality`. True when it lists new content.
+
+        `reference` = (live number, date, duration) of known content, for playlists without live numbers.
+        """
+        self.watch.feed(playlist)
+        self.ended = playlist.ended
+        known = self.known.setdefault(quality, {})
+        numbers, times = self._numbers(playlist, known, reference)
+        self.times.update(times)
+        fresh = [number for number, _ in numbers if number not in self.seen]
+        # Only the newest one was published just now, the ones before it that much earlier.
+        published = now
+        for number, segment in reversed(numbers):
+            published = self.seen.setdefault(number, published) - segment.duration
+        known.update(numbers)
+        for table in (known, self.seen, self.times):
+            for number in sorted(table)[:-KEEP_NUMBERS]:
+                del table[number]
+        newest = playlist.segments[-1] if playlist.segments else None
+        if fresh or newest is not None and newest.ad and newest.url != self.last:
+            self.fresh = now
+        self.last = newest.url if newest is not None else ""
+        return bool(fresh)
+
+    def _numbers(self, playlist: Playlist, known: dict[int, Segment], reference: tuple[int, float, float] | None
+                 ) -> tuple[list[tuple[int, Segment]], dict[int, float]]:
+        """The content with its live numbers, and the broadcast time of each as long as no ad is in the way."""
+        before = {segment.url: number for number, segment in known.items()}
+        numbers: list[tuple[int, Segment]] = []
+        times: dict[int, float] = {}
+        position = playlist.elapsed
+        previous: int | None = None
+        self.after_ads = None
+        for segment in playlist.segments:
+            if segment.ad:
+                previous = self.after_ads = position = None
+                continue
+            number = segment.num
+            if number is None:
+                number = before.get(segment.url)
+            if number is None and previous is not None:
+                number = previous + 1
+            if number is None and reference is not None and segment.date is not None:
+                other, date, duration = reference
+                number = other + round((segment.date - date) / max(0.5, duration))
+            if number is None:
+                number = segment.seq  # the same as the live number until the first ad
+            if self.after_ads is None:
+                self.after_ads = number
+            numbers.append((number, segment))
+            if position is not None:
+                times[number] = position
+                position += segment.duration
+            previous = number
+        return numbers, times
+
+
+@dataclass(eq=False)
+class Pause:
+    """An ad break and how it was bridged."""
+
+    began: float
+    first: bool  # before any content: a pre-roll
+    recorded: float = 0.0
+    card: float = 0.0
+    length: float = 0.0  # as logged
+    quiet: float | None = None  # since when no ad is ahead any more
+
+
+@dataclass(frozen=True)
+class Source:
+    """How to open a session."""
+
+    label: str
+    player_type: str = "site"
+    via: str = ""  # HTTP proxy
+    streamlink: bool = False
+    proxy: str = ""  # playlist proxy, only together with Streamlink
+
+
+@dataclass(frozen=True)
+class Known:
+    """What earlier streams of this channel left behind."""
+
+    session: Session | None = None  # young enough to be used again
+    pictures: dict[str, Picture] = field(default_factory=dict)  # quality -> picture
+    mbps: float | None = None  # what the line carried when a stream had to start again just now
