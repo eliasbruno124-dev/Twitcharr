@@ -1,93 +1,80 @@
-"""Health-check + proxy diagnostics for the Twitcharr plugin.
+"""Tests of the proxies Twitcharr can use, all in parallel and each within a fixed time.
 
-Two pure functions, both safe to call from anywhere:
+  * `test_proxies(csv)`: does the address of each ttv.lol proxy answer at all?
+  * `rank_playlist_proxies(csv, login)`: which of them return a playlist, best first.
+  * `test_http_proxies(list)`: does playback work through the user's own HTTP proxies, and from which country?
 
-  * `health_check(...)`  — full system status: scheduler state, last refresh,
-    Twitch API reachability, streamlink presence, ttv.lol plugin freshness,
-    Emby/Jellyfin handshake, channel/stream counts, proxy latency.
-  * `test_proxies(csv)`  — probes each ttv.lol proxy in parallel and reports
-    HTTP code + latency.
+The ttv.lol proxies belong to strangers: whatever one of them sends, no more
+than PROBE_BYTES are read, for no longer than the time limit.
 """
 
 from __future__ import annotations
 
-import json
-import logging
-import os
-import shutil
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import quote, urlencode
 
 import requests
 
-logger = logging.getLogger(__name__)
+from . import web
+from .twitch_api import TwitchClient
 
 PROBE_TIMEOUT_S = 4.0
+PROBE_BYTES = 64_000
+PROBE_THREADS = 16
+TUNNEL_TARGET = "https://gql.twitch.tv/"
+# For one live session through one of the user's own proxies; the player waits just as long.
+HTTP_PROXY_TIMEOUT_S = 8.0
 
 
-def _humanize_age(ts: float | None) -> str:
-    if not ts:
-        return "never"
+def _probe(url: str, timeout: float, playlist: str = "") -> dict:
+    """Ask one proxy for the address `playlist`, or whether it answers at all."""
+    address, options = playlist or url, {}
+    if url.lower().startswith("httpproxy://"):
+        proxy = "http://" + url.split("://", 1)[1].strip("/")
+        # Streamlink sends its Twitch API and playlist requests through this
+        # proxy; a tunnelled request to Twitch shows whether it is usable.
+        address, options = TUNNEL_TARGET, {"proxies": {"http": proxy, "https": proxy}}
+    start = time.monotonic()
     try:
-        delta = time.time() - float(ts)
-    except (TypeError, ValueError):
-        return "never"
-    if delta < 60:
-        return f"{int(delta)}s ago"
-    if delta < 3600:
-        return f"{int(delta // 60)}m ago"
-    if delta < 86400:
-        return f"{int(delta // 3600)}h ago"
-    return f"{int(delta // 86400)}d ago"
+        resp = web.request("GET", address, seconds=timeout, max_bytes=PROBE_BYTES,
+                           headers={"User-Agent": "Twitcharr-ProxyProbe"}, **options)
+        ok = resp.status_code == 200 and resp.content.lstrip().startswith(b"#EXTM3U") if playlist else \
+            resp.status_code < 500
+    except web.TooLarge as exc:
+        resp = exc.response
+        ok = not playlist and resp.status_code < 500
+    except requests.Timeout:
+        return {"status": "timeout", "latency_ms": int(timeout * 1000)}
+    except requests.RequestException as exc:
+        return {"status": "error", "message": web.reason(exc)}
+    return {
+        "status": "ok" if ok else "error",
+        "http_code": resp.status_code,
+        "latency_ms": int((time.monotonic() - start) * 1000),
+    }
 
 
-# ---------------------------------------------------------------------------
-# Sub-checks
-# ---------------------------------------------------------------------------
+def _addresses(proxy_servers_csv: str) -> list[str]:
+    return [u.strip() for u in (proxy_servers_csv or "").split(",") if u.strip()]
+
+
+def _without_login(url: str) -> str:
+    """The address without user name and password."""
+    scheme, separator, rest = url.rpartition("://")
+    host, slash, path = rest.partition("/")
+    return f"{scheme}{separator}{host.rpartition('@')[2]}{slash}{path}"
 
 
 def test_proxies(proxy_servers_csv: str, *, timeout: float = PROBE_TIMEOUT_S) -> list[dict]:
-    """HEAD-style probe of each proxy URL. Runs in parallel."""
-    urls = [u.strip() for u in (proxy_servers_csv or "").split(",") if u.strip()]
+    """Check whether each proxy URL answers. Runs in parallel; `url` comes back without credentials."""
+    urls = _addresses(proxy_servers_csv)
     if not urls:
         return []
-
-    def _one(url: str) -> dict:
-        entry: dict[str, Any] = {"url": url}
-        start = time.monotonic()
-        try:
-            if url.lower().startswith("httpproxy://"):
-                proxy = "http://" + url.split("://", 1)[1].strip("/")
-                resp = requests.get(
-                    "https://gql.twitch.tv/",
-                    timeout=timeout,
-                    proxies={"http": proxy, "https": proxy},
-                    headers={"User-Agent": "Twitcharr-ProxyProbe"},
-                )
-            else:
-                resp = requests.get(
-                    url,
-                    timeout=timeout,
-                    allow_redirects=False,
-                    headers={"User-Agent": "Twitcharr-ProxyProbe"},
-                )
-            entry.update({
-                "status": "ok" if resp.status_code < 500 else "error",
-                "http_code": resp.status_code,
-                "latency_ms": int((time.monotonic() - start) * 1000),
-            })
-        except requests.exceptions.Timeout:
-            entry.update({"status": "timeout", "latency_ms": int(timeout * 1000)})
-        except Exception as exc:
-            entry.update({"status": "error", "message": str(exc)})
-        return entry
-
-    results: list[dict] = []
-    with ThreadPoolExecutor(max_workers=min(8, len(urls))) as pool:
-        for fut in as_completed([pool.submit(_one, url) for url in urls]):
-            results.append(fut.result())
+    with ThreadPoolExecutor(max_workers=min(PROBE_THREADS, len(urls))) as pool:
+        results = list(pool.map(lambda url: {"url": _without_login(url), **_probe(url, timeout)}, urls))
     # Sort: working first (by latency), then failures.
     results.sort(key=lambda r: (
         0 if r.get("status") == "ok" else (1 if r.get("status") == "timeout" else 2),
@@ -113,50 +100,28 @@ def rank_playlist_proxies(proxy_servers_csv: str, login: str, *,
     ``[channel]`` templates cannot be probed and keep their place after the
     working proxies; failures go last.
     """
-    urls = [u.strip() for u in (proxy_servers_csv or "").split(",") if u.strip()]
+    urls = _addresses(proxy_servers_csv)
     if not urls or not login:
         return []
 
     def _one(index: int, url: str) -> dict:
         entry: dict[str, Any] = {"url": url, "index": index}
         lowered = url.lower()
-        start = time.monotonic()
-        try:
-            if lowered.startswith("httpproxy://"):
-                # Streamlink sends its Twitch API and playlist requests
-                # through this proxy; a tunnelled request to Twitch shows
-                # whether it is usable.
-                proxy = "http://" + url.split("://", 1)[1].strip("/")
-                resp = requests.get("https://gql.twitch.tv/", timeout=timeout,
-                                    proxies={"http": proxy, "https": proxy},
-                                    headers={"User-Agent": "Twitcharr-ProxyProbe"})
-                ok = resp.status_code < 500
-            elif "[channel]" in url or not lowered.startswith(("http://", "https://")):
-                entry["status"] = "untested"
-                return entry
-            else:
-                # Same URL as streamlink-ttvlol: it quotes the whole URL with
-                # safe=":/", so the query string travels inside the path.
-                # Proxies answer the plain form with HTTP 500.
-                query = urlencode({
-                    "platform": "web", "allow_source": "true", "allow_audio_only": "true",
-                    "fast_bread": "true", "supported_codecs": "h264",
-                })
-                probe = quote(f"{url.rstrip('/')}/playlist/{login.lower()}.m3u8?{query}", safe=":/")
-                resp = requests.get(probe, timeout=timeout, headers={"User-Agent": "Twitcharr-ProxyProbe"})
-                ok = resp.status_code == 200 and resp.text.lstrip().startswith("#EXTM3U")
-            entry.update({
-                "status": "ok" if ok else "error",
-                "http_code": resp.status_code,
-                "latency_ms": int((time.monotonic() - start) * 1000),
-            })
-        except requests.exceptions.Timeout:
-            entry.update({"status": "timeout", "latency_ms": int(timeout * 1000)})
-        except Exception as exc:
-            entry.update({"status": "error", "message": str(exc)[:200]})
-        return entry
+        if lowered.startswith("httpproxy://"):
+            return entry | _probe(url, timeout)
+        if "[channel]" in url or not lowered.startswith(("http://", "https://")):
+            return entry | {"status": "untested"}
+        # Same URL as streamlink-ttvlol: it quotes the whole URL with
+        # safe=":/", so the query string travels inside the path.
+        # Proxies answer the plain form with HTTP 500.
+        query = urlencode({
+            "platform": "web", "allow_source": "true", "allow_audio_only": "true",
+            "fast_bread": "true", "supported_codecs": "h264",
+        })
+        playlist = quote(f"{url.rstrip('/')}/playlist/{login.lower()}.m3u8?{query}", safe=":/")
+        return entry | _probe(url, timeout, playlist)
 
-    with ThreadPoolExecutor(max_workers=min(8, len(urls))) as pool:
+    with ThreadPoolExecutor(max_workers=min(PROBE_THREADS, len(urls))) as pool:
         results = list(pool.map(lambda item: _one(*item), enumerate(urls)))
 
     def _key(r: dict):
@@ -170,192 +135,58 @@ def rank_playlist_proxies(proxy_servers_csv: str, login: str, *,
     return results
 
 
-def check_twitch_api() -> dict:
-    """Quick anonymous GraphQL ping — same client ID the EPG client uses."""
-    try:
-        resp = requests.post(
-            "https://gql.twitch.tv/gql",
-            headers={
-                "Client-ID": "kimne78kx3ncx6brgo4mv6wki5h1ko",
-                "Content-Type": "application/json",
-                "User-Agent": "Twitcharr-Healthcheck",
-            },
-            json=[{
-                "operationName": "ChannelShell",
-                "variables": {"login": "twitch"},
-                "query": "query ChannelShell($login: String!) { user(login: $login) { id login } }",
-            }],
-            timeout=6,
-        )
-        if resp.status_code == 200:
-            return {"status": "ok", "http_code": 200}
-        return {"status": "error", "http_code": resp.status_code}
-    except Exception as exc:
-        return {"status": "error", "message": str(exc)}
-
-
-def check_streamlink() -> dict:
-    path = shutil.which("streamlink")
-    if not path:
-        return {
-            "status": "missing",
-            "message": "streamlink not on PATH. Install it inside the Dispatcharr container.",
-        }
-    return {"status": "ok", "path": path}
-
-
-def check_ttvlol_plugin(data_dir: str) -> dict:
-    target = os.path.join(data_dir, "streamlink_plugins", "twitch.py")
-    if not os.path.exists(target):
-        return {"status": "missing", "path": target}
-    try:
-        stat = os.stat(target)
-    except OSError as exc:
-        return {"status": "error", "path": target, "message": str(exc)}
-    return {
-        "status": "ok",
-        "path": target,
-        "size_bytes": stat.st_size,
-        "age": _humanize_age(stat.st_mtime),
-        "modified_at": int(stat.st_mtime),
-    }
-
-
-def check_media_server(*, base_url: str, api_key: str) -> dict:
-    if not base_url or not api_key:
-        return {"status": "skipped", "message": "Not configured"}
-    try:
-        from . import media_server
-
-        base = media_server._normalize_url(base_url)
-        # /System/Info/Public is unauthenticated on Emby+Jellyfin and is the
-        # smallest health endpoint they share.
-        resp = requests.get(
-            f"{base}/System/Info/Public",
-            timeout=6,
-            headers={"User-Agent": "Twitcharr-Healthcheck"},
-        )
-        if resp.status_code != 200:
-            return {"status": "error", "http_code": resp.status_code, "url": base}
-        info = resp.json() if resp.content else {}
-        # Then check that the API key actually works by listing scheduled tasks.
-        auth_resp = requests.get(
-            f"{base}/ScheduledTasks",
-            headers={
-                "X-Emby-Token": api_key,
-                "X-MediaBrowser-Token": api_key,
-                "Authorization": f'MediaBrowser Token="{api_key}"',
-                "Accept": "application/json",
-            },
-            timeout=6,
-        )
-        api_key_ok = auth_resp.status_code == 200
-        return {
-            "status": "ok" if api_key_ok else "error",
-            "url": base,
-            "server_name": info.get("ServerName") or "",
-            "product": info.get("ProductName") or "",
-            "version": info.get("Version") or "",
-            "api_key_valid": api_key_ok,
-        }
-    except Exception as exc:
-        return {"status": "error", "message": str(exc)}
-
-
-# ---------------------------------------------------------------------------
-# Aggregated health check
-# ---------------------------------------------------------------------------
-
-
-def health_check(
-    *,
-    settings: dict,
-    data_dir: str,
-    plugin_version: str,
-    scheduler_running: bool,
-    proxy_servers: str = "",
-) -> dict[str, Any]:
-    state_path = os.path.join(data_dir, ".scheduler_state.json")
-    try:
-        with open(state_path, "r", encoding="utf-8") as f:
-            state = json.load(f) or {}
-    except Exception:
-        state = {}
-
-    out: dict[str, Any] = {
-        "status": "ok",
-        "plugin_version": plugin_version,
-        "scheduler_running": scheduler_running,
-        "data_dir": data_dir,
-        "twitch_api": check_twitch_api(),
-        "streamlink": check_streamlink(),
-        "ttvlol_plugin": check_ttvlol_plugin(data_dir),
-        "media_server": check_media_server(
-            base_url=(settings.get("media_server_url") or ""),
-            api_key=(settings.get("media_server_api_key") or ""),
-        ),
-        "last_epg_refresh": _humanize_age(state.get("last_epg_refresh")),
-        "last_epg_status": state.get("last_epg_status", "never"),
-        "last_ttvlol_check": _humanize_age(state.get("last_ttvlol_check")),
-        "last_ttvlol_status": state.get("last_ttvlol_status", "never"),
-        "last_bandwidth_mbps": state.get("last_bandwidth_mbps"),
-        "last_bandwidth_at": _humanize_age(state.get("last_bandwidth_at")),
-        "last_update_check": _humanize_age(state.get("last_update_check")),
-        "update_check": state.get("update_check"),
-        "last_auto_update": _humanize_age(state.get("last_auto_update")),
-        "auto_update_result": state.get("auto_update_result"),
-    }
-
-    # Channel + EPG counts (best-effort — Django models may not be importable
-    # outside Dispatcharr, so wrap defensively).
-    try:
-        from apps.channels.models import Channel, Stream
-        from apps.epg.models import EPGData, EPGSource
-
-        from .epg import EPG_SOURCE_NAME
-
-        out["channels_managed"] = Channel.objects.filter(
-            streams__custom_properties__owner="twitcharr"
-        ).distinct().count()
-        out["streams_managed"] = Stream.objects.filter(
-            custom_properties__owner="twitcharr"
-        ).count()
-        source = EPGSource.objects.filter(name=EPG_SOURCE_NAME).first()
-        out["epg_source_status"] = source.status if source else "missing"
-        out["epg_data_rows"] = (
-            EPGData.objects.filter(epg_source=source).count() if source else 0
-        )
-    except Exception as exc:
-        out["channel_counts_error"] = str(exc)
-
-    out["proxies"] = test_proxies(proxy_servers, timeout=3.0)
-    proxies_alive = sum(1 for p in out["proxies"] if p.get("status") == "ok")
-    out["proxies_summary"] = f"{proxies_alive}/{len(out['proxies'])} reachable"
-
-    failures: list[str] = []
-    if out["twitch_api"]["status"] != "ok":
-        failures.append("twitch_api")
-    if out["streamlink"]["status"] != "ok":
-        failures.append("streamlink")
-    if out["ttvlol_plugin"]["status"] != "ok":
-        failures.append("ttvlol_plugin")
-    if out["media_server"]["status"] == "error":
-        failures.append("media_server")
-    if out["proxies"] and proxies_alive == 0:
-        failures.append("proxies (none reachable)")
-
-    if failures:
-        out["status"] = "degraded"
-        out["degraded_reasons"] = failures
-    return out
-
-
 def test_http_proxies(proxies: list[str], login: str = "") -> list[dict]:
-    """{"proxy": "host:port", "ok": bool, "country": "PT" or "", "seconds": float, "message": str} for each proxy."""
-    out = []
-    for proxy in proxies:
-        address = proxy.split("://", 1)[-1].rsplit("@", 1)[-1].strip("/")
-        result = test_proxies(f"httpproxy://{proxy.split('://', 1)[-1]}")[0]
-        out.append({"proxy": address, "ok": result["status"] == "ok", "country": "",
-                    "seconds": result.get("latency_ms", 0) / 1000, "message": result["status"]})
-    return out
+    """Open a live session through each of the user's own HTTP proxies, with the code the player uses.
+
+    Returns for each proxy {"proxy": "host:port", "ok", "country", "seconds", "message"}.
+    `country` is where Twitch saw the request coming from, which decides about
+    the ads. `login` should be live; otherwise the channel with the most
+    viewers is used. No credentials in the result.
+    """
+    if not proxies:
+        return []
+    from .play_http import Http, HttpError
+    from .play_sources import NotAvailable, Offline, Temporary, Twitch
+
+    http = Http()
+    twitch = Twitch(http)
+
+    def candidates() -> Iterator[str]:
+        if login:
+            yield login
+        yield from TwitchClient().top_streams(limit=3)
+
+    def live_channel() -> tuple[str, str]:
+        """A channel that can be opened without a proxy, so that a later failure is the proxy's. Or "" and why not."""
+        problem = "no channel is live"
+        try:
+            for name in candidates():
+                try:
+                    twitch.open(name, timeout=HTTP_PROXY_TIMEOUT_S)
+                    return name, ""
+                except (NotAvailable, Offline) as exc:
+                    problem = str(exc)
+        except (HttpError, Temporary, RuntimeError) as exc:
+            problem = str(exc)
+        return "", f"Not tested, because Twitch gives no stream without a proxy either: {problem}"
+
+    def probe(proxy: str) -> dict:
+        result = {"proxy": _without_login(proxy).split("://", 1)[-1].strip("/"),
+                  "ok": False, "country": "", "seconds": 0.0, "message": problem}
+        if channel:
+            start = time.monotonic()
+            try:
+                session = twitch.open(channel, via=proxy, timeout=HTTP_PROXY_TIMEOUT_S)
+                result.update(ok=True, country=session.country)
+            except (HttpError, NotAvailable, Offline, Temporary) as exc:
+                result["message"] = str(exc)
+            result["seconds"] = round(time.monotonic() - start, 3)
+        return result
+
+    try:
+        channel, problem = live_channel()
+        with ThreadPoolExecutor(max_workers=min(PROBE_THREADS, len(proxies))) as pool:
+            return list(pool.map(probe, proxies))
+    finally:
+        twitch.close()
+        http.close()

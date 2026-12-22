@@ -12,16 +12,19 @@ https would turn a POST into a GET and hand the API key to another address.
 
 from __future__ import annotations
 
+import re
 import socket
 import threading
 from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
+from http.client import HTTPException
 from typing import Any
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.exceptions import HTTPError
 
 MAX_BYTES = 2_000_000
 CHUNK_BYTES = 16_384
@@ -67,7 +70,7 @@ class _Adapter(HTTPAdapter):
         return pool
 
     def send(self, request, **kwargs) -> requests.Response:
-        kwargs["stream"] = True
+        kwargs["stream"] = True  # and read here, where the size is counted
         response = super().send(request, **kwargs)
         body = bytearray()
         try:
@@ -166,6 +169,10 @@ def request(
         raise requests.Timeout(f"no complete answer within {seconds:g} s")
     if session is None:
         http.close()
+    if isinstance(worker.error, (OSError, ValueError, HTTPException, HTTPError)) and \
+            not isinstance(worker.error, requests.RequestException):
+        # requests passes some on as they are, such as those of a password it cannot encode.
+        raise requests.RequestException(type(worker.error).__name__) from worker.error
     if worker.error is not None:
         raise worker.error
     return worker.response
@@ -180,12 +187,17 @@ def reason(exc: BaseException) -> str:
     if isinstance(exc, requests.Timeout):
         return "no answer in time"
     if isinstance(exc, requests.exceptions.ProxyError):
-        return "proxy did not connect"
+        refusal = re.search(r"Tunnel connection failed: (\d{3})", str(exc))
+        if refusal and refusal.group(1) == "407":
+            return "the proxy wants another user name or password"
+        return f"the proxy refuses the connection ({refusal.group(1)})" if refusal else "no connection to the proxy"
     if isinstance(exc, requests.ConnectionError):
         text = str(exc)
         if "NameResolution" in text or "getaddrinfo" in text or "Name or service not known" in text:
             return "host name not found"
         return "connection refused" if "refused" in text else "connection failed"
+    if isinstance(exc, requests.exceptions.ChunkedEncodingError):
+        return "the connection broke off"
     if isinstance(exc, (requests.exceptions.InvalidURL, requests.exceptions.MissingSchema,
                         requests.exceptions.InvalidSchema)):
         return "not a valid address"
