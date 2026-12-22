@@ -69,6 +69,9 @@ class Downloads:
         if info.start is None or info.end is None or info.end <= info.start:
             self.failed(piece, "it has no picture")
             return
+        if info.end - info.start > 1.5 * piece.segment.duration + 2.0:
+            self.failed(piece, "its time stamps are broken")  # it would hold up everything behind it
+            return
         piece.data, piece.info, piece.state = data, info, "loaded"
         self.complained = False
 
@@ -244,9 +247,9 @@ class Live:
         """`piece` went out; `before` = where the output was until then."""
         engine = self.engine
         start = piece.start(before)
-        if self.anchor is not None and before is not None:
-            if abs(start - near(self.guess(piece.num), start)) > AXIS_SECONDS and abs(start - before) > AXIS_SECONDS:
-                engine.clock.reset()  # the encoder was restarted
+        if (self.anchor is not None and before is not None and abs(start - before) > AXIS_SECONDS
+                and abs(start - near(self.guess(piece.num), start)) > AXIS_SECONDS):
+            engine.clock.reset()  # the encoder was restarted
         engine.clock.note(piece.seen, start + piece.length)
         self.anchor = (piece.num, start)
         if piece.segment.date is not None:

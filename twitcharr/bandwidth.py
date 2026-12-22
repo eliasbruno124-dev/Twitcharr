@@ -1,65 +1,52 @@
-"""Bandwidth measurement + adaptive quality selection.
+"""Bandwidth: measure the line before a stream starts, and share it between the streams that run.
 
-Streamlink itself cannot do mid-stream ABR (it pipes one chosen variant out as
-a single muxed stream). What we can do — and what this module exists for — is
-pick the *highest* Twitch variant whose sustained bitrate still fits in the
-user's real connection, and feed Streamlink a left-to-right fallback chain so
-the next-best variant takes over if Twitch happens not to expose the preferred
-one for a given streamer.
+The plugin uses it for its measure action and for the quality chain of the StreamProfile, the player for every start.
+They run in different processes and meet in small files in the data directory:
 
-Workflow:
-
-    1. measure_bandwidth_mbps() probes Cloudflare's speedtest CDN by streaming
-       a known-size payload and timing it. Cheap, anonymous, no API key.
-    2. quality_chain_for_bandwidth(mbps, safety_pct) maps the measured Mbps
-       to a comma-separated streamlink quality chain.
-
-The numbers below come from Twitch's published live encoder targets — the
-actual on-the-wire bitrate jitters, so we apply a configurable safety margin
-(default 30 %) on top.
+- auto_quality.json exists while Maximum quality is Automatic. It holds what the line carried at the last measurements.
+- running/<pid>.json is written by each running stream: the quality it loads and whether that is too much for the line.
 """
-
 from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 
-# Cloudflare's anonymous speedtest endpoint — same one speed.cloudflare.com
-# uses for its public test. No auth, no tokens, no rate limits we care about.
+# Cloudflare's anonymous speed test, the one behind speed.cloudflare.com. No account, no key.
 SPEEDTEST_URL_TEMPLATE = "https://speed.cloudflare.com/__down?bytes={bytes}"
-DEFAULT_PAYLOAD_BYTES = 8_000_000  # fast enough for plugin action timeouts
-DEFAULT_TIMEOUT_S = 8
-DEFAULT_PROBES = 2  # take the *minimum* throughput across N back-to-back probes
-# The measurement before each stream start: one download that ends after at
-# most this many seconds in total (connection set-up included), also on a bad
-# line. A payload that finishes early still gives the right rate.
+# The measurement before each start ends after this many seconds whatever happens, connection set-up included.
 QUICK_MAX_SECONDS = 2.0
-# 8 MB: Cloudflare answered the 25 MB download with HTTP 429 after about 35
-# measurements in 10 minutes (tested 2026-12-09); 1 MB and 8 MB kept working.
+# 25 MB were answered with HTTP 429 after about 35 measurements in 10 minutes (December 2026), 8 MB never.
 QUICK_PAYLOAD_BYTES = 8_000_000
+# A connection starts slowly; what arrives before this much is there does not count.
 QUICK_WARMUP_BYTES = 256 * 1024
+# Twitch's best quality needs 8.5 Mbit/s, 13 with the safety margin. Twice that is enough to know: the stream starts
+# sooner when the measurement ends there.
+ENOUGH_MBPS = 27.0
+ENOUGH_SECONDS = 0.5
+# Less than this says nothing about the line.
+SMALLEST_BYTES = 16 * 1024
+FASTEST_MBPS = 1000.0
 
-# Files in the data directory shared with streamlink_runner.py (same container).
-# AUTO_QUALITY_FILENAME holds the measured line capacity while Maximum quality
-# is Automatic; without it the runner plays the chain from the StreamProfile.
 AUTO_QUALITY_FILENAME = "auto_quality.json"
-# One small file per running Twitcharr stream (PID, login, variant).
 RUNNING_DIRNAME = "running"
-# Assumed bitrate of a running stream whose variant is not known yet.
+HISTORY = 5  # measurements kept to tell what the line usually carries
+# Assumed for a running stream whose quality is not known yet.
 UNKNOWN_VARIANT_MBPS = 3.0
+# A stream that has not reported for this long no longer counts in the share.
+SHARE_STALE_SECONDS = 30.0
+SHARE_REPEAT_SECONDS = 10.0
 
-
-# (label, approx bitrate Mbps). 1080p is always the streamer's source, which
-# measured 6.3-8.5 Mbit/s on live channels (2026-12-09), so it is planned
-# with Twitch's 8.5 Mbit/s cap. Order matters: highest quality first, with bitrate never increasing
-# after a lower tier. Some streams expose HD only as 60fps labels, streams
-# from 50 Hz regions as 50fps labels (1080p50); adaptive must include those
-# or it picks a lower variant than the connection can carry.
+# (quality, usual bitrate in Mbit/s), best first, the bitrate never rising again. 1080p60 is always the streamer's own
+# picture: 6.3-8.5 Mbit/s were measured (December 2026), so it counts with Twitch's limit of 8.5. The 50 fps names
+# come from regions with 50 Hz; a channel may offer HD only as 60 or 50 fps.
 _TWITCH_VARIANT_BITRATES: list[tuple[str, float]] = [
     ("1080p60", 8.5),
     ("1080p50", 8.5),
@@ -78,6 +65,8 @@ _TWITCH_VARIANT_BITRATES: list[tuple[str, float]] = [
 ]
 
 
+# --- measure ------------------------------------------------------------------------------------
+
 @dataclass
 class BandwidthResult:
     mbps: float
@@ -94,199 +83,94 @@ class BandwidthResult:
         }
 
 
-def _single_probe(payload_bytes: int, timeout: int) -> tuple[int, float]:
-    """One HTTP-streaming download. Returns (bytes_downloaded, elapsed_seconds).
-
-    Skips the first ~512 KB so TCP slow-start doesn't bias the reading
-    downwards — sustained throughput is what matters for streaming.
-    """
-    import requests
-
-    url = SPEEDTEST_URL_TEMPLATE.format(bytes=int(payload_bytes))
-    headers = {"User-Agent": "Twitcharr-BandwidthProbe", "Accept": "*/*"}
-
-    warmup_bytes = 512 * 1024
-    started: float | None = None
-    consumed = 0
-    measured = 0
-    with requests.get(url, stream=True, timeout=timeout, headers=headers) as resp:
-        resp.raise_for_status()
-        for chunk in resp.iter_content(chunk_size=128 * 1024):
-            if not chunk:
-                continue
-            consumed += len(chunk)
-            if started is None:
-                if consumed < warmup_bytes:
-                    continue
-                started = time.monotonic()
-                measured = 0
-                continue
-            measured += len(chunk)
-            if time.monotonic() - started > timeout:
-                break
-
-    if started is None:
-        # Never got past warmup — fall back to whatever we did get.
-        return consumed, max(0.001, timeout)
-    elapsed = max(0.001, time.monotonic() - started)
-    return measured, elapsed
-
-
-def measure_bandwidth_mbps(
-    *,
-    payload_bytes: int = DEFAULT_PAYLOAD_BYTES,
-    timeout: int = DEFAULT_TIMEOUT_S,
-    probes: int = DEFAULT_PROBES,
-) -> BandwidthResult:
-    """Run `probes` back-to-back downloads and keep the *minimum* throughput.
-
-    Why minimum and not average: streaming has to survive the worst second
-    of your network, not the average one. Picking the slowest of N probes is
-    cheap, anonymous, and gives us a "no stutter" floor to plan against.
-    """
-    n = max(1, int(probes))
-    samples: list[tuple[int, float]] = []
-    for _ in range(n):
-        try:
-            samples.append(_single_probe(payload_bytes, timeout))
-        except Exception as exc:
-            logger.warning("Bandwidth probe failed: %s", exc)
-            if not samples:
-                raise
-
-    rates = [(b * 8) / s / 1_000_000.0 for b, s in samples]
-    mbps = min(rates)
-    total_bytes = sum(b for b, _ in samples)
-    total_seconds = sum(s for _, s in samples)
-
-    logger.info(
-        "Bandwidth probe (min of %d): %.2f Mbps (rates=%s, %d bytes in %.2fs)",
-        len(rates),
-        mbps,
-        ", ".join(f"{r:.2f}" for r in rates),
-        total_bytes,
-        total_seconds,
-    )
-    return BandwidthResult(
-        mbps=mbps,
-        bytes_downloaded=total_bytes,
-        seconds=total_seconds,
-        source=f"cloudflare-speedtest (min of {len(rates)} probes)",
-    )
-
-
 def measure_bandwidth_quick(
     *,
     max_seconds: float = QUICK_MAX_SECONDS,
     payload_bytes: int = QUICK_PAYLOAD_BYTES,
     warmup_bytes: int = QUICK_WARMUP_BYTES,
-    _download=None,
+    enough_mbps: float = ENOUGH_MBPS,
+    download: Callable | None = None,
 ) -> BandwidthResult:
-    """One download, cut off after `max_seconds` wall time whatever happens.
+    """One download, cut off after `max_seconds`, or as soon as the line is surely fast enough.
 
-    The download runs in a daemon thread; the caller waits at most
-    `max_seconds` and computes the rate from what arrived by then. A stalled
-    connection can therefore not stretch the measurement. Raises when too
-    little arrived for a reading.
+    The download runs in a thread of its own and this function only watches how much has arrived, so nothing that
+    stalls can stretch the measurement. Raises RuntimeError when no more than a few bytes came.
     """
-    import threading
+    from .play_http import Http, Progress
 
     limit = max(0.2, float(max_seconds))
-    progress = {"bytes": 0, "measured": 0, "t0": None, "error": None, "done": False}
-    stop = threading.Event()
-    lock = threading.Lock()
+    http, progress = Http(), Progress()
+    done = threading.Event()
+    failure: list[Exception] = []
+    ended: list[float] = []
 
-    def on_chunk(size: int) -> bool:
-        now = time.monotonic()
-        with lock:
-            progress["bytes"] += size
-            if progress["t0"] is None:
-                if progress["bytes"] >= warmup_bytes:
-                    progress["t0"] = now  # TCP slow start is over
-            else:
-                progress["measured"] += size
-                progress["t1"] = now
-        return not stop.is_set()
-
-    def worker() -> None:
+    def load() -> None:
         try:
-            (_download or _download_chunks)(payload_bytes, limit, on_chunk)
-        except Exception as exc:  # reported below if nothing usable arrived
-            progress["error"] = exc
+            (download or http.get)(SPEEDTEST_URL_TEMPLATE.format(bytes=int(payload_bytes)), timeout=limit,
+                                   progress=progress)
+        except Exception as exc:  # only of interest if nothing usable arrived
+            failure.append(exc)
         finally:
-            progress["done"] = True
+            ended.append(time.monotonic())
+            done.set()
 
-    thread = threading.Thread(target=worker, name="twitcharr-bandwidth", daemon=True)
     started = time.monotonic()
-    thread.start()
-    thread.join(limit)
-    stop.set()
-    with lock:
-        t0, measured = progress["t0"], progress["measured"]
-        t1 = progress.get("t1") or t0
-    if t0 is not None and not progress["done"]:
-        t1 = min(time.monotonic(), started + limit)  # still downloading: it ran until the cut
-    seconds = (t1 - t0) if t0 is not None else 0.0
-    if t0 is None or measured <= 0 or seconds <= 0.05:
-        raise RuntimeError(f"bandwidth probe got too little data in {limit:g} s: {progress['error'] or 'timeout'}")
-    mbps = measured * 8 / seconds / 1_000_000.0
+    threading.Thread(target=load, name="twitcharr-bandwidth", daemon=True).start()
+    warm: tuple[float, int] | None = None  # when the slow start was over, and how much was there then
+    while True:
+        complete = done.wait(0.02)
+        now, have = time.monotonic(), progress.bytes
+        if complete or now - started >= limit:
+            break
+        if warm is None:
+            warm = (now, have) if have >= warmup_bytes else None
+        elif now - warm[0] >= ENOUGH_SECONDS and _mbps(have - warm[1], now - warm[0]) >= enough_mbps:
+            break
+    progress.cancelled = True
+    http.close()
+    end = ended[0] if complete else now
+    seconds, measured = (end - warm[0], have - warm[1]) if warm else (0.0, 0)
+    if seconds < 0.05 or measured <= 0:
+        # The line is so slow that it never left the slow start, or so fast that everything was there at once.
+        seconds, measured = end - (progress.first or started), have
+    if measured < SMALLEST_BYTES:
+        why = failure[0] if failure and not isinstance(failure[0], TimeoutError) else "timeout"
+        raise RuntimeError(f"bandwidth probe got too little data in {limit:g} s: {why}")
+    mbps = min(FASTEST_MBPS, _mbps(measured, seconds))
     logger.info("Bandwidth probe (max %.1f s): %.2f Mbps (%d bytes in %.2fs)", limit, mbps, measured, seconds)
     return BandwidthResult(mbps=mbps, bytes_downloaded=measured, seconds=seconds,
                            source=f"cloudflare-speedtest (max {limit:g} s)")
 
 
-def _download_chunks(payload_bytes: int, limit: float, on_chunk) -> None:
-    import requests
+def _mbps(size: int, seconds: float) -> float:
+    return size * 8e-6 / max(0.005, seconds)
 
-    url = SPEEDTEST_URL_TEMPLATE.format(bytes=int(payload_bytes))
-    headers = {"User-Agent": "Twitcharr-BandwidthProbe", "Accept": "*/*"}
-    with requests.get(url, stream=True, timeout=(limit, limit), headers=headers) as resp:
-        resp.raise_for_status()
-        for chunk in resp.iter_content(chunk_size=64 * 1024):
-            if chunk and not on_chunk(len(chunk)):
-                break
 
+# --- qualities for a bandwidth --------------------------------------------------------------------
 
 def quality_chain_for_bandwidth(
     mbps: float,
     *,
     safety_margin_pct: int = 50,
 ) -> str:
-    """Return a streamlink quality chain that fits the given bandwidth.
+    """The Streamlink quality chain for a bandwidth: the best quality that fits with the margin, then all below it.
 
-    Picks the highest Twitch variant whose `bitrate * (1 + safety_margin_pct/100)`
-    still fits in `mbps`, then appends progressively lower variants as fallbacks
-    so the chain is robust when a streamer doesn't expose the preferred variant.
-    Always ends with `best` so we never refuse to play.
+    It always ends with `best`, so something plays whatever a channel offers.
     """
     if mbps <= 0:
-        # No reading — be conservative: pick a mid-tier chain that survives
-        # most home connections; keep 720p60/720p50 after the 30fps labels so HD-only
-        # 60fps streams do not drop straight to 480p.
+        # No measurement: a middle way that most lines carry. The 60 and 50 fps names come before 480p, for channels
+        # that have HD only under those.
         return "720p30,720p,720p60,720p50,480p30,480p,360p30,360p,best"
-
     margin = max(0, min(200, int(safety_margin_pct))) / 100.0
-    chain: list[str] = []
-    started = False
-    for label, bitrate in _TWITCH_VARIANT_BITRATES:
-        if not started:
-            if bitrate * (1.0 + margin) <= mbps:
-                started = True
-                chain.append(label)
-        else:
-            chain.append(label)
-
-    if not chain:
-        # Bandwidth too low even for 160p safety — let streamlink pick worst.
+    fitting = next((n for n, (_, bitrate) in enumerate(_TWITCH_VARIANT_BITRATES) if bitrate * (1.0 + margin) <= mbps),
+                   None)
+    if fitting is None:
         return "worst,best"
-
-    if "best" not in chain:
-        chain.append("best")
-    return ",".join(chain)
+    return ",".join([label for label, _ in _TWITCH_VARIANT_BITRATES[fitting:]] + ["best"])
 
 
 def describe_chain_for(mbps: float, *, safety_margin_pct: int = 50) -> dict:
-    """Human-readable diagnostic — used by the 'Measure bandwidth' action."""
+    """For the message of the measure action."""
     chain = quality_chain_for_bandwidth(mbps, safety_margin_pct=safety_margin_pct)
     head = chain.split(",", 1)[0]
     return {
@@ -298,7 +182,7 @@ def describe_chain_for(mbps: float, *, safety_margin_pct: int = 50) -> dict:
 
 
 def variant_bitrate_mbps(label: str) -> float:
-    """Approximate Twitch bitrate of a variant label; unknown labels get a middle value."""
+    """Usual bitrate of a quality; unknown names get a middle value."""
     label = (label or "").strip().lower()
     for name, bitrate in _TWITCH_VARIANT_BITRATES:
         if name == label:
@@ -310,10 +194,7 @@ def variant_bitrate_mbps(label: str) -> float:
     return UNKNOWN_VARIANT_MBPS
 
 
-# ---------------------------------------------------------------------------
-# Shared with streamlink_runner.py: measured capacity and running streams
-# ---------------------------------------------------------------------------
-
+# --- what the line carries -------------------------------------------------------------------------
 
 def _write_json_atomic(path: str, payload: dict) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -324,11 +205,10 @@ def _write_json_atomic(path: str, payload: dict) -> None:
 
 
 def write_auto_quality(data_dir: str, mbps: float | None, *, safety_margin_pct: int = 50) -> None:
-    """Switch the runner's start measurement on (with the last capacity as fallback).
+    """Switch the measurement before each start on, and add `mbps` to what the line carried so far.
 
-    None removes the file: a fixed maximum quality, the runner plays the
-    StreamProfile chain without measuring. 0 means automatic without any
-    measurement yet.
+    None removes the file: with a fixed maximum quality nothing is measured. 0 means automatic, but no measurement
+    has been made yet.
     """
     path = os.path.join(data_dir, AUTO_QUALITY_FILENAME)
     if mbps is None:
@@ -337,36 +217,55 @@ def write_auto_quality(data_dir: str, mbps: float | None, *, safety_margin_pct: 
         except OSError:
             pass
         return
-    payload = {"mbps": round(max(0.0, float(mbps)), 2), "safety_margin_pct": int(safety_margin_pct)}
-    try:
-        with open(path, encoding="utf-8") as f:
-            if json.load(f) == payload:
-                return
-    except (OSError, ValueError):
-        pass
-    _write_json_atomic(path, payload)
+    current = read_auto_quality(data_dir)
+    history = current["history"] if current else []
+    mbps = round(max(0.0, float(mbps)), 2)
+    if mbps > 0:
+        history = [*history, mbps][-HISTORY:]
+    payload = {"mbps": mbps, "safety_margin_pct": int(safety_margin_pct), "history": history}
+    if payload != current:
+        _write_json_atomic(path, payload)
 
 
 def ensure_auto_quality(data_dir: str, mbps: float | None, *, safety_margin_pct: int = 50) -> None:
-    """Called on every sync: switch automatic mode on or off without overwriting
-    the fresher capacity that stream starts write back."""
+    """For every sync: switch the automatic mode on or off. What the stream starts measured since then stays."""
     if mbps is None:
         write_auto_quality(data_dir, None)
         return
     current = read_auto_quality(data_dir)
-    if current is None or (current["mbps"] <= 0 < mbps) or current["safety_margin_pct"] != int(safety_margin_pct):
+    if current is None or current["mbps"] <= 0 < mbps:
         write_auto_quality(data_dir, mbps, safety_margin_pct=safety_margin_pct)
+    elif current["safety_margin_pct"] != int(safety_margin_pct):
+        _write_json_atomic(os.path.join(data_dir, AUTO_QUALITY_FILENAME),
+                           {**current, "safety_margin_pct": int(safety_margin_pct)})
 
 
 def read_auto_quality(data_dir: str) -> dict | None:
+    """{"mbps": last measurement, "safety_margin_pct": ..., "history": the last ones}, None = not automatic."""
     try:
         with open(os.path.join(data_dir, AUTO_QUALITY_FILENAME), encoding="utf-8") as f:
             payload = json.load(f)
         mbps = max(0.0, float(payload.get("mbps") or 0))
+        margin = int(payload.get("safety_margin_pct") or 50)
     except (OSError, ValueError, TypeError, AttributeError):
         return None
-    return {"mbps": mbps, "safety_margin_pct": int(payload.get("safety_margin_pct") or 50)}
+    stored = payload.get("history")
+    history = [float(value) for value in stored if isinstance(value, int | float) and math.isfinite(value) and value > 0
+               ] if isinstance(stored, list) else [mbps] if mbps > 0 else []
+    return {"mbps": mbps, "safety_margin_pct": margin, "history": history[-HISTORY:]}
 
+
+def usual_mbps(data_dir: str) -> float | None:
+    """What the line carries when nothing else disturbs it: the second best of the last measurements.
+
+    The best one may have been a lucky moment; one bad moment must not make the picture of a whole stream small.
+    """
+    auto = read_auto_quality(data_dir)
+    values = sorted(auto["history"], reverse=True) if auto else []
+    return values[min(1, len(values) - 1)] if values else None
+
+
+# --- the streams that run ----------------------------------------------------------------------------
 
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
@@ -379,12 +278,12 @@ def _pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
-    # Guard against a reused PID: the process must still be a Twitcharr runner.
+    # Process numbers are used again: it must still be a Twitcharr stream.
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             return b"streamlink_runner" in f.read()
     except OSError:
-        return True  # no /proc: trust the PID
+        return True  # no /proc: trust the number
 
 
 def running_file(data_dir: str, pid: int) -> str:
@@ -392,8 +291,9 @@ def running_file(data_dir: str, pid: int) -> str:
 
 
 def register_running(data_dir: str, pid: int, login: str, variant: str = "") -> None:
+    now = time.time()
     _write_json_atomic(running_file(data_dir, pid), {
-        "pid": int(pid), "login": login or "", "variant": variant or "", "started": int(time.time()),
+        "pid": int(pid), "login": login or "", "variant": variant or "", "started": int(now), "updated": now,
     })
 
 
@@ -405,7 +305,7 @@ def unregister_running(data_dir: str, pid: int) -> None:
 
 
 def running_streams(data_dir: str, *, exclude_pid: int | None = None) -> list[dict]:
-    """Running Twitcharr streams; files of ended runners are removed on the way."""
+    """Running Twitcharr streams; files of ended ones are removed on the way."""
     folder = os.path.join(data_dir, RUNNING_DIRNAME)
     try:
         names = os.listdir(folder)
@@ -434,92 +334,59 @@ def running_streams(data_dir: str, *, exclude_pid: int | None = None) -> list[di
     return streams
 
 
-# A stream that has not reported for this long no longer counts in the share.
-SHARE_STALE_SECONDS = 30.0
+def stream_mbps(stream: dict) -> float:
+    """What a running stream loads: as it says itself, else the usual value of its quality."""
+    try:
+        mbps = float(stream.get("mbps") or 0)
+    except (TypeError, ValueError):
+        mbps = 0.0
+    return mbps if mbps > 0 else variant_bitrate_mbps(str(stream.get("variant") or ""))
+
+
+def running_streams_mbps(streams: list[dict]) -> float:
+    return sum(stream_mbps(stream) for stream in streams)
 
 
 class StreamShare:
-    """What the running Twitcharr streams tell each other through their running/<pid>.json files.
+    """What the running streams tell each other through their running/<pid>.json files.
 
-    Each stream writes its playing variant (the one it downloads, which may be
-    a lower one scaled up) and whether its downloads are too slow; it reads the
-    others' files. Only small atomic file writes and reads, no locks: a stream
-    that crashed simply stops counting after SHARE_STALE_SECONDS.
+    Only small files, replaced as a whole, no locks: a stream that crashed simply stops counting.
     """
 
     def __init__(self, data_dir: str, pid: int, login: str):
         self.data_dir, self.pid, self.login = data_dir, int(pid), login
         self.started = int(time.time())
         self.last: dict = {}
+        self.written = 0.0
 
-    def publish(self, playing: str, start_variant: str, slow: bool, can_up: bool = False) -> None:
-        """`slow`: downloads too slow for the line; `can_up`: playing below its start quality and able to go up."""
-        item = {"pid": self.pid, "login": self.login, "variant": playing or "", "start_variant": start_variant or "",
+    def publish(self, variant: str, mbps: float, slow: bool, can_up: bool = False) -> None:
+        """`slow`: it does not load fast enough; `can_up`: it plays less than its best quality and could go up."""
+        item = {"pid": self.pid, "login": self.login, "variant": variant or "", "mbps": round(float(mbps), 2),
                 "slow": bool(slow), "can_up": bool(can_up), "started": self.started}
-        if item == self.last and time.time() - self.last.get("_at", 0) < SHARE_STALE_SECONDS / 3:
+        now = time.time()
+        if item == self.last and 0 <= now - self.written < SHARE_REPEAT_SECONDS:
             return
         try:
-            _write_json_atomic(running_file(self.data_dir, self.pid), {**item, "updated": time.time()})
-            self.last = {**item, "_at": time.time()}
+            _write_json_atomic(running_file(self.data_dir, self.pid), {**item, "updated": now})
+            self.last, self.written = item, now
         except OSError:
             pass
 
     def others(self) -> list[dict]:
+        """The other streams that still report, each with "rate", "slow", "can_up" and "pid"."""
         now = time.time()
-        return [s for s in running_streams(self.data_dir, exclude_pid=self.pid)
-                if now - float(s.get("updated") or s.get("started") or 0) < SHARE_STALE_SECONDS or "updated" not in s]
+        found = []
+        for stream in running_streams(self.data_dir, exclude_pid=self.pid):
+            try:
+                quiet = now - float(stream.get("updated") or stream.get("started") or 0)
+            except (TypeError, ValueError):
+                continue
+            if quiet < SHARE_STALE_SECONDS:
+                found.append({"rate": stream_mbps(stream), "slow": bool(stream.get("slow")),
+                              "can_up": bool(stream.get("can_up")), "pid": int(stream.get("pid") or 0)})
+        return found
 
     def capacity_mbps(self) -> float:
+        """What the line carried at the last measurement, 0 = never measured."""
         auto = read_auto_quality(self.data_dir)
         return float(auto["mbps"]) if auto else 0.0
-
-
-def running_streams_mbps(streams: list[dict]) -> float:
-    return sum(variant_bitrate_mbps(str(s.get("variant") or "")) for s in streams)
-
-
-def chain_for_new_stream(data_dir: str, own_pid: int) -> str | None:
-    """Quality chain for a stream that starts now, or None without a measurement.
-
-    The measured line capacity is split evenly between this stream and the
-    Twitcharr streams already running.
-    """
-    auto = read_auto_quality(data_dir)
-    if auto is None or auto["mbps"] <= 0:
-        return None
-    others = len(running_streams(data_dir, exclude_pid=own_pid))
-    share = auto["mbps"] / (others + 1)
-    return quality_chain_for_bandwidth(share, safety_margin_pct=auto["safety_margin_pct"])
-
-
-def chain_for_start(data_dir: str, own_pid: int, *, measure=None, log=None) -> str | None:
-    """Quality chain for a stream that starts now, measured right before it.
-
-    Only while Maximum quality is Automatic (the capacity file exists);
-    otherwise None and the runner plays the StreamProfile chain. The
-    measurement takes at most QUICK_MAX_SECONDS. Streams that already play
-    hold their part of the line, so what the probe finds free is this
-    stream's budget. The capacity (free plus running) is written back as the
-    fallback for a start whose measurement fails, which then gets an equal
-    share of it.
-    """
-    auto = read_auto_quality(data_dir)
-    if auto is None:
-        return None
-    margin = auto["safety_margin_pct"]
-    try:
-        result = (measure or measure_bandwidth_quick)()
-    except Exception as exc:
-        if log:
-            log(f"bandwidth measurement failed ({exc}); using the last value")
-        return chain_for_new_stream(data_dir, own_pid)
-    running = running_streams(data_dir, exclude_pid=own_pid)
-    chain = quality_chain_for_bandwidth(result.mbps, safety_margin_pct=margin)
-    try:
-        write_auto_quality(data_dir, result.mbps + running_streams_mbps(running), safety_margin_pct=margin)
-    except OSError:
-        pass
-    if log:
-        log(f"measured {result.mbps:.1f} Mbit/s free in {result.seconds:.1f} s"
-            f" ({len(running)} other stream(s) playing), quality {chain.split(',', 1)[0]}")
-    return chain

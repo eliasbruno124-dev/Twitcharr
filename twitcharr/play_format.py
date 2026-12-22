@@ -207,7 +207,7 @@ class Quality:
         engine, adapter = self.engine, self.adapter
         if not self.sharing and engine.now >= self.share_at and engine.played:
             self.sharing = True
-            engine.start("share", adapter.playing.mbps, adapter.is_slow, adapter.can_up, limit=2.0, done=self._shared)
+            engine.start("share", adapter.playing, adapter.is_slow, adapter.can_up, limit=2.0, done=self._shared)
         if not self.cpu.usable(engine.now):
             if adapter.can_up:
                 self._change(Step(self.top, "nothing smaller can be scaled up right now", up=True))

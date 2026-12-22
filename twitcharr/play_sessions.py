@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 from . import play_quality
 from .play_hls import Segment, Variant
-from .play_sources import Offline, Session
+from .play_sources import NotAvailable, Offline, Session
 from .play_state import SEGMENT_SECONDS, EdgeClock, Feed, Job, Source, reason
 
 if TYPE_CHECKING:
@@ -43,6 +43,9 @@ class Sessions:
         self.helper_at = engine.now
         self.helpers = 0  # tried in this ad break
         self.failures = 0  # sessions in a row that did not open
+        self.useless = 0  # that did, but brought nothing
+        self.refused = 0  # of these: definite answers
+        self.why_refused = ""
         self.count = 0
         self.offline: list[float] = []  # when Twitch said that the channel is not live
         self.remember_at = engine.now
@@ -124,7 +127,10 @@ class Sessions:
         engine, main = self.engine, self.main
         if main is None:
             return "start"
-        if main.ended or self.any_delivers:
+        if main.ended:
+            return ""
+        if self.any_delivers:
+            self.useless = 0
             return ""
         if main.answered is None and not main.errors:
             return "start"
@@ -171,8 +177,10 @@ class Sessions:
         self.opening = [entry for entry in self.opening if entry[0] is not job]
         session = job.result
         if isinstance(session, Session) and session.variants:
-            self.offline, self.failures = [], 0
-            self.open_at = now + 1.0
+            self.offline, self.failures, self.refused = [], 0, 0
+            # When its playlists do not load either, more sessions do not help: wait longer each time.
+            self.open_at = now + min(2.0 ** self.useless, 15.0)
+            self.useless += 1
             feed = Feed(source.label, session, now, via=source.via)
             if self.main is None:
                 self.main = feed
@@ -183,6 +191,10 @@ class Sessions:
             self.open_at = now + 3.0
         else:
             self.failures += 1
+            if isinstance(job.error, NotAvailable):
+                self.refused, self.why_refused = self.refused + 1, reason(job.error)
+            else:
+                self.refused = 0
             self.open_at = now + min(0.5 * 2 ** min(self.failures, 5), 15.0)
             self.engine.log(f"a new session over {source.label} did not open ({reason(job.error)})")
 

@@ -29,6 +29,8 @@ BEHIND_SECONDS = 4.0
 WINDOW_SECONDS = 100.0
 # So much is loaded ahead when it is there.
 AHEAD_SECONDS = 15.0
+# A recording that begins later than the broadcast differs from it by this much at most.
+LEAD_SECONDS = 60.0
 # A channel without a recording is asked again after this time, one with a problem earlier.
 NONE_SECONDS = 300.0
 RETRY_SECONDS = 60.0
@@ -51,7 +53,7 @@ class Recording:
         self.reading: Job | None = None  # request for the index on its way
         self.parts: dict[int, Piece] = {}
         self.offset: float | None = None  # time stamp minus broadcast time in the part loaded last
-        self.lead = 0.0  # broadcast time here minus the one the live playlist tells, normally none
+        self.lead = 0.0  # broadcast time here minus the one the live playlist tells: recordings may begin later
         self.misses = 0  # parts loaded in vain while looking for the right one
         self.hint: int | None = None  # the part to look at next
         self.at: float | None = None  # broadcast time where the output goes on; None = the output is not from here
@@ -85,8 +87,8 @@ class Recording:
                 self.state = "opening"
                 engine.start("archive", limit=ARCHIVE_LIMIT, done=self._opened)
         elif self.state == "open":
-            if self.index is None:
-                self._load_index()
+            if self.taken is None or self.taken < engine.pause.began - 1.0:
+                self._load_index()  # the one from the last ad break says nothing about now
                 return
             position = self._wanted()
             if position is not None:
@@ -206,10 +208,13 @@ class Recording:
     def _guess(self, stamp: float) -> float:
         if self.hint is not None:
             return self.starts[self.hint]
+        expected = self._expected(stamp)
         by_parts = None if self.offset is None else stamp - near(self.offset, stamp - self.total)
-        for position in (self._expected(stamp), by_parts):
+        for position in (expected, by_parts):
             if position is not None and self._plausible(position):
-                return position
+                # The first part loaded tells exactly where things lie, so better a wrong one now than waiting for the
+                # right one.
+                return position if self.offset is not None else min(position, self.starts[-1])
         published = stamp + (self.engine.clock.lag or 0.0)
         return min(self.total + PART_SECONDS, max(0.0, self.total + published - self.taken + BEHIND_SECONDS))
 
@@ -274,17 +279,15 @@ class Recording:
         if engine.clock.lag is not None and abs(start - engine.pos) < WINDOW_SECONDS:
             # In time means: before a viewer runs dry. The stream keeps that distance to live from the next card on.
             late = engine.now - engine.due_at(start) - (engine.reserve.behind - SEGMENT_SECONDS) + 1.0
-            engine.need = max(engine.need, engine.HOLD + min(engine.MAX_EXTRA_HOLD, late))
+            engine.need = max(engine.need, engine.usual_hold + min(engine.MAX_EXTRA_HOLD, late))
+        expected = self._expected(start)
+        if expected is not None and abs(self.starts[number] - expected) < LEAD_SECONDS:
+            self.lead += self.starts[number] - expected
         if self.at is not None:
             return
         stamp = engine.live.end_of_content()
         self.hint = None
-        if stamp is None:
-            return
-        position, expected = self._locate(stamp), self._expected(stamp)
-        if position is not None:
-            if expected is not None and self._plausible(position):
-                self.lead += position - expected
+        if stamp is None or self._locate(stamp) is not None:
             return
         self.misses += 1
         if self.misses > 4:

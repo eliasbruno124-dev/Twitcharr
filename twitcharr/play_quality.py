@@ -276,7 +276,7 @@ class Cpu:
     failures: int = 0
 
     @classmethod
-    def remembered(cls, full: float | None, half: float | None) -> "Cpu":
+    def remembered(cls, full: float | None, half: float | None) -> Cpu:
         """From the speeds of earlier streams (share of real time)."""
         cpu = cls()
         if full is not None and full > CPU_SLOW_SHARE:

@@ -29,11 +29,13 @@ from .play_live import Downloads, Live
 from .play_quality import MARGIN, Cpu
 from .play_recording import Recording
 from .play_sessions import Sessions
-from .play_state import (SEGMENT_SECONDS, Choice, EdgeClock, Feed, Job, Known, Pause, Piece, Reserve)
+from .play_state import SEGMENT_SECONDS, Choice, EdgeClock, Feed, Job, Known, Pause, Piece, Reserve
 from .play_ts import TsInfo
 
 OFFLINE_ANSWERS = 2
 OFFLINE_SECONDS = 6.0
+# Not for this country, only for subscribers: after so many refusals in a row there is nothing to wait for.
+REFUSED_ANSWERS = 4
 GIVE_UP_START_SECONDS = 90.0
 GIVE_UP_SECONDS = 300.0
 # An ad marker may vanish for a moment: a break is over when none was there for this long.
@@ -50,7 +52,8 @@ class World(Protocol):
     head(segment) -> TsInfo · archive() -> Archive · index(archive, variant) -> Playlist
     scale(data, info, target, mbps, half_rate) -> (data, TsInfo) · still(data, info, target) -> background
     card(target, name, seconds, remaining, total, background) -> (data, TsInfo)
-    measure() -> Mbit/s · share(mbps, slow, can_up) -> (others, capacity) · remember(session, pictures, mbps) -> None
+    measure() -> Mbit/s · share(variant, slow, can_up) -> (others, capacity)
+    remember(session, pictures, mbps) -> None
     """
 
     def now(self) -> float: ...
@@ -102,8 +105,10 @@ class Engine:
         # output
         self.pos: float | None = None
         self.clock = EdgeClock()  # time stamps -> clock
-        self.hold = self.HOLD
-        self.need = self.HOLD  # what the recording of this channel needs to be in time
+        # A stream that is meant to start close to live has less time in hand.
+        self.usual_hold = min(self.HOLD, max(1, options.edge - 1) * SEGMENT_SECONDS)
+        self.hold = self.usual_hold
+        self.need = self.usual_hold  # what the recording of this channel needs to be in time
         self.reserve = Reserve(options.behind)
         self.played = False
         self.last_content = self.now
@@ -180,7 +185,7 @@ class Engine:
 
     def due_at(self, stamp: float) -> float:
         """When the content from this time stamp on goes out in a stream without any delay."""
-        return stamp + SEGMENT_SECONDS + (self.clock.lag or 0.0) + self.HOLD
+        return stamp + SEGMENT_SECONDS + (self.clock.lag or 0.0) + self.usual_hold
 
     def too_late(self) -> float:
         """Seconds of content to skip after an interruption."""
@@ -197,7 +202,7 @@ class Engine:
             return self.recording.choice(live)
         if self.pos is None:
             if self.pause is not None and self.recording.state == "none":
-                self.hold = self.need = self.SHORT_HOLD
+                self.hold = self.need = min(self.usual_hold, self.SHORT_HOLD)
             self.clock.note(live.seen, live.start(None) + live.length)
         entry = self.live.entry(live)
         if entry is None:
@@ -245,7 +250,7 @@ class Engine:
         if self.card.running:
             # What the card made late stays late: the stream now has more in hand for the next ad.
             late = self.now - self.due_at(start + choice.begin)
-            self.hold = max(self.need, self.HOLD + min(self.MAX_EXTRA_HOLD, late))
+            self.hold = max(self.need, self.usual_hold + min(self.MAX_EXTRA_HOLD, late))
             self.card.stop()
         over = 0.0
         if recorded:
@@ -324,6 +329,9 @@ class Engine:
                 self.log("the channel is offline, the stream ends")
                 self.code = 0 if self.played else 1
             self.later(quiet_until)
+        elif main is None and self.sessions.refused >= REFUSED_ANSWERS:
+            self.log(f"Twitch does not give out this stream ({self.sessions.why_refused})")
+            self.code = 1
         limit = GIVE_UP_SECONDS if self.played else GIVE_UP_START_SECONDS
         self.later(self.last_content + limit)
         if self.now - self.last_content >= limit and self.code is None:

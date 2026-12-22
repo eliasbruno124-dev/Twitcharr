@@ -230,6 +230,7 @@ class Feed:
 
         `reference` = (live number, date, duration) of known content, for playlists without live numbers.
         """
+        ads = self.ahead
         self.watch.feed(playlist)
         self.ended = playlist.ended
         known = self.known.setdefault(quality, {})
@@ -245,7 +246,8 @@ class Feed:
             for number in sorted(table)[:-KEEP_NUMBERS]:
                 del table[number]
         newest = playlist.segments[-1] if playlist.segments else None
-        if fresh or newest is not None and newest.ad and newest.url != self.last:
+        if fresh or newest is not None and newest.ad and newest.url != self.last or ads and not self.ahead:
+            # Ads are listed up to 4 s early. So nothing new comes for up to 8 s when they end, which is no trouble.
             self.fresh = now
         self.last = newest.url if newest is not None else ""
         return bool(fresh)
