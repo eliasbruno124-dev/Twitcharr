@@ -31,6 +31,8 @@ PMT_PID = 0x1000
 # A piece that starts this close behind the previous one continues it: a frame
 # the streamer's encoder dropped is no reason to move everything that follows.
 JOIN_GAP = CLOCK // 4
+# How much audio from around it a cut part takes along; LATE_AUDIO is one AAC frame at 32 kHz or more.
+EARLY_AUDIO, LATE_AUDIO = CLOCK // 10, CLOCK // 30
 CODECS = {0x1B: "h264", 0x24: "hevc"}
 AUDIO_TYPES = (0x0F, 0x11)  # AAC as ADTS, AAC as LATM
 ADTS_RATES = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
@@ -546,7 +548,8 @@ def cut(data: bytes, info: TsInfo, start: float | None, end: float | None) -> by
     Two cuts at the same time therefore share no picture and lose none.
 
     Which audio belongs to a keyframe is not the same in every file: it may be
-    written ahead of the pictures or behind them, one AAC frame per PES or ten.
+    written ahead of the pictures or behind them, one AAC frame per PES or ten,
+    and a segment that ends there may have one frame more than one that goes on.
     A part gets every audio PES that can belong to it, and TsWriter leaves out
     what the piece before it already had.
     """
@@ -567,12 +570,12 @@ def cut(data: bytes, info: TsInfo, start: float | None, end: float | None) -> by
         first = None  # nothing but its own audio can be in front of it
     begin, stop = first.packet if first else 0, last.packet if last else packets.count
     audio_begin, audio_stop = begin, stop
-    if first:  # from the PES that is still sounding when the keyframe is decoded
+    if first:  # from the PES that is still sounding shortly before the keyframe is decoded
         audio_begin = next((unit.packet for unit, following in pairwise(audio)
-                            if unit.packet < begin and _around(following.pts - first.dts) > 0), begin)
+                            if unit.packet < begin and _around(following.pts - first.dts) > -EARLY_AUDIO), begin)
     if last:
         audio_stop = next((unit.packet for unit in audio
-                           if unit.packet >= stop and _around(unit.pts - last.pts) >= 0), packets.count)
+                           if unit.packet >= stop and _around(unit.pts - last.pts) >= LATE_AUDIO), packets.count)
     kept = bytearray(packets.count)
     kept[begin:stop] = marks[begin:stop].translate(_match(VIDEO, 0xFF, VIDEO))
     for packet in _find_all(marks, AUDIO, audio_begin, audio_stop):
