@@ -13,16 +13,18 @@ from __future__ import annotations
 
 import logging
 import os
-import tempfile
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from django.db import transaction
+from django.db.models import Count, Q
 from django.utils import timezone as djtz
 
 from . import twitch_api as tw
+from .files import write_text
+from .text_clean import clean_text
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +36,17 @@ LIVE_PROGRAMME_START_BACKDATE_MINUTES = 1
 OFFLINE_PROGRAMME_START_BACKDATE_MINUTES = 5
 DESCRIPTION_SEPARATOR = "\n"
 MAX_DB_URL_LENGTH = 500
+# Dispatcharr keeps programme titles in 255 characters; names stay a little
+# below, their logo is called "Twitcharr: <name>" in a field of the same size.
+MAX_TITLE_LENGTH = 255
+MAX_NAME_LENGTH = 240
+# Programmes reach 24 h ahead. An unchanged guide is written again once less
+# than this is left: the media server, which reads an unchanged guide only
+# every 20 h, must never run out of programmes.
+PROGRAMME_RENEW_HOURS = 22
+# One database lock for every writer of guide and channels. The job locks are
+# files; this one also holds between containers that share only the database.
+DB_LOCK_ID = 0x54574152
 
 # Twitch's CDN preview URL for any live channel. The CDN refreshes the JPEG
 # every ~30s, but downstream caches (Dispatcharr → Emby → browser) hold the URL
@@ -279,6 +292,15 @@ def invalidate_dispatcharr_output_cache() -> dict[str, int | str]:
     title, description, or live marker.
     """
     try:
+        from apps.output.streaming_chunk_cache import invalidate_epg_chunk_cache
+    except ImportError:
+        invalidate_epg_chunk_cache = None
+    try:
+        if invalidate_epg_chunk_cache is not None:
+            # Also covers a response that is being built from the old rows
+            # right now; deleting the keys only would let it store itself.
+            invalidate_epg_chunk_cache()
+            return {"status": "ok"}
         from django_redis import get_redis_connection
 
         redis = get_redis_connection("default")
@@ -287,12 +309,39 @@ def invalidate_dispatcharr_output_cache() -> dict[str, int | str]:
         return {"status": "ok", "keys_deleted": deleted}
     except Exception as exc:
         logger.exception("Could not invalidate Dispatcharr EPG output cache")
-        return {"status": "error", "keys_deleted": 0, "message": str(exc)}
+        return {"status": "error", "message": str(exc)}
+
+
+def lock_for_writing() -> None:
+    """Let one process at a time write guide and channels; held until the transaction ends.
+
+    Two syncs that both find a channel missing would both create it.
+    """
+    from django.db import connection
+
+    if connection.vendor == "postgresql":
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", [DB_LOCK_ID])
 
 
 # ---------------------------------------------------------------------------
 # EPGSource bookkeeping
 # ---------------------------------------------------------------------------
+
+def find_epg_source(data_dir: str):
+    """Twitcharr's EPGSource, also after the user renamed it in Dispatcharr; None without one."""
+    from apps.epg.models import EPGSource
+
+    named = EPGSource.objects.filter(name=EPG_SOURCE_NAME).first()
+    if named is not None:
+        return named
+    return (
+        EPGSource.objects.filter(source_type="xmltv")
+        .filter(Q(file_path=xmltv_path(data_dir)) | Q(file_path__endswith="/twitcharr/twitch.xmltv"))
+        .order_by("id")
+        .first()
+    )
+
 
 def get_or_create_epg_source(data_dir: str):
     """Always returns an active EPGSource that points at our XMLTV file.
@@ -305,20 +354,22 @@ def get_or_create_epg_source(data_dir: str):
     from apps.epg.models import EPGSource
 
     desired_path = xmltv_path(data_dir)
-    source, created = EPGSource.objects.get_or_create(
-        name=EPG_SOURCE_NAME,
-        defaults={
-            "source_type": "xmltv",
-            "url": "",
-            "file_path": desired_path,
-            "is_active": True,
-            "refresh_interval": 0,
-            "status": "success",
-            "last_message": "Managed by Twitcharr",
-        },
-    )
-    if created:
-        return source
+    source = find_epg_source(data_dir)
+    if source is None:
+        source, created = EPGSource.objects.get_or_create(
+            name=EPG_SOURCE_NAME,
+            defaults={
+                "source_type": "xmltv",
+                "url": "",
+                "file_path": desired_path,
+                "is_active": True,
+                "refresh_interval": 0,
+                "status": "success",
+                "last_message": "Managed by Twitcharr",
+            },
+        )
+        if created:
+            return source
 
     update_fields: list[str] = []
     if source.source_type != "xmltv":
@@ -363,6 +414,7 @@ def build_entries(
     upcoming_program_icon_url: str = "",
     offline_programmes: bool = True,
     record_logins: set[str] | frozenset[str] = frozenset(),
+    always_shown: set[str] | frozenset[str] = frozenset(),
     now: datetime | None = None,
 ) -> list[dict]:
     """Returns a list of dicts, one per channel.
@@ -380,6 +432,9 @@ def build_entries(
     Channels in `record_logins` are recorded by the media server's DVR. Their
     live programme keeps one start time per stream (the Twitch stream start)
     and a title without the viewer count, see `_programme_window`.
+
+    Channels in `always_shown` stay in the lineup although they are offline
+    and `include_offline` is off.
     """
     users = client.get_users(logins)
     streams = client.get_streams(logins)
@@ -405,16 +460,18 @@ def build_entries(
 
     def channel_name_for(login: str, display_name: str) -> str:
         template = name_templates.get(login.lower())
-        if template:
-            return template.replace("{name}", display_name)
-        return f"{channel_name_prefix}{display_name}{channel_name_suffix}"
+        name = (
+            template.replace("{name}", display_name)
+            if template
+            else f"{channel_name_prefix}{display_name}{channel_name_suffix}"
+        )
+        return clean_text(name, MAX_NAME_LENGTH) or login
 
     record = {str(login).strip().lower() for login in record_logins or ()}
     entries: list[dict] = []
     for login in logins:
         u = users.get(login)
         if not u:
-            logger.warning("Twitch channel not found: %s", login)
             continue
 
         s = streams.get(login)
@@ -425,7 +482,7 @@ def build_entries(
         ]
         upcoming = None if live else upcoming_segment(segments, now, upcoming_lead_minutes)
         upcoming_times = _segment_times(upcoming) if upcoming else None
-        if not live and not include_offline and upcoming is None:
+        if not live and not include_offline and upcoming is None and login not in always_shown:
             continue
 
         if live:
@@ -527,8 +584,10 @@ def build_entries(
             if upcoming_times:
                 start_local = _clock(upcoming_times[0], upcoming.get("time_zone"))
                 if upcoming_times[0] > now:
-                    title = f"⏰ Coming up at {start_local} • {_segment_label(upcoming)}"
-                    description_parts[0] = f"Status: Coming up at {start_local}"
+                    day = _day_and_clock(upcoming_times[0], now, upcoming.get("time_zone"))
+                    when = f"at {start_local}" if day.startswith("today ") else day.replace(" ", " at ", 1)
+                    title = f"⏰ Coming up {when} • {_segment_label(upcoming)}"
+                    description_parts[0] = f"Status: Coming up {when}"
                 else:
                     title = f"⏰ Scheduled since {start_local} • {_segment_label(upcoming)}"
                     description_parts[0] = f"Status: Scheduled since {start_local}, not live yet"
@@ -569,6 +628,12 @@ def build_entries(
             "viewer_label": viewer_label,
             "twitch_url": f"https://twitch.tv/{login}",
             "schedule": segments,
+            # "today", "tomorrow" and weekdays in guide texts change at
+            # midnight without any news from Twitch.
+            "schedule_days": [
+                _day_and_clock(times[0], now, seg.get("time_zone"))
+                for seg in segments if (times := _segment_times(seg)) and times[0] > now
+            ],
             "upcoming": upcoming,
             "upcoming_phase": (
                 "" if not upcoming_times else ("started" if upcoming_times[0] <= now else "soon")
@@ -644,21 +709,7 @@ def write_xmltv(entries: list[dict], path: str, *, now: datetime | None = None) 
                 ET.SubElement(prog, "icon", {"src": p["icon"]})
             programme_count += 1
 
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix="twitch.xmltv.", dir=os.path.dirname(path))
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(b'<?xml version="1.0" encoding="UTF-8"?>\n')
-            tree = ET.ElementTree(tv)
-            tree.write(f, encoding="utf-8", xml_declaration=False)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
+    write_text(path, '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(tv, encoding="unicode"))
     return len(entries), programme_count
 
 
@@ -700,6 +751,11 @@ def programmes_for_entry(e: dict, now: datetime) -> list[dict]:
     with a programme airing now under "On Now", also an offline one.
     """
     programmes = _all_programmes_for_entry(e, now)
+    for p in programmes:
+        # Titles combine several texts that each fit on their own.
+        p["title"] = clean_text(p["title"], MAX_TITLE_LENGTH)
+        p["description"] = clean_text(p["description"])
+        p["category"] = clean_text(p["category"], MAX_TITLE_LENGTH)
     if e.get("offline_programmes", True):
         return programmes
     return [p for p in programmes if p["live"] or (p["scheduled"] and p["start"] > now)]
@@ -863,6 +919,10 @@ def _program_rows_for_entry(e: dict, epg, now: datetime) -> list:
             # Same convention as "live": Dispatcharr's /output/epg reads the
             # flag from the custom-properties key of the same name.
             custom_properties[p["badge"]] = True
+        categories = [name for name in (p["category"], "Live" if p["live"] else "") if name]
+        if categories:
+            # The same categories as in our XMLTV file, for /output/epg.
+            custom_properties["categories"] = categories
         if p["icon"]:
             custom_properties["icon"] = p["icon"]
         rows.append(ProgramData(
@@ -878,118 +938,143 @@ def _program_rows_for_entry(e: dict, epg, now: datetime) -> list:
     return rows
 
 
+def _same_programmes(stored: list[tuple], wanted: list, now: datetime) -> bool:
+    """True when the stored rows already show what `wanted` would.
+
+    The start of the running programme and the end of the last one move with
+    every refresh; they only count when the stored rows would run out soon.
+    """
+    if len(stored) != len(wanted) or not wanted:
+        return len(stored) == len(wanted)
+    if stored[0][0] > now or stored[-1][1] < now + timedelta(hours=PROGRAMME_RENEW_HOURS):
+        return False
+    last = len(wanted) - 1
+    for index, ((start, end, title, description, properties), row) in enumerate(zip(stored, wanted, strict=True)):
+        if (title, description or "", properties) != (row.title, row.description, row.custom_properties):
+            return False
+        if index > 0 and start != row.start_time or index < last and end != row.end_time:
+            return False
+    return True
+
+
 @transaction.atomic
-def upsert_db(entries: list[dict], data_dir: str, *, prune: bool = True) -> dict:
+def upsert_db(
+    entries: list[dict], data_dir: str, *, keep: set[str] | frozenset[str] = frozenset(), now: datetime | None = None
+) -> dict:
     """Write EPGData + ProgramData rows and link any pre-existing Channel.
+
+    Reads everything at once and writes only what differs. `keep`: logins
+    without a usable Twitch answer; their rows stay as they are.
 
     The Channel link step is what makes the guide appear instantly on the
     very first refresh: without it, channels created earlier in the same
     cycle have a NULL `epg_data_id` and the UI shows 'No guide'.
     """
-    from apps.channels.models import Channel
-    from apps.epg.models import EPGData, ProgramData
+    from apps.epg.models import EPGData, EPGSource, ProgramData
 
+    lock_for_writing()
     source = get_or_create_epg_source(data_dir)
-    now = djtz.now()
-    seen_tvg_ids: set[str] = set()
+    now = now or djtz.now().replace(microsecond=0)
+    by_tvg = {channel_tvg_id(e["login"]): e for e in entries}
+    epg_rows = {row.tvg_id: row for row in EPGData.objects.filter(epg_source=source)}
 
-    epg_rows: dict[str, EPGData] = {}
-    for e in entries:
-        tvg = channel_tvg_id(e["login"])
-        seen_tvg_ids.add(tvg)
-        epg, _ = EPGData.objects.update_or_create(
-            tvg_id=tvg,
-            epg_source=source,
-            defaults={
-                "name": e.get("channel_name") or e["display_name"],
-                "icon_url": _db_safe_url(e.get("icon_url")),
-            },
-        )
-        epg_rows[tvg] = epg
+    created, renamed = [], []
+    for tvg, e in by_tvg.items():
+        name = e.get("channel_name") or e["display_name"]
+        icon_url = _db_safe_url(e.get("icon_url"))
+        row = epg_rows.get(tvg)
+        if row is None:
+            created.append(EPGData(tvg_id=tvg, epg_source=source, name=name, icon_url=icon_url))
+        elif (row.name, row.icon_url) != (name, icon_url):
+            row.name, row.icon_url = name, icon_url
+            renamed.append(row)
+    for row in EPGData.objects.bulk_create(created):
+        epg_rows[row.tvg_id] = row
+    if renamed:
+        EPGData.objects.bulk_update(renamed, ["name", "icon_url"], batch_size=500)
 
-    # Wipe and rebuild programmes in bulk — guide is small (1 programme per
-    # channel) and we always want the freshest title/game/viewer count.
-    if epg_rows:
-        ProgramData.objects.filter(epg__in=epg_rows.values()).delete()
-
+    stored: dict[int, list[tuple]] = {}
+    for epg_id, *programme in (
+        ProgramData.objects.filter(epg__epg_source=source)
+        .order_by("epg_id", "start_time")
+        .values_list("epg_id", "start_time", "end_time", "title", "description", "custom_properties")
+    ):
+        stored.setdefault(epg_id, []).append(tuple(programme))
+    outdated: list[int] = []
     new_programs: list[ProgramData] = []
-    for e in entries:
-        epg = epg_rows.get(channel_tvg_id(e["login"]))
-        if not epg:
-            continue
-        new_programs.extend(_program_rows_for_entry(e, epg, now))
-
-    if new_programs:
+    programme_count = 0
+    for tvg, e in by_tvg.items():
+        row = epg_rows[tvg]
+        wanted = _program_rows_for_entry(e, row, now)
+        programme_count += len(wanted)
+        if not _same_programmes(stored.get(row.id, []), wanted, now):
+            outdated.append(row.id)
+            new_programs.extend(wanted)
+    if outdated:
+        ProgramData.objects.filter(epg_id__in=outdated).delete()
         ProgramData.objects.bulk_create(new_programs, batch_size=500)
 
-    # Link existing Channels to their EPGData (idempotent / safe to repeat).
-    linked_channels = 0
-    for tvg, epg in epg_rows.items():
-        updated = (
-            Channel.objects.filter(
-                tvg_id=tvg,
-                streams__custom_properties__owner="twitcharr",
-            )
-            .exclude(epg_data_id=epg.id)
-            .update(epg_data=epg)
-        )
-        linked_channels += updated
+    linked_channels = _link_channels({tvg: epg_rows[tvg] for tvg in by_tvg})
 
-    # Drop guide rows for channels that are no longer in the list
-    # Skipped when Twitch did not answer for some logins this cycle: their
-    # rows are missing from `entries` but the channels still exist.
-    stale = EPGData.objects.filter(epg_source=source).exclude(tvg_id__in=seen_tvg_ids)
-    stale_count = stale.count() if prune else 0
-    if prune:
-        stale.delete()
+    # Drop guide rows for channels that are no longer in the list.
+    kept_tvg_ids = {channel_tvg_id(login) for login in keep}
+    stale = [row.id for tvg, row in epg_rows.items() if tvg not in by_tvg and tvg not in kept_tvg_ids]
+    if stale:
+        EPGData.objects.filter(id__in=stale).delete()
 
-    source.status = "success"
-    source.last_message = (
-        f"Refreshed {len(epg_rows)} channels, {len(new_programs)} programmes"
-        + (f", linked {linked_channels} channels" if linked_channels else "")
-        + (f", removed {stale_count} stale" if stale_count else "")
+    # update() instead of save(): the status line must not wake the signal
+    # that re-schedules the source.
+    EPGSource.objects.filter(id=source.id).update(
+        status="success",
+        last_message=(
+            f"Refreshed {len(by_tvg)} channels, {programme_count} programmes"
+            + (f", linked {linked_channels} channels" if linked_channels else "")
+            + (f", removed {len(stale)} stale" if stale else "")
+        ),
+        updated_at=djtz.now(),
     )
-    source.updated_at = djtz.now()
-    source.save(update_fields=["status", "last_message", "updated_at"])
 
     return {
-        "channels": len(epg_rows),
-        "programmes": len(new_programs),
+        "channels": len(by_tvg),
+        "programmes": programme_count,
+        "programmes_written": len(new_programs),
         "linked_channels": linked_channels,
-        "removed_stale": stale_count,
+        "removed_stale": len(stale),
     }
+
+
+def _link_channels(epg_rows: dict) -> int:
+    """Point Twitcharr's channels at their guide rows (`tvg_id` -> EPGData)."""
+    from apps.channels.models import Channel
+
+    from .streamlink_setup import managed_channels
+
+    linked = 0
+    for channel_id, tvg, epg_id in managed_channels().filter(tvg_id__in=list(epg_rows)).values_list(
+        "id", "tvg_id", "epg_data_id"
+    ):
+        if epg_id != epg_rows[tvg].id:
+            linked += Channel.objects.filter(id=channel_id).update(epg_data=epg_rows[tvg])
+    return linked
 
 
 @transaction.atomic
 def link_channels_to_epg(entries: list[dict], data_dir: str) -> dict:
     """Immediately attach freshly-created Channel rows to Twitcharr EPGData."""
-    from apps.channels.models import Channel
-    from apps.epg.models import EPGData
+    from apps.epg.models import EPGData, EPGSource
 
-    source = get_or_create_epg_source(data_dir)
     tvg_ids = [channel_tvg_id(e["login"]) for e in entries]
-    if not tvg_ids:
+    source = find_epg_source(data_dir) if tvg_ids else None
+    if source is None:
         return {"linked_channels": 0, "checked_channels": 0}
 
-    epg_rows = {
-        row.tvg_id: row
-        for row in EPGData.objects.filter(epg_source=source, tvg_id__in=tvg_ids)
-    }
-    linked_channels = 0
-    for tvg, epg in epg_rows.items():
-        linked_channels += (
-            Channel.objects.filter(
-                tvg_id=tvg,
-                streams__custom_properties__owner="twitcharr",
-            )
-            .exclude(epg_data_id=epg.id)
-            .update(epg_data=epg)
-        )
-
+    epg_rows = {row.tvg_id: row for row in EPGData.objects.filter(epg_source=source, tvg_id__in=tvg_ids)}
+    linked_channels = _link_channels(epg_rows)
     if linked_channels:
-        source.last_message = f"Linked {linked_channels} channels to fresh Twitcharr guide data"
-        source.updated_at = djtz.now()
-        source.save(update_fields=["last_message", "updated_at"])
+        EPGSource.objects.filter(id=source.id).update(
+            last_message=f"Linked {linked_channels} channels to fresh Twitcharr guide data",
+            updated_at=djtz.now(),
+        )
 
     return {
         "linked_channels": linked_channels,
@@ -1010,27 +1095,25 @@ def ensure_programs(entries: list[dict], data_dir: str) -> dict:
     entries already in memory.
     """
     from apps.epg.models import EPGData, ProgramData
-    from django.db.models import Count
 
     by_tvg = {channel_tvg_id(e["login"]): e for e in entries}
-    if not by_tvg:
+    source = find_epg_source(data_dir) if by_tvg else None
+    if source is None:
         return {"programs_healed": 0}
 
-    source = get_or_create_epg_source(data_dir)
     emptied = (
         EPGData.objects.filter(epg_source=source, tvg_id__in=list(by_tvg))
         .annotate(program_count=Count("programs"))
         .filter(program_count=0)
     )
 
-    now = djtz.now()
+    now = djtz.now().replace(microsecond=0)
     rows = [
         row
         for epg in emptied
-        if epg.tvg_id in by_tvg
         for row in _program_rows_for_entry(by_tvg[epg.tvg_id], epg, now)
     ]
     if rows:
         ProgramData.objects.bulk_create(rows)
-        logger.info("Healed %d channels whose guide rows were wiped mid-sync", len(rows))
+        logger.info("Healed %d guide programmes that were wiped mid-sync", len(rows))
     return {"programs_healed": len(rows)}
