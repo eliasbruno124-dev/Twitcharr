@@ -19,6 +19,7 @@ from typing import Any
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
 
 MAX_BYTES = 2_000_000
 CHUNK_BYTES = 16_384
@@ -26,6 +27,27 @@ CHUNK_BYTES = 16_384
 
 class TooLarge(requests.RequestException):
     """The answer is larger than the caller accepts."""
+
+
+class _Watched:
+    """A connection that the thread using it can be separated from."""
+
+    def connect(self) -> None:
+        worker = threading.current_thread()
+        if isinstance(worker, _Worker):
+            worker.connections.append(self)
+        super().connect()
+        if getattr(worker, "abandoned", False):
+            self.close()
+            raise TimeoutError("connected too late")
+
+
+class _HTTPConnection(_Watched, HTTPConnection):
+    pass
+
+
+class _HTTPSConnection(_Watched, HTTPSConnection):
+    pass
 
 
 class _Adapter(HTTPAdapter):
@@ -39,18 +61,7 @@ class _Adapter(HTTPAdapter):
 
     def get_connection_with_tls_context(self, *args, **kwargs):
         pool = super().get_connection_with_tls_context(*args, **kwargs)
-        if "ConnectionCls" not in vars(pool):
-            connections = self.connections
-
-            class Connection(pool.ConnectionCls):
-                def connect(self) -> None:
-                    connections.append(self)
-                    super().connect()
-                    if getattr(threading.current_thread(), "abandoned", False):
-                        self.close()
-                        raise TimeoutError("connected too late")
-
-            pool.ConnectionCls = Connection
+        pool.ConnectionCls = _HTTPSConnection if pool.scheme == "https" else _HTTPConnection
         return pool
 
     def send(self, request, **kwargs) -> requests.Response:
@@ -90,9 +101,10 @@ class Session(requests.Session):
 
 
 class _Worker(threading.Thread):
-    def __init__(self, call) -> None:
+    def __init__(self, call, connections: deque[Any]) -> None:
         super().__init__(name="twitcharr-request", daemon=True)
         self.call = call
+        self.connections = connections
         self.abandoned = False
         self.response: requests.Response | None = None
         self.error: BaseException | None = None
@@ -126,7 +138,8 @@ def request(
     # leave time for the next one.
     timeout = (min(max(seconds / 3, 1.5), 4.0), seconds)
     # A thread, because nothing else can interrupt a name lookup.
-    worker = _Worker(lambda: http.request(method, url, timeout=timeout, allow_redirects=allow_redirects, **kwargs))
+    worker = _Worker(lambda: http.request(method, url, timeout=timeout, allow_redirects=allow_redirects, **kwargs),
+                     adapter.connections if adapter is not None else deque(maxlen=1))
     worker.start()
     worker.join(max(0.0, seconds))
     if worker.is_alive():
