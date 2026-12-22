@@ -16,6 +16,10 @@ the recording. For every channel in the "Record automatically" setting:
   with no running Dispatcharr stream for STALL_SECONDS is stalled.
 * recording cancelled by the user in the media server: not restarted until
   the streamer goes offline and live again.
+* the live programme is being recorded already, by a timer Twitcharr does not
+  know: taken over instead of creating a second one. That happens after an
+  answer got lost or Twitcharr's state file did. Jellyfin refuses a second
+  timer for a programme, and nobody would end the first one.
 
 The live programme of a recorded channel keeps its start time for the whole
 stream (epg._programme_window). Otherwise Jellyfin drops the timer on its next
@@ -23,23 +27,31 @@ guide refresh and the recording can no longer be stopped.
 
 All calls run in the Celery scheduler tick, never in a web request, with short
 timeouts and an overall time budget. Errors are logged and retried on the
-next tick; they never stop the live check.
+next tick; they never stop the live check. Without a clear answer from the
+media server nothing is assumed: the state stays as it is.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import requests
 
-from .media_server import _headers, _normalize_url
+from .media_server import (
+    DEFAULT_TIMEOUT,
+    MAX_LIST_BYTES,
+    Server,
+    ServerError,
+    _extract_items,
+)
+from .twitch_api import parse_login_list, warn_rarely
 
 logger = logging.getLogger(__name__)
 
-REQUEST_TIMEOUT = 6
 BUDGET_SECONDS = 20
 # The media server stops a recording at the programme end plus this padding.
 # The live programme of a planned stream ends at the planned end; streams
@@ -51,26 +63,28 @@ START_MATCH_SECONDS = 120
 ACTIVE_STATUSES = {"new", "inprogress"}
 # A recording without a running Dispatcharr stream for this long is stalled.
 STALL_SECONDS = 60
+# A timer that is gone this close to its end was not cancelled by anybody.
+ENDED_BY_ITSELF_SECONDS = 300
 PLACEHOLDER_PREFIXES = ("⚫", "⏰", "📅")
 
 
-def parse_record_setting(raw: str) -> tuple[set[str], bool]:
-    """Logins from the setting, and whether '*' (all channels) was given."""
-    logins: set[str] = set()
+def parse_record_setting(raw: str, problems: list[str] | None = None) -> tuple[set[str], bool]:
+    """Logins from the setting, and whether '*' (all channels) was given.
+
+    Understands the same names and addresses as the channel list. `problems`
+    gets one sentence for everything that was ignored.
+    """
     record_all = False
-    for part in (raw or "").replace("\n", ",").replace(";", ",").split(","):
-        name = part.strip().lower()
-        if not name:
-            continue
-        if name == "*":
-            record_all = True
-            continue
-        if "twitch.tv/" in name:
-            name = name.split("twitch.tv/", 1)[1]
-        name = name.strip("/@ ").split("/", 1)[0].split("?", 1)[0]
-        if name:
-            logins.add(name)
-    return logins, record_all
+    lines: list[str] = []
+    for line in str(raw or "").splitlines():
+        entries = re.split(r"[,;]", line.partition("#")[0])
+        record_all = record_all or any(entry.strip() == "*" for entry in entries)
+        lines.append(", ".join(entry for entry in entries if entry.strip() != "*"))
+    items = parse_login_list("\n".join(lines), problems)
+    if problems is not None and any(item["type"] != "login" for item in items):
+        problems.append("Only names can be recorded automatically, not rules such as top: or game:. "
+                        "Use * for every channel.")
+    return {item["value"] for item in items if item["type"] == "login"}, record_all
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -87,42 +101,39 @@ def _parse_time(value: Any) -> datetime | None:
         parsed = datetime.fromisoformat(text)
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
-class _Api:
-    def __init__(self, base_url: str, api_key: str, session: requests.Session | None = None):
-        self.base = _normalize_url(base_url)
-        self.headers = {**_headers(api_key), "Content-Type": "application/json"}
-        self.session = session or requests.Session()
+def _timers(server: Server, channel_id: str = "") -> list[dict]:
+    """The media server's recording timers. ServerError if it did not really list them.
 
-    def get(self, path: str, **params) -> Any:
-        resp = self.session.get(f"{self.base}{path}", headers=self.headers, params=params or None,
-                                timeout=REQUEST_TIMEOUT)
-        if resp.status_code == 404:
-            return None
-        resp.raise_for_status()
-        return resp.json() if resp.content else None
-
-    def post(self, path: str, body: dict) -> None:
-        resp = self.session.post(f"{self.base}{path}", headers=self.headers, json=body, timeout=REQUEST_TIMEOUT)
-        resp.raise_for_status()
-
-    def delete(self, path: str) -> bool:
-        """True if deleted, False if the media server no longer knew it."""
-        resp = self.session.delete(f"{self.base}{path}", headers=self.headers, timeout=REQUEST_TIMEOUT)
-        if resp.status_code == 404:
-            return False
-        resp.raise_for_status()
-        return True
+    Jellyfin leaves out the completed ones.
+    """
+    payload = server.get("/LiveTv/Timers", params={"channelId": channel_id} if channel_id else None,
+                         max_bytes=MAX_LIST_BYTES)
+    items = payload.get("Items") if isinstance(payload, dict) else payload
+    if not isinstance(items, list):
+        raise ServerError("GET /LiveTv/Timers returned no list")
+    return [timer for timer in items if isinstance(timer, dict) and timer.get("Id")]
 
 
-def _items(payload: Any) -> list[dict]:
-    if isinstance(payload, dict) and isinstance(payload.get("Items"), list):
-        return [i for i in payload["Items"] if isinstance(i, dict)]
-    if isinstance(payload, list):
-        return [i for i in payload if isinstance(i, dict)]
-    return []
+def _end_timer(server: Server, timer_id: str) -> None:
+    """End a recording. ServerError unless its timer is certainly gone."""
+    resp = server.call("DELETE", f"/LiveTv/Timers/{timer_id}")
+    if resp.status_code in (200, 204):
+        return
+    # A reverse proxy answers 404 too while the media server restarts.
+    if resp.status_code != 404 or any(timer["Id"] == timer_id for timer in _timers(server)):
+        raise ServerError(f"DELETE /LiveTv/Timers failed ({resp.status_code})")
+
+
+def _is_open(rec: dict) -> bool:
+    """Whether there is still something to end."""
+    return bool(rec.get("timer_id")) and not rec.get("stopped_by_user") and bool(rec.get("active", True))
+
+
+def _status(timer: dict) -> str:
+    return str(timer.get("Status") or "").lower()
 
 
 def _find_channel(channels: list[dict], entry: dict) -> dict | None:
@@ -152,15 +163,39 @@ def _live_programme(programmes: list[dict], entry: dict) -> dict | None:
     return None
 
 
-def _start_recording(api: _Api, entry: dict, channels: list[dict]) -> dict:
+def _timer_of(timers: list[dict], channel_id: str, programme_id: str, entry: dict) -> dict | None:
+    """The timer that records the live programme, if there is one."""
+    for timer in timers:
+        if timer.get("ProgramId") == programme_id:
+            return timer
+    # Emby gives the programmes new ids when it reads the guide again.
+    stream_start = _parse_time(entry.get("started_at"))
+    for timer in timers:
+        start = _parse_time(timer.get("StartDate"))
+        if timer.get("ChannelId") == channel_id and _status(timer) in ACTIVE_STATUSES and stream_start and start and \
+                abs((start - stream_start).total_seconds()) <= START_MATCH_SECONDS:
+            return timer
+    return None
+
+
+def _start_recording(server: Server, entry: dict, channels: list[dict], timers: list[dict]) -> dict:
     channel = _find_channel(channels, entry)
     if channel is None:
         return {"status": "waiting", "message": "channel not found in the media server's Live TV"}
-    programmes = _items(api.get("/LiveTv/Programs", ChannelIds=channel["Id"], IsAiring="true"))
+    programmes = _extract_items(server.get("/LiveTv/Programs",
+                                           params={"ChannelIds": channel["Id"], "IsAiring": "true"}))
     programme = _live_programme(programmes, entry)
     if programme is None:
         return {"status": "waiting", "message": "live programme not in the media server's guide yet"}
-    defaults = api.get("/LiveTv/Timers/Defaults", programId=programme["Id"]) or {}
+    timer = _timer_of(timers, channel["Id"], programme["Id"], entry)
+    if timer and _status(timer) in ACTIVE_STATUSES:
+        return {"status": "adopted", **_recording(timer, channel, programme)}
+    if timer and _status(timer) == "error":
+        _end_timer(server, timer["Id"])  # Jellyfin accepts no other timer for the programme as long as this one exists
+
+    defaults = server.get("/LiveTv/Timers/Defaults", params={"programId": programme["Id"]})
+    if not isinstance(defaults, dict):
+        defaults = {}
     body = {
         key: defaults[key]
         for key in (
@@ -177,17 +212,28 @@ def _start_recording(api: _Api, entry: dict, channels: list[dict]) -> dict:
         "PostPaddingSeconds": POST_PADDING_SECONDS,
         "IsPostPaddingRequired": False,
     })
-    api.post("/LiveTv/Timers", body)
+    resp = server.call("POST", "/LiveTv/Timers", json=body)
     # POST answers 204 without the new id; look the timer up by programme.
-    timers = _items(api.get("/LiveTv/Timers", channelId=body["ChannelId"]))
-    timer = next((t for t in timers if t.get("ProgramId") == body["ProgramId"]), None)
-    if timer is None or not timer.get("Id"):
-        return {"status": "error", "message": "timer created but not found afterwards"}
+    # Also after an error: 400 can mean that the programme has a timer already.
+    created = resp.status_code in (200, 201, 204)
+    timer = _timer_of(_timers(server, body["ChannelId"]), body["ChannelId"], body["ProgramId"], entry)
+    if timer is None or not (created or _status(timer) in ACTIVE_STATUSES):
+        return {"status": "error", "message": "timer created but not found afterwards" if created else
+                f"POST /LiveTv/Timers failed ({resp.status_code})"}
+    return {"status": "started", **_recording(timer, channel, programme)}
+
+
+def _recording(timer: dict, channel: dict, programme: dict) -> dict:
+    end = _parse_time(timer.get("EndDate"))
+    try:
+        ends_at = int(end.timestamp() + float(timer.get("PostPaddingSeconds") or 0)) if end else 0
+    except (TypeError, ValueError):
+        ends_at = 0
     return {
-        "status": "started",
         "timer_id": timer["Id"],
-        "channel_id": body["ChannelId"],
-        "program_id": body["ProgramId"],
+        "channel_id": timer.get("ChannelId") or channel["Id"],
+        "program_id": timer.get("ProgramId") or programme["Id"],
+        "ends_at": ends_at,
         "name": timer.get("Name") or programme.get("Name") or "",
     }
 
@@ -212,27 +258,43 @@ def sync_recordings(
     of what was done, for the log.
     """
     now = time.time() if now is None else now
-    deadline = time.monotonic() + BUDGET_SECONDS
-    api = _Api(base_url, api_key, session)
     state = {login: dict(rec) for login, rec in (recordings or {}).items() if isinstance(rec, dict)}
     actions: list[dict] = []
     by_login = {str(e.get("login") or "").lower(): e for e in entries}
+    to_stop = sorted(set(state) - set(wanted))
+    if not state and not any(entry.get("live") for login, entry in by_login.items() if login in wanted):
+        return state, actions
+
+    try:
+        server = Server(base_url, api_key, BUDGET_SECONDS, session)
+        # One list for all of them, and a sign that the server works: a timer
+        # missing here is gone, while a 404 can come from a reverse proxy.
+        timers = {timer["Id"]: timer for timer in _timers(server)}
+    except ServerError as exc:
+        actions = [{"login": login, "action": "stop-failed" if login in to_stop else "error", "error": str(exc)}
+                   for login in to_stop + sorted(wanted)]
+        _log(actions)
+        return state, actions
+
+    def end(login: str) -> None:
+        timer_id = state[login].get("timer_id")
+        if _is_open(state[login]) and timer_id in timers:
+            _end_timer(server, timer_id)
+            del timers[timer_id]
 
     # Stop first: a confirmed-offline streamer must not keep a recording
     # running because a later call ran out of time.
-    for login in sorted(set(state) - set(wanted)):
-        rec = state[login]
+    for login in to_stop:
         try:
-            if rec.get("timer_id") and not rec.get("stopped_by_user") and rec.get("active", True):
-                api.delete(f"/LiveTv/Timers/{rec['timer_id']}")
-            actions.append({"login": login, "action": "stopped", "timer_id": rec.get("timer_id")})
-            state.pop(login, None)
-        except requests.RequestException as exc:
+            end(login)
+            actions.append({"login": login, "action": "stopped", "timer_id": state[login].get("timer_id")})
+            state.pop(login)
+        except ServerError as exc:
             actions.append({"login": login, "action": "stop-failed", "error": str(exc)})
 
     channels: list[dict] | None = None
     for login in sorted(wanted):
-        if time.monotonic() > deadline:
+        if time.monotonic() >= server.deadline:
             actions.append({"login": login, "action": "deferred", "message": "time budget used up"})
             continue
         entry = by_login.get(login)
@@ -241,23 +303,22 @@ def sync_recordings(
             if rec and entry and entry.get("live") and entry.get("started_at") and \
                     rec.get("stream_start") and rec["stream_start"] != entry["started_at"]:
                 # A new stream (offline and live again between two ticks).
-                if rec.get("timer_id") and rec.get("active", True):
-                    api.delete(f"/LiveTv/Timers/{rec['timer_id']}")
+                end(login)
                 actions.append({"login": login, "action": "stopped", "reason": "new stream"})
-                state.pop(login, None)
+                state.pop(login)
                 rec = None
             if rec and rec.get("stopped_by_user"):
                 continue
             if rec and rec.get("timer_id"):
-                timer = api.get(f"/LiveTv/Timers/{rec['timer_id']}")
-                if timer is None:
+                timer = timers.get(rec["timer_id"])
+                if timer is None and not 0 < float(rec.get("ends_at") or 0) - ENDED_BY_ITSELF_SECONDS <= now:
                     # Only the user (or the media server losing the programme)
                     # removes a timer; do not fight it.
                     rec["stopped_by_user"] = True
                     rec["active"] = False
                     actions.append({"login": login, "action": "cancelled-in-media-server"})
                     continue
-                status = str(timer.get("Status") or "").lower()
+                status = _status(timer) if timer else "completed"
                 stalled = False
                 if status == "inprogress" and playing is not None:
                     if login in playing:
@@ -273,42 +334,67 @@ def sync_recordings(
                 # Completed, Error or Cancelled while the stream still runs:
                 # the connection dropped. Clear the old timer (one timer per
                 # programme) and record on into a new file.
-                try:
-                    api.delete(f"/LiveTv/Timers/{rec['timer_id']}")
-                except requests.RequestException:
-                    pass
+                end(login)
                 actions.append({"login": login, "action": "restarting", "previous_status": status})
-                rec = None
-                state.pop(login, None)
+                state.pop(login)
             if entry is None or not entry.get("live"):
                 continue  # offline, not confirmed yet, and nothing recording
             if channels is None:
-                channels = _items(api.get("/LiveTv/Channels", EnableUserData="false"))
-            result = _start_recording(api, entry, channels)
-            if result["status"] == "started":
+                channels = _extract_items(server.get(
+                    "/LiveTv/Channels", seconds=DEFAULT_TIMEOUT, max_bytes=MAX_LIST_BYTES,
+                    params={"EnableUserData": "false", "EnableImages": "false"}))
+            result = _start_recording(server, entry, channels, list(timers.values()))
+            if result["status"] in {"started", "adopted"}:
                 state[login] = {
                     "timer_id": result["timer_id"],
                     "channel_id": result["channel_id"],
                     "program_id": result["program_id"],
                     "stream_start": entry.get("started_at") or "",
                     "started_at": int(now),
+                    "ends_at": result["ends_at"],
                     "active": True,
                 }
-                actions.append({"login": login, "action": "started", "timer_id": result["timer_id"],
+                actions.append({"login": login, "action": result["status"], "timer_id": result["timer_id"],
                                 "name": result["name"]})
+            elif result["status"] == "error":
+                actions.append({"login": login, "action": "error", "error": result["message"]})
             else:
                 actions.append({"login": login, "action": result["status"], "message": result["message"]})
-        except requests.RequestException as exc:
+        except ServerError as exc:
             actions.append({"login": login, "action": "error", "error": str(exc)})
-    for a in actions:
-        if a["action"] in {"started", "stopped", "restarting", "cancelled-in-media-server"}:
-            logger.info("Twitcharr recording %s: %s", a["login"], a["action"])
-        elif a["action"] in {"error", "stop-failed"}:
-            logger.warning("Twitcharr recording %s: %s", a["login"], a.get("error"))
+    _log(actions)
     return state, actions
 
 
+def _log(actions: list[dict]) -> None:
+    for a in actions:
+        if a["action"] in {"started", "adopted", "stopped", "restarting", "cancelled-in-media-server"}:
+            logger.info("Twitcharr recording %s: %s", a["login"], a["action"])
+        elif a["action"] in {"error", "stop-failed"}:
+            # Tried again with every tick, which can be all night.
+            warn_rarely(f"recording:{a['login']}:{a['error']}", 3600,
+                        "Twitcharr recording %s: %s", a["login"], a["error"])
+
+
 def release_recordings(state: dict[str, dict], *, base_url: str, api_key: str, budget: float = 6.0) -> dict[str, dict]:
-    """End every recording Twitcharr started; returns what could not be ended ({} = all done)."""
-    left, _actions = sync_recordings(base_url=base_url, api_key=api_key, entries=[], wanted=set(), recordings=state)
+    """End the recordings Twitcharr started, because nobody will be left to end them later.
+
+    For Uninstall, disabling and an emptied setting. Returns those that could
+    not be ended, in the form of `state`; {} if none is left.
+    """
+    left = {login: rec for login, rec in (state or {}).items() if isinstance(rec, dict) and _is_open(rec)}
+    if not left:
+        return {}
+    try:
+        server = Server(base_url, api_key, budget)
+    except ServerError as exc:
+        logger.warning("Twitcharr could not end its recordings: %s", exc)
+        return left
+    for login in sorted(left):
+        try:
+            _end_timer(server, left[login]["timer_id"])
+            logger.info("Twitcharr recording %s: stopped", login)
+            del left[login]
+        except ServerError as exc:
+            logger.warning("Twitcharr could not end the recording of %s: %s", login, exc)
     return left

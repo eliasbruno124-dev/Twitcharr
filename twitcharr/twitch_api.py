@@ -281,7 +281,7 @@ class TwitchClient:
             unclear = self._ask_channels(list(unclear), deadline)
         for login, why in unclear.items():
             self.failed_logins.add(login)
-            _warn(f"failed:{login}", 3600, "No valid Twitch answer for %s: %s", login, why)
+            warn_rarely(f"failed:{login}", 3600, "No valid Twitch answer for %s: %s", login, why)
         self.failed_logins |= self._unreached
         if self._outage and wanted and self._unreached.issuperset(wanted):
             raise self._outage
@@ -313,7 +313,7 @@ class TwitchClient:
         user = data.get("user")
         if user is None and "user" in data:
             self.missing_logins.add(login)
-            _warn(f"missing:{login}", 24 * 3600, "Twitch channel not found: %s", login)
+            warn_rarely(f"missing:{login}", 24 * 3600, "Twitch channel not found: %s", login)
             return
         if not isinstance(user, dict) or not isinstance(user.get("stream"), (dict, type(None))) or "stream" not in user:
             raise _NoAnswer("incomplete answer")
@@ -379,12 +379,12 @@ class TwitchClient:
                 self.rule_logins[key] = self._read_rule(item, _answer_data(answer[0] if answer else None))
             except _NoAnswer as exc:
                 self.failed_rules.add(key)
-                _warn(f"failed:{key}", 3600, "No valid Twitch answer for %s: %s", key, exc)
+                warn_rarely(f"failed:{key}", 3600, "No valid Twitch answer for %s: %s", key, exc)
 
     def _read_rule(self, item: dict, data: dict) -> list[str]:
         if item["type"] == "game" and "game" in data and data["game"] is None:
             self.missing_rules.add(rule_key(item))
-            _warn(f"missing:{rule_key(item)}", 24 * 3600, "Twitch category not found: %s", item["value"])
+            warn_rarely(f"missing:{rule_key(item)}", 24 * 3600, "Twitch category not found: %s", item["value"])
             return []
         found: Any = data
         path = {"game": ("game", "streams"), "top": ("streams",), "search": ("searchFor", "channels")}
@@ -443,7 +443,7 @@ def _text(value: Any, limit: int = 0) -> str:
 _warned: dict[str, float] = {}
 
 
-def _warn(key: str, every: float, text: str, *args: Any) -> None:
+def warn_rarely(key: str, every: float, text: str, *args: Any) -> None:
     """Log once per `every` seconds: the same wrong name comes back with every check, 2880 times a day."""
     now = time.time()
     if 0 <= now - _warned.get(key, 0) < every:

@@ -132,8 +132,10 @@ class Server:
             # Followed, a POST would arrive as a GET and do nothing, and the key would go to another address.
             target = _redact_url(urljoin(f"{self.base}{path}", resp.headers["Location"])).removesuffix(path)
             raise ServerError(f"{self.base} redirects to {target or 'another address'}; enter that address instead")
-        if resp.status_code in (401, 403):
+        if resp.status_code == 401:
             raise ServerError("Authentication rejected (check API key)")
+        if resp.status_code == 403:
+            raise ServerError("The server refuses access (403); check the API key and what it may do")
         return resp
 
     def get(self, path: str, **kwargs) -> Any:
