@@ -246,7 +246,8 @@ def read_auto_quality(data_dir: str) -> dict | None:
         with open(os.path.join(data_dir, AUTO_QUALITY_FILENAME), encoding="utf-8") as f:
             payload = json.load(f)
         mbps = max(0.0, float(payload.get("mbps") or 0))
-        margin = int(payload.get("safety_margin_pct") or 50)
+        margin = payload.get("safety_margin_pct")
+        margin = 50 if margin is None else max(0, int(margin))
     except (OSError, ValueError, TypeError, AttributeError):
         return None
     stored = payload.get("history")

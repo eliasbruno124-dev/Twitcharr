@@ -56,7 +56,8 @@ class Recording:
         self.reading: Job | None = None  # request for the index on its way
         self.parts: dict[int, Piece] = {}
         self.offset: float | None = None  # time stamp minus broadcast time in the part loaded last
-        self.lead = 0.0  # broadcast time here minus the one the live playlist tells: recordings may begin later
+        # Broadcast time here minus the one the live playlist tells: recordings may begin later. None = not known yet
+        self.lead: float | None = None
         self.misses = 0  # parts loaded in vain while looking for the right one
         self.hint: int | None = None  # the part to look at next
         self.at: float | None = None  # broadcast time where the output goes on; None = the output is not from here
@@ -102,6 +103,16 @@ class Recording:
         """The live content goes on."""
         self.at = self.hint = None
         self.misses = 0
+        if self.lead is None:
+            self._compare()
+
+    def _compare(self) -> None:
+        """By how much the recording begins later shows as soon as the same time stamps were seen here and live."""
+        live = self.engine.live.offset
+        if live is not None and self.offset is not None:
+            lead = live - near(self.offset, live)
+            if abs(lead) < LEAD_SECONDS:
+                self.lead = lead
 
     # --- open it, read its index ----------------------------------------------------------------
 
@@ -123,8 +134,7 @@ class Recording:
     def _give_up(self, why: str, seconds: float) -> None:
         self.engine.log(f"no recording to bridge the ad in this stream ({why})")
         self.state, self.again, self.failures = "none", self.engine.now + seconds, 0
-        self.archive = self.index = self.taken = self.grown = self.offset = None
-        self.lead = 0.0
+        self.archive = self.index = self.taken = self.grown = self.offset = self.lead = None
         self.starts = []
         for number in list(self.parts):
             self._drop(number)
@@ -225,14 +235,14 @@ class Recording:
     def _expected(self, stamp: float) -> float | None:
         """Broadcast time of a time stamp by what the live playlist tells about it."""
         offset = self.engine.live.offset
-        return None if offset is None else stamp - near(offset, stamp - self.total) + self.lead
+        return None if offset is None else stamp - near(offset, stamp - self.total) + (self.lead or 0.0)
 
     def _guess(self, stamp: float) -> float:
         if self.hint is not None:
             return self.starts[self.hint]
         expected = self._expected(stamp)
         by_parts = None if self.offset is None else stamp - near(self.offset, stamp - self.total)
-        for position in (expected, by_parts):
+        for position in (by_parts, expected) if self.lead is None else (expected, by_parts):
             if position is not None and self._plausible(position):
                 # The first part loaded tells exactly where things lie, so better a wrong one now than waiting for the
                 # right one.
@@ -307,9 +317,7 @@ class Recording:
             # In time means: before a viewer runs dry. The stream keeps that distance to live from the next card on.
             late = engine.now - engine.due_at(start) - (engine.reserve.behind - SEGMENT_SECONDS) + 1.0
             engine.need = max(engine.need, engine.usual_hold + min(engine.MAX_EXTRA_HOLD, late))
-        expected = self._expected(start)
-        if expected is not None and abs(self.starts[number] - expected) < LEAD_SECONDS:
-            self.lead += self.starts[number] - expected
+        self._compare()
         if self.at is not None:
             return
         stamp = engine.live.end_of_content()
@@ -336,16 +344,15 @@ class Recording:
             if position is None:
                 return None
         position = self._not_too_old(position)
-        number = self._number(position)
-        while number is not None and number in self.parts and self.parts[number].state == "failed":
-            number = number + 1 if number + 1 < len(self.starts) else None
-        piece = self.parts.get(number) if number is not None else None
-        if piece is None or not piece.ready:
-            return None
-        begin = piece.key_from(max(0.0, position - self.starts[number]))
-        if begin is None:
-            self.at = self.starts[number] + self.index.segments[number].duration
-            return self.choice(live) if self.at < self.total - JOIN else None
+        number, begin = self._number(position), None
+        while begin is None:
+            piece = self.parts.get(number)
+            if piece is None or piece.state not in ("ready", "failed"):
+                return None
+            if piece.ready:
+                begin = piece.key_from(max(0.0, position - self.starts[number]))
+            if begin is None:
+                number += 1  # nothing of this part is left, or it did not load
         finish = piece.length
         takeover = self._live_in(piece, live) if live is not None else None
         if takeover is not None and takeover > begin + JOIN:

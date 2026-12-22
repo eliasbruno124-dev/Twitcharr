@@ -49,6 +49,7 @@ class Sessions:
         self.count = 0
         self.offline: list[float] = []  # when Twitch said that the channel is not live
         self.remember_at = engine.now
+        self.remembered: dict = {}  # picture formats
         self.dates = EdgeClock()  # date in the playlist -> clock
 
     def plan(self) -> None:
@@ -110,17 +111,17 @@ class Sessions:
             return
         if engine.pause is None:
             self.helpers = 0
-        if self.opening:
-            job, source = self.opening[0]
-            # A proxy may be slow or dead: at the start the direct way begins next to it.
-            if len(self.opening) == 1 and source.via and not self.feeds():
-                engine.later(job.started + HUNG_SECONDS)
-                if engine.now >= job.started + HUNG_SECONDS:
-                    self._open(Source("Twitch directly"))
-        elif engine.now < self.open_at:
-            engine.later(self.open_at)
-        else:
+        if not self.opening:
+            if engine.now < self.open_at:
+                engine.later(self.open_at)
+                return
             self._open(self._source(why))
+        job, source = self.opening[0]
+        if len(self.opening) == 1 and source.via and not self.feeds():
+            # A proxy may be slow or dead: at the start the direct way begins next to it.
+            engine.later(job.started + HUNG_SECONDS)
+            if engine.now >= job.started + HUNG_SECONDS:
+                self._open(Source("Twitch directly"))
 
     def _wanted(self) -> str:
         """Why another session is needed: "start", "trouble", "ads", or "" for not at all."""
@@ -251,14 +252,15 @@ class Sessions:
             feed.next_poll = now + (AD_POLL_SECONDS if feed is self.main else AD_POLL_SPARE_SECONDS)
         else:
             feed.next_poll = now + (0.5 if quiet < 2 * step else 1.0 if quiet < 15.0 else 2.0)
-        if feed is self.main and not feed.ahead and now >= self.remember_at:
-            self.remember_at = now + REMEMBER_SECONDS
+        if feed is self.main and not feed.ahead and (
+                now >= self.remember_at or engine.quality.pictures != self.remembered):
             self.remember(feed)
 
     def remember(self, feed: Feed, mbps: float | None = None) -> Job:
         """For the next stream of this channel: it starts faster, and without another ad."""
-        return self.engine.start("remember", feed.session, dict(self.engine.quality.pictures), mbps, limit=5.0,
-                                 done=lambda job: None)
+        self.remember_at = self.engine.now + REMEMBER_SECONDS
+        self.remembered = dict(self.engine.quality.pictures)
+        return self.engine.start("remember", feed.session, self.remembered, mbps, limit=5.0, done=lambda job: None)
 
     # --- what they list ---------------------------------------------------------------------------
 

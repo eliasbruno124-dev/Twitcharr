@@ -54,13 +54,16 @@ class Cap:
     fps: int = 0
 
 
+NO_CAP = Cap()
+
+
 def cap_from_chain(chain: str) -> Cap:
     """The limit a quality chain stands for: its first entry ("720p60,720p,...,best" = at most 720p60)."""
     first = (chain or "").split(",", 1)[0].strip().lower()
     if first == "worst":
         return Cap(1, 1)
     match = re.fullmatch(r"(\d+)p(\d*)", first)
-    return Cap(int(match.group(1)), int(match.group(2) or 0)) if match else Cap()
+    return Cap(int(match.group(1)), int(match.group(2) or 0)) if match else NO_CAP
 
 
 def lines(variant) -> int:
@@ -78,7 +81,7 @@ def _landscape(variants: list) -> list:
     return normal or list(variants)
 
 
-def choose(variants: list, cap: Cap = Cap(), mbps: float | None = None, margin: float = MARGIN):
+def choose(variants: list, cap: Cap = NO_CAP, mbps: float | None = None, margin: float = MARGIN):
     """The best variant within the limit that `mbps` carries; without a match the smallest one."""
     usable = sorted(_landscape(variants), key=rank, reverse=True)
     if not usable:
@@ -105,12 +108,6 @@ def match(variants: list, wanted):
         if variant.name == wanted.name:
             return variant
     return choose(variants, Cap(lines(wanted), math.ceil(wanted.fps)))
-
-
-def needed_mbps(variants: list, cap: Cap = Cap(), margin: float = MARGIN) -> float:
-    """Bandwidth from which on the best allowed variant is safe: a measurement may end there."""
-    best = choose(variants, cap)
-    return best.mbps * margin if best else 0.0
 
 
 @dataclass
