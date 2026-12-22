@@ -263,9 +263,9 @@ def _auto_quality(arguments: list[str], data_dir: str, measure=None) -> list[str
     """Measure the line (at most 2 s) and play the best quality it carries.
 
     Only while Maximum quality is Automatic (the plugin then writes a file
-    next to the Streamlink config). The chosen quality stays for the whole
-    stream: Streamlink cannot switch variants while playing. Any problem
-    keeps the StreamProfile's chain.
+    next to the Streamlink config). The chosen quality sets the format for the
+    whole stream; on a slow line the splicer scales a lower one up to it
+    (bridge.py). Any problem keeps the StreamProfile's chain.
     """
     if not data_dir or len(arguments) < 2 or "://" in arguments[-1] or arguments[-1].startswith("-"):
         return arguments
@@ -361,7 +361,8 @@ def _run_spliced(arguments: list[str], *, streamlink: str, ffmpeg: str, login: s
         splicer = _hls_splice_module().Splicer(
             streamlink=streamlink, config_path=config_path, login=login, chain=arguments[-1],
             options=arguments[:-2], write=write, stopped=stopped, data_dir=data_dir,
-            on_variant=on_variant,
+            on_variant=on_variant, ffmpeg=ffmpeg,
+            share=registry.StreamShare(data_dir, os.getpid(), login) if registry is not None else None,
         )
 
         def play() -> None:

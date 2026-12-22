@@ -434,6 +434,46 @@ def running_streams(data_dir: str, *, exclude_pid: int | None = None) -> list[di
     return streams
 
 
+# A stream that has not reported for this long no longer counts in the share.
+SHARE_STALE_SECONDS = 30.0
+
+
+class StreamShare:
+    """What the running Twitcharr streams tell each other through their running/<pid>.json files.
+
+    Each stream writes its playing variant (the one it downloads, which may be
+    a lower one scaled up) and whether its downloads are too slow; it reads the
+    others' files. Only small atomic file writes and reads, no locks: a stream
+    that crashed simply stops counting after SHARE_STALE_SECONDS.
+    """
+
+    def __init__(self, data_dir: str, pid: int, login: str):
+        self.data_dir, self.pid, self.login = data_dir, int(pid), login
+        self.started = int(time.time())
+        self.last: dict = {}
+
+    def publish(self, playing: str, start_variant: str, slow: bool, can_up: bool = False) -> None:
+        """`slow`: downloads too slow for the line; `can_up`: playing below its start quality and able to go up."""
+        item = {"pid": self.pid, "login": self.login, "variant": playing or "", "start_variant": start_variant or "",
+                "slow": bool(slow), "can_up": bool(can_up), "started": self.started}
+        if item == self.last and time.time() - self.last.get("_at", 0) < SHARE_STALE_SECONDS / 3:
+            return
+        try:
+            _write_json_atomic(running_file(self.data_dir, self.pid), {**item, "updated": time.time()})
+            self.last = {**item, "_at": time.time()}
+        except OSError:
+            pass
+
+    def others(self) -> list[dict]:
+        now = time.time()
+        return [s for s in running_streams(self.data_dir, exclude_pid=self.pid)
+                if now - float(s.get("updated") or s.get("started") or 0) < SHARE_STALE_SECONDS or "updated" not in s]
+
+    def capacity_mbps(self) -> float:
+        auto = read_auto_quality(self.data_dir)
+        return float(auto["mbps"]) if auto else 0.0
+
+
 def running_streams_mbps(streams: list[dict]) -> float:
     return sum(variant_bitrate_mbps(str(s.get("variant") or "")) for s in streams)
 
