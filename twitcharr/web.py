@@ -1,0 +1,164 @@
+"""HTTP requests that end in time and stay small.
+
+`requests` applies its timeout to every single read: a server that sends one
+byte now and then, or never stops sending, holds the caller for as long as it
+likes, and with it the live check that waits for the answer. `request` counts
+everything against one limit (name lookup, connection, headers, body) and
+reads no more than `max_bytes`.
+
+Redirects are not followed unless asked for: a media server that redirects to
+https would turn a POST into a GET and hand the API key to another address.
+"""
+
+from __future__ import annotations
+
+import socket
+import threading
+from collections import deque
+from typing import Any
+
+import requests
+from requests.adapters import HTTPAdapter
+
+MAX_BYTES = 2_000_000
+CHUNK_BYTES = 16_384
+
+
+class TooLarge(requests.RequestException):
+    """The answer is larger than the caller accepts."""
+
+
+class _Adapter(HTTPAdapter):
+    """Reads every answer up to a size limit and remembers its connections, so that they can be cut off."""
+
+    max_bytes = MAX_BYTES
+
+    def __init__(self) -> None:
+        self.connections: deque[Any] = deque(maxlen=16)
+        super().__init__(pool_connections=4, pool_maxsize=2)
+
+    def get_connection_with_tls_context(self, *args, **kwargs):
+        pool = super().get_connection_with_tls_context(*args, **kwargs)
+        if "ConnectionCls" not in vars(pool):
+            connections = self.connections
+
+            class Connection(pool.ConnectionCls):
+                def connect(self) -> None:
+                    connections.append(self)
+                    super().connect()
+                    if getattr(threading.current_thread(), "abandoned", False):
+                        self.close()
+                        raise TimeoutError("connected too late")
+
+            pool.ConnectionCls = Connection
+        return pool
+
+    def send(self, request, **kwargs) -> requests.Response:
+        kwargs["stream"] = True
+        response = super().send(request, **kwargs)
+        body = bytearray()
+        try:
+            for chunk in response.iter_content(CHUNK_BYTES):
+                body += chunk
+                if len(body) > self.max_bytes:
+                    raise TooLarge(f"answer larger than {self.max_bytes} bytes", response=response)
+        except BaseException:
+            response.close()
+            raise
+        response._content = bytes(body)  # what `content`, `text` and `json()` read from
+        return response
+
+
+class Session(requests.Session):
+    """Keeps connections open between requests. For one request at a time."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.adapter = _Adapter()
+        self.mount("https://", self.adapter)
+        self.mount("http://", self.adapter)
+
+    def cut(self) -> None:
+        """End whatever another thread is still waiting for on this session."""
+        for connection in list(self.adapter.connections):
+            try:
+                # Closing would not wake a waiting read. The plain socket method, because
+                # SSLSocket.shutdown() discards the TLS state the other thread is using.
+                socket.socket.shutdown(connection.sock, socket.SHUT_RDWR)
+            except (AttributeError, OSError, TypeError, ValueError):
+                pass
+
+
+class _Worker(threading.Thread):
+    def __init__(self, call) -> None:
+        super().__init__(name="twitcharr-request", daemon=True)
+        self.call = call
+        self.abandoned = False
+        self.response: requests.Response | None = None
+        self.error: BaseException | None = None
+
+    def run(self) -> None:
+        try:
+            self.response = self.call()
+        except BaseException as exc:  # noqa: BLE001 - raised again in the thread that asked
+            self.error = exc
+
+
+def request(
+    method: str,
+    url: str,
+    *,
+    seconds: float,
+    max_bytes: int = MAX_BYTES,
+    session: requests.Session | None = None,
+    allow_redirects: bool = False,
+    **kwargs,
+) -> requests.Response:
+    """The complete answer within `seconds`, or a `requests.RequestException`.
+
+    Takes the arguments of `requests.request` except `timeout` and `stream`.
+    """
+    http = session if session is not None else Session()
+    adapter = getattr(http, "adapter", None)
+    if adapter is not None:
+        adapter.max_bytes = max_bytes
+    # Well below the whole: a name with an unreachable first address (IPv6 without a route) must
+    # leave time for the next one.
+    timeout = (min(max(seconds / 3, 1.5), 4.0), seconds)
+    # A thread, because nothing else can interrupt a name lookup.
+    worker = _Worker(lambda: http.request(method, url, timeout=timeout, allow_redirects=allow_redirects, **kwargs))
+    worker.start()
+    worker.join(max(0.0, seconds))
+    if worker.is_alive():
+        worker.abandoned = True
+        if adapter is not None:
+            http.cut()
+        raise requests.Timeout(f"no complete answer within {seconds:g} s")
+    if session is None:
+        http.close()
+    if worker.error is not None:
+        raise worker.error
+    return worker.response
+
+
+def reason(exc: BaseException) -> str:
+    """Why a request failed, in a few words. Exception texts carry the full address, with keys and passwords."""
+    if isinstance(exc, TooLarge):
+        return "answer too large"
+    if isinstance(exc, requests.exceptions.SSLError):
+        return "TLS certificate not accepted"
+    if isinstance(exc, requests.Timeout):
+        return "no answer in time"
+    if isinstance(exc, requests.exceptions.ProxyError):
+        return "proxy did not connect"
+    if isinstance(exc, requests.ConnectionError):
+        text = str(exc)
+        if "NameResolution" in text or "getaddrinfo" in text or "Name or service not known" in text:
+            return "host name not found"
+        return "connection refused" if "refused" in text else "connection failed"
+    if isinstance(exc, (requests.exceptions.InvalidURL, requests.exceptions.MissingSchema,
+                        requests.exceptions.InvalidSchema)):
+        return "not a valid address"
+    if isinstance(exc, ValueError):
+        return "unreadable answer"
+    return type(exc).__name__
