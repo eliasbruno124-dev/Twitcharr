@@ -10,25 +10,68 @@ Combines:
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import json
 import logging
 import os
+import re
 import sys
+import tempfile
 import threading
 import time
-from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from collections.abc import Callable, Iterator
+from typing import Any, NamedTuple
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
+
+
+def _forget_old_submodules() -> None:
+    """Make every other Twitcharr module load fresh together with this one.
+
+    Celery forks its worker processes. A child has the parent's modules but a
+    new plugin manager that knows nothing about them: after an update it
+    reloads plugin.py only and would run it with helper modules of the
+    previous version. Only under the package name Dispatcharr's loader uses.
+    """
+    package = __package__ or ""
+    if not package.startswith("_dispatcharr_plugin_"):
+        return
+    parent = sys.modules.get(package)
+    for name in [n for n in sys.modules if n.startswith(f"{package}.") and n != __name__]:
+        del sys.modules[name]
+        # "from . import epg" looks at the package object first.
+        with contextlib.suppress(AttributeError):
+            delattr(parent, name.rpartition(".")[2])
+
+
+def _use_dispatcharr_log_level() -> None:
+    """Dispatcharr's workers leave the root logger at WARNING; its level belongs on our loggers."""
+    try:
+        from django.conf import settings as django_settings
+
+        logging.getLogger(__package__ or __name__).setLevel(getattr(django_settings, "LOG_LEVEL", None) or "INFO")
+    except Exception:
+        logger.debug("Could not read Dispatcharr's log level", exc_info=True)
+
+
+_forget_old_submodules()
+_use_dispatcharr_log_level()
 
 
 # ---------------------------------------------------------------------------
 # Manifest / defaults
 # ---------------------------------------------------------------------------
 
-PLUGIN_KEY = "twitcharr"
+def _plugin_key() -> str:
+    """Dispatcharr stores a plugin's settings under its folder name, written like this."""
+    folder = os.path.basename(os.path.dirname(os.path.abspath(__file__)))
+    return folder.replace(" ", "_").lower() or "twitcharr"
+
+
+PLUGIN_KEY = _plugin_key()
 GITHUB_REPO = "eliasbruno124-dev/Twitcharr"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 GITHUB_RAW_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main"
@@ -62,7 +105,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "channel_name_suffix": "",
     "channel_name_overrides": "",
     "starting_channel_number": 9000,
-    "data_dir": "/app/data/plugins/twitcharr",
+    "data_dir": "",  # empty: _stable_data_dir()
     "include_offline": True,
     "offline_programmes": True,
     "show_schedule": True,
@@ -73,6 +116,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "channel_logo_mode": "profile",
     "programme_artwork": "category",
     "adblock": True,
+    "http_proxies": "",
     "max_quality": "auto",
     "connection_bandwidth_mbps": 0,
     "media_server_url": "",
@@ -86,10 +130,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 MEDIA_SERVER_REFRESH_MAX_AGE_SECONDS = 20 * 60 * 60
 MEDIA_SERVER_REFRESH_MIN_SPACING_SECONDS = 60
 MEDIA_SERVER_REFRESH_RETRY_SECONDS = 5 * 60
+# A guide refresh takes the media server seconds to minutes. One that is still
+# running after this long, or whose fate stays unknown, is given up and repeated.
+MEDIA_SERVER_RUN_MAX_SECONDS = 30 * 60
+MEDIA_SERVER_RUN_UNKNOWN_SECONDS = 5 * 60
 # Without a visible change, Dispatcharr's guide rows (viewer count, self-heal)
 # are rewritten at most this often; Twitch itself is checked every tick.
 FULL_SYNC_SECONDS = 10 * 60
-OFFLINE_CONFIRM_SECONDS = 25
+# Dispatcharr re-reads the guide of a new channel in the background and can
+# clear or replace its programmes while doing so. Watch for that this long.
+HEAL_SECONDS = 2 * 60
 
 
 def _load_manifest() -> dict:
@@ -300,8 +350,10 @@ def _proxy_servers(settings: dict) -> str:
     return ",".join(_base_proxies(settings)) if _proxies_enabled(settings) else ""
 
 
-PROXY_RANK_INTERVAL_SECONDS = 10 * 60
+PROXY_RANK_INTERVAL_SECONDS = 60 * 60
 MAX_RANKED_PROXIES = 6
+MAX_HTTP_PROXIES = 5
+_HTTP_PROXY_ADDRESS = re.compile(r"(?:[A-Za-z0-9._-]{1,253}|\[[0-9A-Fa-f:.]{2,45}\]):(\d{1,5})")
 
 
 def _proxy_list(csv: str) -> list[str]:
@@ -312,9 +364,45 @@ def _is_http_proxy(url: str) -> bool:
     return url.lower().startswith("httpproxy://")
 
 
+def _redact_proxy(url: str) -> str:
+    """The proxy address without user name and password, for logs, messages and the state file."""
+    scheme, separator, address = url.partition("://")
+    if not separator:
+        scheme, address = "", url
+    return f"{scheme}{separator}{address.rsplit('@', 1)[-1]}"
+
+
+def _http_proxies(settings: dict) -> tuple[list[str], list[str]]:
+    """The user's own HTTP proxies, ready for use, and a warning per unusable entry.
+
+    A warning names the entry by its position only: it may hold a password.
+    """
+    proxies: list[str] = []
+    warnings: list[str] = []
+    entries = [entry for entry in re.split(r"[,\s]+", _text_setting(settings, "http_proxies")) if entry]
+    for position, entry in enumerate(entries, start=1):
+        scheme, separator, rest = entry.partition("://")
+        if not separator:
+            scheme, rest = "http", entry
+        credentials, at, address = rest.rstrip("/").rpartition("@")
+        match = _HTTP_PROXY_ADDRESS.fullmatch(address)
+        if scheme.lower() != "http" or not match or not 0 < int(match.group(1)) <= 65535:
+            warnings.append(f"HTTP proxy {position} is ignored: write it as http://user:password@host:port.")
+            continue
+        user, colon, password = credentials.partition(":")
+        login = "".join((quote(unquote(user), safe=""), colon, quote(unquote(password), safe=""), at))
+        proxy = f"http://{login}{address}"
+        if proxy not in proxies:
+            proxies.append(proxy)
+    if len(proxies) > MAX_HTTP_PROXIES:
+        warnings.append(f"Only the first {MAX_HTTP_PROXIES} HTTP proxies are used.")
+    return proxies[:MAX_HTTP_PROXIES], warnings
+
+
 def _proxy_rank_key(settings: dict) -> str:
     # The measured order belongs to these inputs; changing them invalidates it.
-    return "auto|" + ",".join(_base_proxies(settings))
+    # Hashed, because a proxy saved by an earlier version may hold a password.
+    return hashlib.sha256(",".join(_base_proxies(settings)).encode("utf-8")).hexdigest()[:16]
 
 
 def _effective_proxy_servers(settings: dict) -> str:
@@ -333,19 +421,17 @@ def _effective_proxy_servers(settings: dict) -> str:
     ranked = state.get("proxy_order")
     if state.get("proxy_rank_key") != _proxy_rank_key(settings) or not isinstance(ranked, list) or not ranked:
         return fallback
-    return ",".join(str(url) for url in ranked)
+    # The state file holds the order without credentials.
+    full = {_redact_proxy(url): url for url in _base_proxies(settings)}
+    return ",".join(full.get(str(url), str(url)) for url in ranked)
 
 
 def _proxy_rank_due(settings: dict, state: dict, now: float) -> bool:
     if not _proxies_enabled(settings):
         return False
     if state.get("proxy_rank_key") != _proxy_rank_key(settings):
-        return True
-    try:
-        last = float(state.get("last_proxy_rank") or 0)
-    except (TypeError, ValueError):
-        last = 0.0
-    return now - last >= PROXY_RANK_INTERVAL_SECONDS
+        return _due(state.get("last_proxy_rank"), SCHEDULER_POLL_SECONDS * 2, now)
+    return _due(state.get("last_proxy_rank"), PROXY_RANK_INTERVAL_SECONDS, now)
 
 
 def _proxy_order(base: list[str], results: list[dict]) -> list[str]:
@@ -392,35 +478,55 @@ def _rank_proxies(settings: dict, live_logins: list[str]) -> dict:
     Without a live channel, or when no proxy works (network trouble), the
     order stays as it is.
     """
-    from . import diagnostics, streamlink_setup, ttvlol
+    from . import diagnostics
 
     if not live_logins:
         return {"status": "skipped", "reason": "no live channel to probe"}
+    with _schedule_state(settings) as state:
+        state["last_proxy_rank"] = int(time.time())  # also after an error: no attempt on every tick
     base = _base_proxies(settings)
     candidates = _candidate_proxies(settings)
     before = _effective_proxy_servers(settings)
     results = diagnostics.rank_playlist_proxies(",".join(candidates), live_logins[0], timeout=5.0)
     for r in results:
         r["source"] = "built-in" if r["url"] in base else "ttv.lol list"
-    state = _load_schedule_state(settings)
-    state.update({"last_proxy_rank": int(time.time()), "last_proxy_rank_result": results})
-    if any(r.get("status") == "ok" for r in results):
-        state["proxy_order"] = _proxy_order(base, results)
-        state["proxy_rank_key"] = _proxy_rank_key(settings)
-    _save_schedule_state(settings, state)
+    with _schedule_state(settings) as state:
+        state["last_proxy_rank_result"] = [_public_proxy_result(r) for r in results]
+        if any(r.get("status") == "ok" for r in results):
+            state["proxy_order"] = [_redact_proxy(url) for url in _proxy_order(base, results)]
+            state["proxy_rank_key"] = _proxy_rank_key(settings)
     after = _effective_proxy_servers(settings)
+    order = [_redact_proxy(url) for url in _proxy_list(after)]
     if after != before:
-        data_dir = _data_dir(settings)
-        streamlink_setup._write_streamlink_config(
-            data_dir=data_dir,
-            plugin_dirs=ttvlol.plugin_dir(data_dir),
-            proxy_servers=after,
-            low_latency=False,
-            fast_startup=False,
-            player_type=_player_type(settings),
-        )
-        logger.info("Twitcharr ttv.lol proxy order: %s", after)
-    return {"status": "ok", "order": _proxy_list(after), "changed": after != before}
+        _write_player_files(settings)
+        logger.info("Twitcharr ttv.lol proxy order: %s", ", ".join(order))
+    return {"status": "ok", "order": order, "changed": after != before}
+
+
+def _public_proxy_result(result: dict) -> dict:
+    """A probe result without credentials; error texts can repeat the whole address."""
+    url = _redact_proxy(result["url"])
+    public = {**result, "url": url}
+    if url != result["url"]:
+        public.pop("message", None)
+    return public
+
+
+def _write_player_files(settings: dict) -> None:
+    """Update the files every stream start reads: Streamlink options and player settings."""
+    from . import streamlink_setup
+
+    data_dir = _data_dir(settings)
+    streamlink_setup._write_streamlink_config(
+        data_dir=data_dir,
+        proxy_servers=_effective_proxy_servers(settings),
+        low_latency=False,
+        fast_startup=False,
+        player_type=_player_type(settings),
+    )
+    streamlink_setup.write_player_settings(
+        data_dir, adblock=_adblock(settings), http_proxies=_http_proxies(settings)[0] if _adblock(settings) else []
+    )
 
 
 def _offline_icon_url(settings: dict, *, cache_bust: int | None = None) -> str:
@@ -444,29 +550,36 @@ def _offline_program_icon_url(settings: dict, *, cache_bust: int | None = None) 
 # ---------------------------------------------------------------------------
 
 
-def _stored_settings() -> dict:
-    try:
-        from apps.plugins.models import PluginConfig
-
-        cfg = PluginConfig.objects.filter(key=PLUGIN_KEY).first()
-        return dict(cfg.settings) if cfg and isinstance(cfg.settings, dict) else {}
-    except Exception:
-        return {}
-
-
 def _load_settings() -> dict:
     try:
         from apps.plugins.models import PluginConfig
 
         cfg = PluginConfig.objects.filter(key=PLUGIN_KEY).first()
-        if cfg and isinstance(cfg.settings, dict):
-            if _legacy_adblock_off(cfg.settings) or _legacy_max_quality(cfg.settings):
-                if _migrate_legacy_settings():
-                    cfg.refresh_from_db()
-            return _merge_defaults(cfg.settings)
+        if cfg:
+            return _settings_of(cfg)
     except Exception:
         logger.exception("Failed to load plugin settings from DB")
     return _merge_defaults({})
+
+
+def _settings_of(cfg) -> dict:
+    stored = cfg.settings if isinstance(cfg.settings, dict) else {}
+    if (_legacy_adblock_off(stored) or _legacy_max_quality(stored)) and _migrate_legacy_settings():
+        cfg.refresh_from_db()
+        stored = cfg.settings
+    return _merge_defaults(stored)
+
+
+def _enabled_config() -> tuple[int, dict] | None:
+    """(row id, settings) for the scheduler; None while the plugin is disabled or once it is deleted.
+
+    Database errors are raised: default settings would look like an emptied
+    channel list.
+    """
+    from apps.plugins.models import PluginConfig
+
+    cfg = PluginConfig.objects.filter(key=PLUGIN_KEY, enabled=True).first()
+    return (cfg.id, _settings_of(cfg)) if cfg else None
 
 
 def _save_setting(key: str, value: Any) -> None:
@@ -484,31 +597,96 @@ def _save_setting(key: str, value: Any) -> None:
         cfg.save(update_fields=["settings", "updated_at"])
 
 
+# Up to 1.4.5. In Dispatcharr's all-in-one image this folder is on no volume:
+# it was lost with every container update, and separate containers did not share it.
+LEGACY_DATA_DIR = "/app/data/plugins/twitcharr"
+_LEGACY_FILES = (
+    "ttvlol-proxies.txt", "proxy_state.json", "auto_quality.json", "schedule_cache.json", "twitch.xmltv",
+    "streamlink_plugins/twitch.py", "streamlink_plugins/.state.json",
+)
+_stable_dir_ready = ""
+
+
 def _data_dir(settings: dict) -> str:
     raw = (settings.get("data_dir") or "").strip()
-    if raw:
-        return raw
-    return DEFAULT_SETTINGS["data_dir"]
+    if raw and os.path.normpath(raw) != LEGACY_DATA_DIR:
+        return raw  # chosen by the user
+    return _stable_data_dir()
+
+
+def _stable_data_dir() -> str:
+    """`_data/<plugin>` next to the plugin folders: survives container and plugin updates.
+
+    The same folder as context["data_dir"] on Dispatcharr >= 0.34. Built here
+    because the scheduler gets no context and older versions pass none.
+    """
+    global _stable_dir_ready
+    plugin_dir = os.path.dirname(os.path.abspath(__file__))
+    target = os.path.join(os.path.dirname(plugin_dir), "_data", PLUGIN_KEY)
+    if _stable_dir_ready == target and os.path.isdir(target):
+        return target
+    if not os.path.isdir(target):
+        os.makedirs(target, exist_ok=True)
+        _give_to_plugin_owner(target)
+    fd = _open_lock_file(os.path.join(target, ".move.lock"))
+    try:
+        with contextlib.suppress(OSError):  # some network file systems have no locks
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        if os.path.isdir(LEGACY_DATA_DIR) and not os.path.exists(os.path.join(target, STATE_FILENAME)):
+            _copy_legacy_data(LEGACY_DATA_DIR, target)
+    except OSError:
+        logger.warning("Twitcharr could not take over its data from %s", LEGACY_DATA_DIR, exc_info=True)
+    finally:
+        os.close(fd)
+    _stable_dir_ready = target
+    return target
+
+
+def _give_to_plugin_owner(folder: str) -> None:
+    """With separate containers Celery runs as root, but the streams, which also write here, do not."""
+    if os.geteuid() != 0:
+        return
+    try:
+        owner = os.stat(os.path.dirname(os.path.abspath(__file__)))
+        for path in (folder, os.path.dirname(folder)):
+            if os.stat(path).st_uid == 0:
+                os.chown(path, owner.st_uid, owner.st_gid)
+    except OSError:
+        logger.debug("Could not change the owner of %s", folder, exc_info=True)
+
+
+def _copy_legacy_data(source: str, target: str) -> None:
+    """Copy, never move: streams that are playing still read the old folder."""
+    import shutil
+
+    from .files import read_json, write_text
+
+    for name in _LEGACY_FILES:
+        old, new = os.path.join(source, name), os.path.join(target, name)
+        if os.path.isfile(old):
+            os.makedirs(os.path.dirname(new), exist_ok=True)
+            partial = f"{new}.{os.getpid()}.tmp"
+            shutil.copyfile(old, partial)
+            os.chmod(partial, 0o644)
+            os.replace(partial, new)
+    state = read_json(os.path.join(source, STATE_FILENAME))
+    for key in (
+        # The next check writes the new paths into StreamProfile, config and EPG source.
+        "last_synced_fingerprint", "last_live_check", "last_epg_refresh",
+        # May hold credentials of a proxy; measured again within a minute.
+        "proxy_order", "proxy_rank_key", "last_proxy_rank", "last_proxy_rank_result",
+        # Replaced by lineup.json.
+        "offline_pending", "offline_pending_since", "last_live_logins",
+    ):
+        state.pop(key, None)
+    write_text(os.path.join(target, STATE_FILENAME), json.dumps(state))  # last: marks the copy as complete
+    logger.info("Twitcharr copied its data from %s to %s", source, target)
 
 
 def _twitch_client(_settings: dict):
     from .twitch_api import TwitchClient
 
     return TwitchClient()
-
-
-def _resolve_logins(settings: dict, client) -> tuple[list[str], dict[str, list[str]]]:
-    """Parse the channels textarea and expand discovery tokens to logins.
-
-    Returns (logins, profiles_by_login) where the mapping carries channel
-    profiles requested via `name(profile1, profile2)` suffixes.
-    """
-    from . import twitch_api as tw
-
-    items = tw.parse_login_list(settings.get("channels") or "")
-    if not items:
-        return [], {}
-    return tw.resolve_logins(client, items)
 
 
 def _profile_names(settings: dict) -> list[str]:
@@ -602,17 +780,16 @@ def _record_bandwidth(settings: dict, result, *, trigger: str) -> dict:
     running = bandwidth.running_streams(data_dir)
     running_mbps = bandwidth.running_streams_mbps(running)
     capacity = round(result.mbps + running_mbps, 2)
-    state = _load_schedule_state(settings)
-    state.update({
-        "last_bandwidth_mbps": capacity,
-        "last_bandwidth_free_mbps": round(result.mbps, 2),
-        "last_bandwidth_running_streams": len(running),
-        "last_bandwidth_running_mbps": round(running_mbps, 2),
-        "last_bandwidth_at": int(time.time()),
-        "last_bandwidth_source": result.source,
-        "last_bandwidth_trigger": trigger,
-    })
-    _save_schedule_state(settings, state)
+    with _schedule_state(settings) as state:
+        state.update({
+            "last_bandwidth_mbps": capacity,
+            "last_bandwidth_free_mbps": round(result.mbps, 2),
+            "last_bandwidth_running_streams": len(running),
+            "last_bandwidth_running_mbps": round(running_mbps, 2),
+            "last_bandwidth_at": int(time.time()),
+            "last_bandwidth_source": result.source,
+            "last_bandwidth_trigger": trigger,
+        })
     if _max_quality(settings) == "auto":
         bandwidth.write_auto_quality(data_dir, capacity, safety_margin_pct=BANDWIDTH_SAFETY_MARGIN_PCT)
     return {"capacity_mbps": capacity, "free_mbps": round(result.mbps, 2),
@@ -620,32 +797,64 @@ def _record_bandwidth(settings: dict, result, *, trigger: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Internal action helpers (entry-aware, so we never call Twitch twice per cycle)
+# Asking Twitch and writing to Dispatcharr (shared by scheduler and actions)
 # ---------------------------------------------------------------------------
 
 
-def _gather_entries(settings: dict, *, client=None):
-    from . import epg
+class _Check(NamedTuple):
+    """One round of questions to Twitch, settled against what the lineup remembers."""
 
-    client = client or _twitch_client(settings)
-    logins, profiles_by_login = _resolve_logins(settings, client)
-    if not logins:
-        return client, [], []
-    # Cache-bust image URLs per refresh cycle so Emby/Jellyfin do not keep
-    # showing stale channel/category/offline artwork after guide refreshes.
+    lineup: Any  # lineup.Lineup
+    logins: list[str]
+    entries: list[dict]
+    memory: dict[str, dict]
+    failed_rules: list[str]
+    problems: list[str]  # entries of the channels field that can never find anything
+
+
+def _gather_entries(settings: dict, *, fresh_schedules: bool = False) -> _Check:
+    """Ask Twitch for the whole lineup and build the guide entries. Writes nothing.
+
+    `fresh_schedules` also downloads due stream schedules (actions); the
+    scheduler does that after its live check.
+    """
+    from . import epg, lineup
+    from . import twitch_api as tw
+
+    problems: list[str] = []
+    items = tw.parse_login_list(settings.get("channels") or "", problems)
+    client = _twitch_client(settings)
+    logins, profiles_by_login = tw.resolve_logins(client, items) if items else ([], {})
+    rules = [tw.rule_key(item) for item in items if item["type"] != "login"]
+    problems += [f"Twitch has no category for {rule}." for rule in sorted(client.missing_rules)]
+    now = time.time()
+    memory = lineup.load(_data_dir(settings))
+    if memory is None:
+        memory = lineup.seed(_known_channels(), rules, now)
+    logins += lineup.kept_by_rules(
+        memory,
+        rules=rules,
+        found=client.rule_logins,
+        failed_rules=client.failed_rules,
+        named={item["value"] for item in items if item["type"] == "login"},
+        now=now,
+        in_use=lambda: _logins_in_use(settings),
+    )
+    settled = lineup.settle(memory, logins, client, now)
+
     # Changing image URLs make Emby/Jellyfin download every image again. Box
     # art and avatars have their own URL per image, so a daily value is enough
     # to pick up replaced images; the live preview frame changes constantly.
     epg.set_local_time_zone(_text_setting(settings, "time_zone"))
-    now = int(time.time())
-    cache_bust = now if _programme_artwork(settings) == "live" else now - now % 86400
+    live_artwork = _programme_artwork(settings) == "live"
+    cache_bust = int(now) if live_artwork else int(now) - int(now) % 86400
     entries = epg.build_entries(
-        client,
+        settled,
         logins,
         include_offline=_bool_setting(settings, "include_offline", True),
         offline_icon_url=_offline_icon_url(settings, cache_bust=cache_bust),
         offline_program_icon_url=_offline_program_icon_url(settings, cache_bust=cache_bust),
-        use_live_thumbnails=_programme_artwork(settings) == "live",
+        use_live_thumbnails=live_artwork,
         cache_bust=cache_bust,
         profiles_by_login=profiles_by_login,
         channel_name_prefix=_raw_text_setting(settings, "channel_name_prefix"),
@@ -660,13 +869,64 @@ def _gather_entries(settings: dict, *, client=None):
         channel_logo_mode=_text_setting(
             settings, "channel_logo_mode", DEFAULT_SETTINGS["channel_logo_mode"], fallback_on_empty=True
         ),
-        schedules=_load_schedules(settings, client, logins),
+        schedules=_load_schedules(settings, settled, fresh=fresh_schedules),
         upcoming_lead_minutes=_upcoming_lead_minutes(settings),
         upcoming_program_icon_url=_upcoming_program_icon_url(),
         offline_programmes=_bool_setting(settings, "offline_programmes", True),
         record_logins=_record_logins(settings, logins),
+        always_shown=settled.always_shown,
     )
-    return client, logins, entries
+    lineup.remember_shown(memory, {e["login"] for e in entries} | settled.untouched)
+    return _Check(settled, logins, entries, memory, sorted(client.failed_rules), problems)
+
+
+def _known_channels() -> dict[str, tuple[int, float | None]]:
+    """login -> (id, number) of the channels Twitcharr has in Dispatcharr."""
+    from . import epg, streamlink_setup
+
+    return {
+        tvg_id[len(epg.TVG_ID_PREFIX):]: (channel_id, number)
+        for channel_id, tvg_id, number in streamlink_setup.managed_channels()
+        .order_by("-id")
+        .values_list("id", "tvg_id", "channel_number")
+    }
+
+
+def _logins_in_use(settings: dict) -> set[str] | None:
+    """Channels that play or are being recorded; None if Dispatcharr could not be asked."""
+    playing = _playing_logins()
+    if playing is None:
+        return None
+    return playing | set(_load_schedule_state(settings).get("recordings") or {})
+
+
+def _check_notes(check: _Check) -> dict[str, str]:
+    """What the user should know about this check, as sentences by topic."""
+    notes = {problem: problem for problem in check.problems}
+    if check.lineup.missing:
+        names = ", ".join(check.lineup.missing)
+        notes[f"missing {names}"] = f"Not found on Twitch: {names}."
+    if check.lineup.unanswered:
+        names = ", ".join(check.lineup.unanswered)
+        notes["unanswered"] = f"Twitch did not answer for {names}; they stay as they were."
+    if check.failed_rules:
+        names = ", ".join(check.failed_rules)
+        notes["rules"] = f"Twitch did not answer for {names}; the channels found before stay."
+    return notes
+
+
+def _report_once_a_day(settings: dict, notes: dict[str, str]) -> None:
+    """Log one message per topic and day instead of one on every scheduler tick."""
+    today = time.strftime("%Y-%m-%d")
+    reported = _load_schedule_state(settings).get("reported") or {}
+    new = [topic for topic in notes if reported.get(topic) != today]
+    if not new:
+        return
+    with _schedule_state(settings) as state:
+        kept = {topic: day for topic, day in (state.get("reported") or {}).items() if day == today}
+        state["reported"] = kept | dict.fromkeys(new, today)
+    for topic in new:
+        logger.warning("Twitcharr: %s", notes[topic])
 
 
 def _record_logins(settings: dict, logins: list[str]) -> set[str]:
@@ -680,74 +940,26 @@ def _record_logins(settings: dict, logins: list[str]) -> set[str]:
     return known if record_all else named & known
 
 
-def _recordings_wanted(settings: dict, state: dict, entries: list[dict], action: str) -> set[str]:
-    """Logins that should be recording after this live check.
-
-    Live now, plus channels that were recording and are not confirmed offline
-    yet: a short stream drop ("confirm-offline"), a partial Twitch answer, or a
-    channel Twitch did not answer for this time.
-    """
-    recording = set((state.get("recordings") or {}).keys())
-    configured = _record_logins(settings, [*(e["login"] for e in entries), *recording])
-    answered = {str(e.get("login") or "").lower() for e in entries}
-    wanted = {str(e["login"]).lower() for e in entries if e.get("live")} & configured
-    for login in recording & configured:
-        if login not in answered or action in {"confirm-offline", "lookup-incomplete"}:
-            wanted.add(login)
-    return wanted
-
-
-def _sync_recordings(settings: dict, entries: list[dict], action: str) -> None:
-    """Start and stop DVR recordings in Emby/Jellyfin (scheduler tick only)."""
-    state = _load_schedule_state(settings)
-    recordings = state.get("recordings") or {}
-    if not _media_server_configured(settings):
-        if recordings:
-            # Without URL/API key nothing can be stopped any more; forget them.
-            state.pop("recordings", None)
-            _save_schedule_state(settings, state)
-        return
-    wanted = _recordings_wanted(settings, state, entries, action)
-    if not wanted and not recordings:
-        return
-    from . import recorder
-
-    new_state, actions = recorder.sync_recordings(
-        base_url=_text_setting(settings, "media_server_url"),
-        api_key=_text_setting(settings, "media_server_api_key"),
-        entries=entries,
-        wanted=wanted,
-        recordings=recordings,
-        playing=_playing_logins() if recordings else None,
-    )
-    state = _load_schedule_state(settings)
-    state["recordings"] = new_state
-    if actions:
-        state["last_recording_actions"] = actions[-20:]
-        state["last_recording_at"] = int(time.time())
-    _save_schedule_state(settings, state)
-
-
 def _upcoming_lead_minutes(settings: dict) -> int:
     return _int_setting(
         settings, "upcoming_lead_minutes", DEFAULT_SETTINGS["upcoming_lead_minutes"], min_value=0, max_value=1440
     )
 
 
-def _load_schedules(settings: dict, client, logins: list[str]) -> dict:
-    """Twitch stream schedules of the offline channels (cached, anonymous)."""
+def _load_schedules(settings: dict, lineup, *, fresh: bool) -> dict:
+    """Twitch stream schedules of the lineup (cached, anonymous)."""
     if not _bool_setting(settings, "show_schedule", True):
         return {}
     try:
         from . import schedule
 
-        users = client.get_users(logins)
         # Live channels too: their guide continues with the plan after the
         # live programme.
-        channels = {login: users[login].id for login in logins if login in users and users[login].id}
+        channels = {login: user.id for login, user in lineup.users.items() if user.id}
         if not channels:
             return {}
-        return schedule.load_schedules(channels, _data_dir(settings))
+        load = schedule.load_schedules if fresh else schedule.cached_schedules
+        return load(channels, _data_dir(settings))
     except Exception:
         # The schedule is extra information: without it the guide falls
         # back to plain "Offline" programmes.
@@ -762,45 +974,35 @@ def _programme_artwork(settings: dict) -> str:
     return mode if mode in {"live", "category"} else DEFAULT_SETTINGS["programme_artwork"]
 
 
-def _write_epg(settings: dict, entries: list[dict], *, prune: bool = True) -> dict:
+def _write_epg(settings: dict, entries: list[dict], *, keep: set[str] | frozenset[str] = frozenset()) -> dict:
+    from datetime import datetime, timezone
+
     from . import epg
 
     data_dir = _data_dir(settings)
-    channels, programmes = epg.write_xmltv(entries, epg.xmltv_path(data_dir))
-    db_result = epg.upsert_db(entries, data_dir, prune=prune)
-    output_cache = epg.invalidate_dispatcharr_output_cache()
+    now = datetime.now(timezone.utc).replace(microsecond=0)  # the same programme times in file and database
+    channels, programmes = epg.write_xmltv(entries, epg.xmltv_path(data_dir), now=now)
+    db_result = epg.upsert_db(entries, data_dir, keep=keep, now=now)
     return {
         "status": "ok",
         "message": f"Wrote guide for {channels} channels and {programmes} programmes.",
-        "channels": channels,
-        "programmes": programmes,
         "xmltv_path": epg.xmltv_path(data_dir),
-        "output_cache": output_cache,
         **db_result,
     }
 
 
-def _lineup_epg_entries(settings: dict, entries: list[dict]) -> list[dict]:
-    """Return the exact guide rows that should exist for the current lineup."""
-    return list(entries)
+def _sync_channels_from_entries(
+    settings: dict,
+    entries: list[dict],
+    *,
+    keep: set[str] | frozenset[str] = frozenset(),
+    memory: dict[str, dict] | None = None,
+) -> dict:
+    from . import lineup, streamlink_setup
 
-
-def _write_lineup_guide(settings: dict, entries: list[dict], *, prune: bool = True) -> dict:
-    return _write_epg(settings, _lineup_epg_entries(settings, entries), prune=prune)
-
-
-def _lookup_complete(client) -> bool:
-    """False when Twitch did not answer for some logins in this cycle."""
-    failed = getattr(client, "lookup_failed", None)
-    if failed:
-        logger.warning("Twitch did not answer for %s; keeping their channels this cycle", ", ".join(sorted(failed)))
-    return not failed
-
-
-def _sync_channels_from_entries(settings: dict, entries: list[dict], *, prune: bool = True) -> dict:
-    from . import streamlink_setup
-
-    return streamlink_setup.sync_channels(
+    memory = memory or {}
+    _write_player_files(settings)
+    result = streamlink_setup.sync_channels(
         entries,
         data_dir=_data_dir(settings),
         group_name=_text_setting(
@@ -821,11 +1023,76 @@ def _sync_channels_from_entries(settings: dict, entries: list[dict], *, prune: b
         low_latency=False,
         fast_startup=False,
         player_type=_player_type(settings),
-        offline_icon_url=_offline_icon_url(settings),
-        offline_program_icon_url=_offline_program_icon_url(settings),
         profile_names=_profile_names(settings),
-        prune=prune,
+        keep=keep,
+        numbers=lineup.numbers(memory),
+        channel_ids=lineup.channel_ids(memory),
     )
+    lineup.remember_channels(memory, result.pop("lineup_rows"))
+    return result
+
+
+def _write_lineup(settings: dict, check: _Check) -> dict:
+    """Bring Dispatcharr in line with a check: guide file and rows, channels, links between them."""
+    from . import epg, lineup
+
+    guide = _write_epg(settings, check.entries, keep=check.lineup.untouched)
+    result = _sync_channels_from_entries(
+        settings, check.entries, keep=check.lineup.untouched, memory=check.memory
+    )
+    lineup.save(_data_dir(settings), check.memory)
+    healed = _heal_guide(settings, check.entries)
+    guide["output_cache"] = epg.invalidate_dispatcharr_output_cache()
+    if not check.entries:
+        result["message"] = "Nothing live right now. Offline channels pruned."
+    return {
+        "status": "ok",
+        "channels_synced": len(result["channel_names"]),
+        "guide": guide,
+        **healed,
+        **result,
+    }
+
+
+def _heal_guide(settings: dict, entries: list[dict]) -> dict:
+    """Re-attach guide rows and programmes that Dispatcharr's own guide import displaced.
+
+    Creating a channel makes Dispatcharr's parse task wipe and re-read the
+    programmes for that tvg_id; if it loses that race the channel sits
+    without guide data until the next sync.
+    """
+    from . import epg
+
+    data_dir = _data_dir(settings)
+    return {
+        "epg_link": epg.link_channels_to_epg(entries, data_dir),
+        "programs_healed": epg.ensure_programs(entries, data_dir)["programs_healed"],
+    }
+
+
+def _remember_sync(settings: dict, check: _Check, result: dict) -> None:
+    """Record a finished sync for the scheduler, the media-server refresh and the settings page."""
+    now = int(time.time())
+    guide_fingerprint = _guide_semantic_fingerprint(check.entries)
+    with _schedule_state(settings) as state:
+        state.pop("last_epg_error", None)
+        state.pop("last_epg_skip_reason", None)
+        state.update({
+            "last_epg_refresh": now,
+            "last_epg_status": "ok",
+            "last_epg_pid": os.getpid(),
+            "last_epg_code": _CODE_ID,
+            "last_sync_result": result,
+            "last_epg_result": result.get("guide", {}),
+            "last_live_check": now,
+            "last_live_check_action": "sync",
+            "last_synced_fingerprint": _sync_fingerprint(settings, guide_fingerprint),
+            "guide_fingerprint": guide_fingerprint,
+        })
+        if result["channels_created"] or result["programs_healed"] or result["epg_link"]["linked_channels"]:
+            state["last_channels_created"] = now
+            # Also with an unchanged guide, for example for a channel that was deleted by hand.
+            state["media_refresh_owed"] = True
 
 
 # ---------------------------------------------------------------------------
@@ -842,6 +1109,7 @@ def _run_update_ttvlol(settings: dict, *, force: bool = False) -> dict:
 
     data_dir = _data_dir(settings)
     result = ttvlol.update_ttvlol(data_dir, force=force)
+    _write_player_files(settings)  # its options may only be used once it is there
     return {
         "status": "ok",
         "message": (
@@ -858,159 +1126,160 @@ def _run_update_ttvlol(settings: dict, *, force: bool = False) -> dict:
     }
 
 
-def _run_refresh_epg(settings: dict, *, prebuilt=None) -> dict:
-    """Refresh EPG, then trigger the configured Emby/Jellyfin server."""
+def _no_progress(_percent: int, _message: str) -> None:
+    """Stands in for context["report_progress"], which Dispatcharr < 0.34 does not pass."""
+
+
+def _why_nothing_to_sync(settings: dict, check: _Check | None) -> list[str]:
+    """Why there is no lineup to write; [] when there is one.
+
+    An empty field or a typo must not delete the channels that exist.
+    """
+    if check is None or not _settings_have_twitch_inputs(settings):
+        return ["No Twitch channels configured. Existing Twitcharr channels stay until you run Uninstall."]
+    if check.lineup.users:
+        return []
+    notes = list(_check_notes(check).values())
+    if check.logins:
+        return ["No matching Twitch channels found.", *notes]
+    return notes or ["The discovery rules find no channel right now. The lineup stays as it is."]
+
+
+def _finish_action(settings: dict, check: _Check, result: dict) -> dict:
+    """Start the media-server refresh and put everything the user should know into the message."""
+    refresh = _start_guide_refresh(settings) if _media_server_configured(settings) else {
+        "status": "skipped", "message": "No Emby/Jellyfin URL or API key configured",
+    }
+    notes = list(_check_notes(check).values())
+    status = refresh.get("status")
+    if status == "error":
+        notes.append(f"Emby/Jellyfin: {refresh.get('message') or 'the guide refresh could not be started'}")
+    elif status in {"started", "busy"}:
+        result["message"] += " Emby/Jellyfin is reading the new guide."
+    result.update({
+        "media_server_refresh": refresh,
+        "media_server_status": status,
+        "media_server_message": refresh.get("message", ""),
+    })
+    if result.get("unknown_profiles"):
+        result["status"] = "partial"
+    return _with_notes(result, notes)
+
+
+def _with_notes(result: dict, notes: list[str]) -> dict:
+    """Dispatcharr shows nothing but the message of a result, so everything has to be in there."""
+    if notes:
+        result["message"] = " ".join([str(result.get("message") or ""), *notes]).strip()
+        if result.get("status") == "ok":
+            result["status"] = "partial"
+    return result
+
+
+def _run_refresh_epg(settings: dict, progress: Callable[[int, str], None] = _no_progress) -> dict:
+    """Refresh the guide, then have the configured Emby/Jellyfin server read it."""
+    from . import epg, lineup
+
+    progress(10, "Asking Twitch")
+    check = _gather_entries(settings, fresh_schedules=True)
+    lineup.save(_data_dir(settings), check.memory)
+    nothing = _why_nothing_to_sync(settings, check)
+    if nothing:
+        return {"status": "error", "message": " ".join(nothing)}
+    progress(60, "Writing the guide")
+    result = _write_epg(settings, check.entries, keep=check.lineup.untouched)
+    result["output_cache"] = epg.invalidate_dispatcharr_output_cache()
+    with _schedule_state(settings) as state:
+        state["guide_fingerprint"] = _guide_semantic_fingerprint(check.entries)
+    result["message"] = f"Guide refreshed for {result['channels']} channels."
+    return _finish_action(settings, check, {
+        **result,
+        "channels_resolved": len(check.logins),
+        "channels_written": result["channels"],
+        "programmes_written": result["programmes"],
+    })
+
+
+def _run_sync_channels(settings: dict, progress: Callable[[int, str], None] = _no_progress) -> dict:
+    from . import lineup
+
+    progress(20, "Asking Twitch")
+    check = _gather_entries(settings, fresh_schedules=True)
+    lineup.save(_data_dir(settings), check.memory)
+    nothing = _why_nothing_to_sync(settings, check)
+    if nothing:
+        return {"status": "error", "message": " ".join(nothing)}
+    progress(60, f"Updating {len(check.entries)} channels and their guide")
+    result = _write_lineup(settings, check)
+    _remember_sync(settings, check, result)
+    progress(90, "Telling the media server")
+    return _finish_action(settings, check, result)
+
+
+def _update_ttvlol_for_action(settings: dict) -> dict:
+    """ttv.lol check as one step of a larger action: a GitHub problem must not stop the rest."""
     from . import ttvlol
 
-    if prebuilt is None:
-        client, logins, entries = _gather_entries(settings)
-    else:
-        client, logins, entries = prebuilt
-
-    if not logins:
-        return {"status": "error", "message": "No Twitch channels configured."}
-    if not entries and not getattr(client, "_users", {}):
-        return {"status": "error", "message": "No matching Twitch channels found."}
-
-    write_result = _write_lineup_guide(settings, entries, prune=_lookup_complete(client))
-
-    # Opportunistic ttv.lol freshness check (cheap when not due).
-    data_dir = _data_dir(settings)
-    if ttvlol.needs_check(data_dir, max_age_hours=24):
-        try:
-            ttvlol.update_ttvlol(data_dir, force=False)
-        except Exception:
-            logger.exception("Background ttv.lol check failed (non-fatal)")
-
-    refresh_status = _trigger_media_server(settings)
-    return {
-        "status": "ok",
-        **write_result,
-        "message": (
-            f"Guide refreshed for {write_result.get('channels', 0)} channels; "
-            f"media server refresh: {refresh_status.get('status')}."
-        ),
-        "channels_resolved": len(logins),
-        "channels_written": write_result.get("channels", 0),
-        "programmes_written": write_result.get("programmes", 0),
-        "media_server_status": refresh_status.get("status"),
-        "media_server_message": refresh_status.get("message", ""),
-        "media_server_refresh": refresh_status,
-    }
-
-
-def _run_sync_channels(
-    settings: dict,
-    *,
-    prebuilt=None,
-    warm_images: bool = True,
-    refresh_media_server: bool = True,
-    refresh_on_channel_change: bool = True,
-) -> dict:
-    from . import epg
-
-    if prebuilt is None:
-        client, logins, entries = _gather_entries(settings)
-    else:
-        client, logins, entries = prebuilt
-    if not logins:
-        return {"status": "error", "message": "No Twitch channels configured."}
-    if not entries and not getattr(client, "_users", {}):
-        return {"status": "error", "message": "No matching Twitch channels found."}
-    prune = _lookup_complete(client)
-    guide_result = _write_lineup_guide(settings, entries, prune=prune)
-    result = _sync_channels_from_entries(settings, entries, prune=prune)
-    initial_epg_link = epg.link_channels_to_epg(entries, _data_dir(settings))
-    # Channel creation makes Dispatcharr's parse task wipe and re-parse the
-    # programmes for that tvg_id; if it loses that race the channel sits
-    # without guide data until the next cycle. Heal those immediately.
-    initial_heal_result = epg.ensure_programs(entries, _data_dir(settings))
-    changed_channels = (
-        (result.get("channels_created") or 0) > 0
-        or (result.get("channels_updated") or 0) > 0
-    )
-    first_media_server_refresh: dict[str, Any] | None = None
-    should_refresh_media_server = refresh_media_server or (
-        changed_channels and refresh_on_channel_change
-    )
-    media_server_refresh = (
-        _trigger_media_server(
-            settings,
-            warm_images=warm_images and not changed_channels,
-        )
-        if should_refresh_media_server
-        else {
-            "status": "skipped",
-            "message": "Guide content is unchanged; media-server refresh coalesced.",
+    try:
+        return _run_update_ttvlol(settings, force=False)
+    except Exception as exc:
+        logger.warning("Twitcharr could not check for a new ttv.lol release: %s", exc)
+        usable = ttvlol.usable(_data_dir(settings))
+        return {
+            "status": "error",
+            "message": f"The ttv.lol check failed ({exc}); "
+                       + ("the installed version stays in use." if usable else "streams start without it for now."),
         }
-    )
-
-    # Dispatcharr may finish an asynchronous EPG parse after the channel was
-    # created. That parse can replace the fresh EPGData row or clear its
-    # programmes, leaving a newly added channel as "Not Assigned" even though
-    # the guide was written correctly. Re-link and heal once more after the
-    # blocking media-server refresh has given those parse tasks time to settle.
-    final_epg_link = epg.link_channels_to_epg(entries, _data_dir(settings))
-    final_heal_result = epg.ensure_programs(entries, _data_dir(settings))
-    if changed_channels and media_server_refresh.get("status") in {"ok", "partial"}:
-        # Channel saves can schedule a Dispatcharr programme re-parse that
-        # finishes after the first Emby/Jellyfin refresh. Re-read the guide
-        # only after the final link/heal pass so clients cannot retain the
-        # previous title or description for the current programme.
-        first_media_server_refresh = media_server_refresh
-        media_server_refresh = _trigger_media_server(
-            settings,
-            ensure_tuner=False,
-            warm_images=warm_images,
-        )
-    epg_link = {
-        "checked_channels": max(
-            initial_epg_link.get("checked_channels", 0),
-            final_epg_link.get("checked_channels", 0),
-        ),
-        "linked_channels": (
-            initial_epg_link.get("linked_channels", 0)
-            + final_epg_link.get("linked_channels", 0)
-        ),
-        "initial_linked_channels": initial_epg_link.get("linked_channels", 0),
-        "final_linked_channels": final_epg_link.get("linked_channels", 0),
-    }
-    programs_healed = (
-        initial_heal_result.get("programs_healed", 0)
-        + final_heal_result.get("programs_healed", 0)
-    )
-    if not entries:
-        result["message"] = "Nothing live right now. Offline channels pruned."
-    response = {
-        "status": "ok",
-        "channels_synced": len(result.get("channel_names") or []),
-        "guide": guide_result,
-        "epg_link": epg_link,
-        "programs_healed": programs_healed,
-        "media_server_refresh": media_server_refresh,
-        "media_server_status": media_server_refresh.get("status"),
-        **result,
-    }
-    if first_media_server_refresh:
-        response["media_server_first_refresh"] = first_media_server_refresh
-    return response
 
 
-def _run_setup(settings: dict) -> dict:
+def _run_setup(settings: dict, progress: Callable[[int, str], None] = _no_progress) -> dict:
     """Idempotent one-click setup. Order matters:
         1. ttv.lol so playback works
         2. EPG rows so channels get guide data immediately
         3. Channels / Streams so the lineup exists
         4. Media-server refresh after both channel and guide writes
     """
-    from . import streamlink_setup, ttvlol
+    from . import epg, streamlink_setup
 
     data_dir = _data_dir(settings)
     os.makedirs(data_dir, exist_ok=True)
+    progress(5, "Checking ttv.lol")
+    ttv_result = _update_ttvlol_for_action(settings)
+    info: dict[str, Any] = {
+        "data_dir": data_dir,
+        "ttvlol_release_tag": ttv_result.get("release_tag", ""),
+        "ttvlol_path": ttv_result.get("path", ""),
+        "schedule": _ensure_schedule_running(),
+    }
+    if _settings_have_twitch_inputs(settings):
+        result = _run_sync_channels(settings, progress)
+        if result["status"] == "error":
+            return {**info, **result}
+        result["message"] = f"Setup complete. {result['message']}"
+        result["next"] = "Channels, guide and auto-updater are active."
+    else:
+        _write_player_files(settings)
+        profile = _update_stream_profile(settings)
+        output_profile = streamlink_setup.get_or_create_media_server_output_profile()
+        result = {
+            "status": "ok",
+            "message": "Setup complete. Add Twitch channels or a discovery rule, then sync again.",
+            "stream_profile_id": profile.id,
+            **streamlink_setup.media_server_integration_info(output_profile.id),
+        }
+    if ttv_result["status"] == "error":
+        _with_notes(result, [ttv_result["message"]])
+    # "file" is the one field besides the message that Dispatcharr shows.
+    return {
+        **info, **result, "epg_source_id": epg.get_or_create_epg_source(data_dir).id,
+        "file": result["media_server_m3u_path"],
+    }
 
-    ttv_result = ttvlol.update_ttvlol(data_dir, force=False)
-    profile = streamlink_setup.get_or_create_stream_profile(
-        data_dir=data_dir,
+
+def _update_stream_profile(settings: dict):
+    from . import streamlink_setup
+
+    return streamlink_setup.get_or_create_stream_profile(
+        data_dir=_data_dir(settings),
         proxy_servers=_effective_proxy_servers(settings),
         quality=_resolve_stream_quality(settings),
         low_latency=False,
@@ -1018,70 +1287,28 @@ def _run_setup(settings: dict) -> dict:
         player_type=_player_type(settings),
         auto_mbps=_auto_quality_mbps(settings),
     )
-    output_profile = streamlink_setup.get_or_create_media_server_output_profile()
-
-    from . import epg
-
-    source = epg.get_or_create_epg_source(data_dir)
-
-    result: dict[str, Any] = {
-        "status": "ok",
-        "message": "Setup complete. Scheduler running.",
-        "data_dir": data_dir,
-        "ttvlol_release_tag": ttv_result.release_tag,
-        "ttvlol_path": ttv_result.target_path,
-        "stream_profile_id": profile.id,
-        **streamlink_setup.media_server_integration_info(output_profile.id),
-        "epg_source_id": source.id,
-        "schedule": _ensure_schedule_running(),
-    }
-
-    if _settings_have_twitch_inputs(settings):
-        prebuilt = _gather_entries(settings)
-        client, logins, entries = prebuilt
-        if not logins:
-            result["next"] = "Could not resolve any channels. Check the channel names or discovery tokens."
-            return result
-        result["sync"] = _run_sync_channels(settings, prebuilt=prebuilt)
-        result["epg"] = result["sync"].get("guide", {})
-        result["media_server_refresh"] = result["sync"].get("media_server_refresh", {})
-        result["message"] = "Setup complete. Channels, guide and media server refreshed."
-        result["next"] = "Channels, guide and auto-updater are active."
-    else:
-        result["next"] = "Add Twitch channels (or a discovery token), then sync again."
-    return result
 
 
-def _run_all(settings: dict) -> dict:
+def _run_all(settings: dict, progress: Callable[[int, str], None] = _no_progress) -> dict:
     """Manual full refresh: ttv.lol + channel sync + EPG. Twitch fetched once."""
-    out: dict[str, Any] = {"status": "ok", "steps": {}}
+    progress(5, "Checking ttv.lol")
+    steps: dict[str, dict] = {"ttvlol": _update_ttvlol_for_action(settings)}
     try:
-        out["steps"]["ttvlol"] = _run_update_ttvlol(settings, force=False)
+        sync_result = _run_sync_channels(settings, progress)
+        steps["sync_channels"] = sync_result
+        steps["refresh_epg"] = sync_result.get("guide", {})
+        steps["media_server"] = sync_result.get("media_server_refresh", {})
     except Exception as e:
-        logger.exception("ttv.lol update failed")
-        out["steps"]["ttvlol"] = {"status": "error", "message": str(e)}
-
-    prebuilt = None
-    try:
-        prebuilt = _gather_entries(settings)
-    except Exception as e:
-        logger.exception("Twitch fetch failed during run_all")
-        out["steps"]["twitch"] = {"status": "error", "message": str(e)}
-
-    if prebuilt is not None:
-        try:
-            sync_result = _run_sync_channels(settings, prebuilt=prebuilt)
-            out["steps"]["sync_channels"] = sync_result
-            out["steps"]["refresh_epg"] = sync_result.get("guide", {})
-            out["steps"]["media_server"] = sync_result.get("media_server_refresh", {})
-        except Exception as e:
-            logger.exception("sync_channels failed")
-            out["steps"]["sync_channels"] = {"status": "error", "message": str(e)}
-
-    has_error = any(s.get("status") == "error" for s in out["steps"].values())
-    out["status"] = "partial" if has_error else "ok"
-    out["message"] = "Full refresh done." if not has_error else "Full refresh finished with errors."
-    return out
+        logger.exception("Full refresh failed")
+        steps["sync_channels"] = {"status": "error", "message": str(e)}
+    sync_step = steps["sync_channels"]
+    out = {
+        "status": sync_step["status"],
+        "message": f"Full refresh done. {sync_step['message']}" if sync_step["status"] != "error"
+        else f"Full refresh failed: {sync_step['message']}",
+        "steps": steps,
+    }
+    return _with_notes(out, [steps["ttvlol"]["message"]] if steps["ttvlol"]["status"] == "error" else [])
 
 
 # ---------------------------------------------------------------------------
@@ -1089,46 +1316,112 @@ def _run_all(settings: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _trigger_media_server(
-    settings: dict,
-    *,
-    ensure_tuner: bool = True,
-    warm_images: bool = True,
-) -> dict:
+def _trigger_media_server(settings: dict, *, ensure_tuner: bool = True, warm_images: bool = True, **options) -> dict:
+    """Run a guide refresh and wait for its end (button and Uninstall)."""
     url = _text_setting(settings, "media_server_url")
     key = _text_setting(settings, "media_server_api_key")
     if not url or not key:
         return {"status": "skipped", "message": "No Emby/Jellyfin URL or API key configured"}
     try:
-        from . import media_server, streamlink_setup
+        from . import media_server
 
-        safe_m3u_path = ""
-        if ensure_tuner:
-            output_profile = streamlink_setup.get_or_create_media_server_output_profile()
-            safe_m3u_path = streamlink_setup.media_server_m3u_path(output_profile.id)
         return media_server.trigger_guide_refresh(
             base_url=url,
             api_key=key,
-            safe_m3u_path=safe_m3u_path,
+            safe_m3u_path=_media_server_m3u_path() if ensure_tuner else "",
             ensure_tuner=ensure_tuner,
             warm_images=warm_images,
+            **options,
         )
     except Exception as exc:
         logger.exception("Media-server guide refresh failed")
         return {"status": "error", "message": str(exc)}
 
 
+def _media_server_m3u_path() -> str:
+    """M3U address with the managed OutputProfile; "" before the first sync and after Uninstall."""
+    from core.models import OutputProfile
+
+    from . import streamlink_setup
+
+    profile_id = (
+        OutputProfile.objects.filter(name=streamlink_setup.OUTPUT_PROFILE_NAME).values_list("id", flat=True).first()
+    )
+    return streamlink_setup.media_server_m3u_path(profile_id) if profile_id else ""
+
+
+def _start_guide_refresh(settings: dict) -> dict:
+    """Tell the media server to read the guide now. Its end is checked on the following ticks."""
+    from . import media_server
+
+    try:
+        result = media_server.start_guide_refresh(
+            base_url=_text_setting(settings, "media_server_url"),
+            api_key=_text_setting(settings, "media_server_api_key"),
+            safe_m3u_path=_media_server_m3u_path(),
+        )
+    except Exception as exc:
+        logger.exception("Media-server guide refresh failed")
+        result = {"status": "error", "message": str(exc)}
+    now = int(time.time())
+    with _schedule_state(settings) as state:
+        state["last_media_server_refresh"] = {k: v for k, v in result.items() if k != "marker"}
+        if result.get("status") == "started":
+            state["media_run"] = {
+                "marker": result.get("marker"), "fingerprint": state.get("guide_fingerprint"), "started_at": now,
+            }
+            state.pop("media_refresh_owed", None)
+        elif result.get("status") == "busy":
+            # The server is still reading the guide from before this change:
+            # the change stays owed, and the next tick tries again.
+            state["media_refresh_owed"] = True
+        if result.get("status") != "busy":
+            state["last_media_server_attempt_at"] = now
+    return result
+
+
+def _follow_guide_refresh(settings: dict) -> str:
+    """Look at the guide refresh that was started: "" (none), "running", "done" or "failed"."""
+    from . import media_server
+
+    run = _load_schedule_state(settings).get("media_run")
+    if not run:
+        return ""
+    progress = media_server.check_guide_refresh(
+        base_url=_text_setting(settings, "media_server_url"),
+        api_key=_text_setting(settings, "media_server_api_key"),
+        marker=run.get("marker"),
+    )
+    now = time.time()
+    if progress in {"running", "unknown"}:
+        patience = MEDIA_SERVER_RUN_MAX_SECONDS if progress == "running" else MEDIA_SERVER_RUN_UNKNOWN_SECONDS
+        if not _due(run.get("started_at"), patience, now):
+            return "running"
+    with _schedule_state(settings) as state:
+        state.pop("media_run", None)
+        if progress == "done":
+            state["last_guide_semantic_fingerprint"] = run.get("fingerprint")
+            state["last_media_server_refresh_at"] = int(now)
+            state["last_media_server_refresh"] = {"status": "ok", "message": "The guide refresh has finished."}
+        else:
+            # Not remembered as transferred, so it is started again after the retry pause.
+            state["last_media_server_attempt_at"] = int(now)
+            state["last_media_server_refresh"] = {
+                "status": "error", "message": f"The guide refresh did not finish ({progress}).",
+            }
+    if progress == "done":
+        return "done"
+    _report_once_a_day(settings, {"guide": "The Emby/Jellyfin guide refresh did not finish; it is started again."})
+    return "failed"
+
+
 MEDIA_LOGO_RECHECK_SECONDS = 30 * 60
 
 
 def _current_channel_logos() -> dict[str, str]:
-    from apps.channels.models import Channel
+    from . import streamlink_setup
 
-    channels = (
-        Channel.objects.filter(streams__custom_properties__owner="twitcharr")
-        .select_related("logo")
-        .distinct()
-    )
+    channels = streamlink_setup.managed_channels().select_related("logo")
     return {c.name: c.logo.url for c in channels if c.logo_id and c.logo and c.logo.url}
 
 
@@ -1160,32 +1453,106 @@ def _sync_media_logos(settings: dict, *, force: bool = False) -> dict:
         return (isinstance(done, dict) and done.get("url") == logo) or pending.get(name) == logo
 
     unchanged = all(settled(name, logo) for name, logo in logos.items())
-    checked = float(state.get("media_logos_checked") or 0)
-    if not force and unchanged and (not pending or now - checked < MEDIA_LOGO_RECHECK_SECONDS):
+    recheck = _due(state.get("media_logos_checked"), MEDIA_LOGO_RECHECK_SECONDS, now)
+    if not force and unchanged and not (pending and recheck):
         return {"status": "unchanged", "message": "Channel logos are up to date"}
     result = media_server.sync_channel_logos(base_url=url, api_key=key, logos=logos, uploaded=previous)
-    state = _load_schedule_state(settings)
-    state["media_logos"] = result.pop("uploaded", previous)
-    state["media_logos_pending"] = {
-        name: logos[name] for name in (result.get("failed") or []) + (result.get("skipped") or []) if name in logos
-    }
-    if result.get("status") == "error" and not result.get("changed"):
-        # Media server unreachable or refusing: every channel waits for the next check.
-        state["media_logos_pending"] = dict(logos)
-    state["media_logos_checked"] = int(now)
-    state.pop("media_logos_retry_after", None)
-    _save_schedule_state(settings, state)
+    with _schedule_state(settings) as state:
+        state["media_logos"] = result.pop("uploaded", previous)
+        state["media_logos_pending"] = {
+            name: logos[name] for name in (result.get("failed") or []) + (result.get("skipped") or []) if name in logos
+        }
+        if result.get("status") == "error" and not result.get("changed"):
+            # Media server unreachable or refusing: every channel waits for the next check.
+            state["media_logos_pending"] = dict(logos)
+        state["media_logos_checked"] = int(now)
+        state.pop("media_logos_retry_after", None)
     return result
 
 
-def _run_refresh_media_server(settings: dict) -> dict:
+def _recordings_wanted(settings: dict, recordings: dict, check: _Check) -> set[str]:
+    """Logins that should be recording after this check.
+
+    Live channels. One that dropped seconds ago and is not confirmed offline
+    yet, or that Twitch gave no answer for, only keeps the recording it has.
+    """
+    recording = set(recordings)
+    configured = _record_logins(settings, [*(e["login"] for e in check.entries), *recording])
+    live = {str(e["login"]).lower() for e in check.entries if e.get("live")}
+    dropping, unanswered = set(check.lineup.dropping), set(check.lineup.untouched)
+    return ((live - dropping) | (recording & (dropping | unanswered))) & configured
+
+
+def _sync_recordings(settings: dict, check: _Check) -> None:
+    """Start and stop DVR recordings in Emby/Jellyfin."""
+    from . import recorder
+
+    recordings = _load_schedule_state(settings).get("recordings") or {}
+    wanted = _recordings_wanted(settings, recordings, check)
+    if not wanted and not recordings:
+        return
+    new_state, actions = recorder.sync_recordings(
+        base_url=_text_setting(settings, "media_server_url"),
+        api_key=_text_setting(settings, "media_server_api_key"),
+        entries=check.entries,
+        wanted=wanted,
+        recordings=recordings,
+        playing=_playing_logins() if recordings else None,
+    )
+    with _schedule_state(settings) as state:
+        state["recordings"] = new_state
+        if actions:
+            state["last_recording_actions"] = actions[-20:]
+            state["last_recording_at"] = int(time.time())
+
+
+def _release_recordings(settings: dict) -> list[str]:
+    """End the recordings Twitcharr started, when nobody will be left to end them later.
+
+    Returns the logins the media server could not end; those stay in the
+    state and are ended by the next check, if there is one.
+    """
+    recordings = _load_schedule_state(settings).get("recordings") or {}
+    if not recordings:
+        return []
+    left: dict = {}  # without URL or API key nothing can be ended any more: forget them
+    if _media_server_configured(settings):
+        from . import recorder
+
+        try:
+            left = recorder.release_recordings(
+                recordings,
+                base_url=_text_setting(settings, "media_server_url"),
+                api_key=_text_setting(settings, "media_server_api_key"),
+            )
+        except Exception:
+            logger.exception("Twitcharr could not end its recordings in the media server")
+            left = recordings
+    with _schedule_state(settings) as state:
+        if left:
+            state["recordings"] = left
+        else:
+            state.pop("recordings", None)
+    return sorted(left)
+
+
+def _run_refresh_media_server(settings: dict, progress: Callable[[int, str], None] = _no_progress) -> dict:
+    progress(10, "Emby/Jellyfin is reading the guide")
+    fingerprint = _load_schedule_state(settings).get("guide_fingerprint")
     trigger = _trigger_media_server(settings)
+    if trigger.get("status") in {"ok", "partial"} and trigger.get("guide_completed", True):
+        with _schedule_state(settings) as state:
+            state.pop("media_run", None)
+            state.pop("media_refresh_owed", None)
+            state["last_guide_semantic_fingerprint"] = fingerprint
+            state["last_media_server_refresh_at"] = int(time.time())
+    progress(80, "Updating channel logos")
     try:
         trigger["logos"] = _sync_media_logos(settings, force=True)
     except Exception as exc:
         logger.exception("Twitcharr could not update media-server channel logos")
         trigger["logos"] = {"status": "error", "message": type(exc).__name__}
-    return {
+    result = {
         "status": trigger.get("status", "ok"),
         "message": trigger.get("message", "Media server checked."),
         "media_server_status": trigger.get("status"),
@@ -1193,6 +1560,9 @@ def _run_refresh_media_server(settings: dict) -> dict:
         "task_name": trigger.get("task_name"),
         "trigger": trigger,
     }
+    if result["status"] in {"ok", "partial"} and trigger["logos"].get("status") == "error":
+        _with_notes(result, [f"Channel logos: {trigger['logos'].get('message')}."])
+    return result
 
 
 def _validate_settings(settings: dict) -> dict:
@@ -1232,7 +1602,7 @@ def _validate_settings(settings: dict) -> dict:
     media_key = _text_setting(settings, "media_server_api_key")
     if bool(media_url) != bool(media_key):
         warnings.append("Set both Emby/Jellyfin URL and API key, or leave both empty.")
-    if _text_setting(settings, "auto_record") and not (media_url and media_key):
+    elif _text_setting(settings, "auto_record") and not media_url:
         warnings.append("'Record automatically' needs the Emby/Jellyfin URL and API key.")
 
     indicator = _text_setting(settings, "live_indicator_mode", "xmltv", fallback_on_empty=True)
@@ -1252,6 +1622,8 @@ def _validate_settings(settings: dict) -> dict:
 
         if epg.resolve_time_zone(time_zone) is None:
             errors.append(f"Time zone '{time_zone}' is unknown. Use a name like Europe/Berlin, or leave it empty.")
+
+    warnings.extend(_http_proxies(settings)[1])
 
     logo_mode = _text_setting(settings, "channel_logo_mode", "profile", fallback_on_empty=True)
     if logo_mode not in {"profile", "category"}:
@@ -1289,26 +1661,34 @@ def _scheduler_is_running() -> bool:
 
 
 def _run_test_proxies(settings: dict) -> dict:
-    """Probe every ttv.lol proxy URL and report HTTP code + latency."""
+    """Probe every ttv.lol proxy URL and the user's own HTTP proxies."""
     from . import diagnostics
 
-    csv = ",".join(_candidate_proxies(settings))
-    results = diagnostics.test_proxies(csv, timeout=5.0)
+    if not _adblock(settings):
+        return {"status": "skipped", "message": "The ad blocker is turned off, no proxy is used.", "proxies": []}
+    results = diagnostics.test_proxies(",".join(_candidate_proxies(settings)), timeout=5.0)
     alive = sum(1 for r in results if r.get("status") == "ok")
-    total = len(results)
+    message = f"{alive}/{len(results)} ttv.lol proxies reachable."
+    own = diagnostics.test_http_proxies(_http_proxies(settings)[0]) if _http_proxies(settings)[0] else []
+    for r in own:
+        # "proxy" is host:port, never the credentials.
+        details = ", ".join(str(d) for d in (r.get("country"), f"{float(r.get('seconds') or 0):.1f} s") if d)
+        message += (
+            f" Own HTTP proxy {r.get('proxy')} works ({details})."
+            if r.get("ok")
+            else f" Own HTTP proxy {r.get('proxy')} failed: {r.get('message') or 'no answer'}."
+        )
+    own_failed = any(not r.get("ok") for r in own)
     return {
-        "status": "ok" if alive else ("error" if total else "skipped"),
-        "message": f"{alive}/{total} ttv.lol proxies reachable.",
-        "summary": f"{alive}/{total} proxies reachable",
+        "status": "error" if not alive and not any(r.get("ok") for r in own) else ("partial" if own_failed else "ok"),
+        "message": message,
+        "summary": f"{alive}/{len(results)} proxies reachable",
         "reachable": alive,
-        "total": total,
-        "proxies": results,
-        "active_order": _proxy_list(_effective_proxy_servers(settings)),
-        "next": (
-            "Twitcharr orders the proxies automatically and skips dead ones."
-            if total
-            else "The ad blocker is turned off."
-        ),
+        "total": len(results),
+        "proxies": [_public_proxy_result(r) for r in results],
+        "http_proxies": own,
+        "active_order": [_redact_proxy(url) for url in _proxy_list(_effective_proxy_servers(settings))],
+        "next": "Twitcharr orders the proxies automatically and skips dead ones.",
     }
 
 
@@ -1342,15 +1722,7 @@ def _run_measure_bandwidth(settings: dict) -> dict:
     try:
         from . import streamlink_setup
 
-        profile = streamlink_setup.get_or_create_stream_profile(
-            data_dir=_data_dir(settings),
-            proxy_servers=_effective_proxy_servers(settings),
-            quality=_resolve_stream_quality(settings),
-            low_latency=False,
-            fast_startup=False,
-            player_type=_player_type(settings),
-            auto_mbps=_auto_quality_mbps(settings),
-        )
+        profile = _update_stream_profile(settings)
         output_profile = streamlink_setup.get_or_create_media_server_output_profile()
         profile_update = {
             "stream_profile_updated": True,
@@ -1380,23 +1752,92 @@ def _run_measure_bandwidth(settings: dict) -> dict:
     }
 
 
-def _run_uninstall(settings: dict) -> dict:
-    from . import streamlink_setup
+def _outside_transaction(func: Callable[[], dict]) -> dict:
+    """Run `func` with its own database connection when the caller holds a transaction.
+
+    Dispatcharr >= 0.33 deletes a plugin inside transaction.atomic(). Stopping
+    a channel that is playing can close the connection, which would break that
+    transaction after the plugin files are already gone.
+    """
+    from django.db import connection, connections
+
+    if not connection.in_atomic_block:
+        return func()
+    outcome: dict = {}
+
+    def work() -> None:
+        try:
+            outcome["value"] = func()
+        except Exception as exc:
+            outcome["error"] = exc
+        finally:
+            connections.close_all()
+
+    thread = threading.Thread(target=work, name="TwitcharrUninstall", daemon=True)
+    thread.start()
+    thread.join(timeout=45)
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("value") or {"status": "error", "message": "The cleanup is still running in the background."}
+
+
+def _run_uninstall(settings: dict, *, deleted: bool = False) -> dict:
+    """Remove everything Twitcharr created in Dispatcharr and keep the scheduler from bringing it back.
+
+    `deleted`: Dispatcharr is removing the plugin itself and waits for this.
+    Must not touch the PluginConfig row then, Dispatcharr holds its lock.
+    """
+    from . import lineup, streamlink_setup
 
     _stop_scheduler()
-    uninstall_result = streamlink_setup.uninstall_managed_objects()
-    refresh = _trigger_media_server(settings, ensure_tuner=False, warm_images=False)
+    data_dir = _data_dir(settings)
+    # Every other Dispatcharr process has its own scheduler. Tell all of them
+    # to stay away until the next sync, then let a running check finish.
+    # All waits together have to stay below the 55 s Dispatcharr gives an action.
+    _set_paused(settings, True)
+    locks = [_wait_for_job_lock(settings, "epg_refresh", 25)]
+    try:
+        _set_paused(settings, True)  # a sync action that finished meanwhile may have lifted it
+        locks += [_wait_for_job_lock(settings, name, 5) for name in ("media_server", "upkeep")]
+        still_recording = _release_recordings(settings)
+        uninstall_result = streamlink_setup.uninstall_managed_objects(data_dir)
+        lineup.forget(data_dir)
+    finally:
+        for lock in locks:
+            _release_job_lock(lock)
+    refresh = _trigger_media_server(
+        settings, ensure_tuner=False, warm_images=False, wait_seconds=0 if deleted else 10
+    )
     return {
-        "status": "ok",
+        "status": "partial" if still_recording or refresh.get("status") == "error" else "ok",
         "message": (
-            "Uninstall complete. Managed objects were removed; "
-            f"media server refresh: {refresh.get('status', 'unknown')}."
+            f"Uninstall complete: {uninstall_result['channels_deleted']} channels, their guide and all other "
+            "managed objects were removed. Automatic updates are paused until the next sync."
+            + (f" Emby/Jellyfin: {refresh.get('message')}." if refresh.get("status") == "error" else "")
+            + (f" End these recordings there yourself: {', '.join(still_recording)}." if still_recording else "")
         ),
         **uninstall_result,
+        "still_recording": still_recording,
         "media_server_refresh": refresh,
         "media_server_status": refresh.get("status"),
         "media_server_message": refresh.get("message", ""),
     }
+
+
+def _plugin_was_deleted() -> bool:
+    """The files alone are also gone for a moment while Dispatcharr installs an update."""
+    from apps.plugins.models import PluginConfig
+
+    return not os.path.exists(__file__) and not PluginConfig.objects.filter(key=PLUGIN_KEY).exists()
+
+
+def _remove_unmanaged_data_dir() -> None:
+    """Dispatcharr >= 0.34 asks the user whether to keep the data folder; older versions leave it behind."""
+    import importlib.util
+    import shutil
+
+    if _stable_dir_ready and importlib.util.find_spec("apps.plugins.sandbox") is None:
+        shutil.rmtree(_stable_dir_ready, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1447,52 +1888,77 @@ def _stop_superseded_schedulers() -> int:
     return stopped
 
 
-def _is_web_server_process() -> bool:
-    """True inside Dispatcharr's uWSGI web workers or the Daphne ASGI server.
+def _is_celery_worker() -> bool:
+    """True in Dispatcharr's Celery workers, the only processes that run the scheduler.
 
-    Dispatcharr's uWSGI workers run gevent with monkey-patching: a plugin
-    background thread there becomes a greenlet on the very OS thread that
-    serves every HTTP request, so one blocking call in the scheduler can
-    freeze the whole web UI (see Dispatcharr's uwsgi.ini comments). The
-    Celery worker processes also load plugins (via worker_ready) and use
-    real threads, so background work runs there instead.
+    Not in the web server: Dispatcharr's uWSGI workers run gevent with
+    monkey-patching, a plugin background thread there becomes a greenlet on
+    the very OS thread that serves every HTTP request, so one blocking call
+    can freeze the whole web UI (see Dispatcharr's uwsgi.ini comments). Not in
+    manage.py commands, Daphne or Celery beat either: they load the plugin as
+    well, but a check in a command that ends a moment later stops half-way.
     """
-    if "uwsgi" in sys.modules:
-        return True
-    try:
-        import uwsgi  # type: ignore # noqa: F401  (only importable inside uWSGI)
+    program = " ".join(str(arg) for arg in sys.argv[:1]).lower()
+    return "celery" in program and "worker" in sys.argv[1:]
 
-        return True
-    except ImportError:
-        pass
-    return any(
-        server in (arg or "").lower()
-        for arg in sys.argv[:2]
-        for server in ("daphne", "gunicorn")
-    )
+
+STATE_FILENAME = ".scheduler_state.json"
 
 
 def _schedule_state_path(settings: dict) -> str:
-    return os.path.join(_data_dir(settings), ".scheduler_state.json")
+    return os.path.join(_data_dir(settings), STATE_FILENAME)
 
 
 def _load_schedule_state(settings: dict) -> dict:
-    path = _schedule_state_path(settings)
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f) or {}
-    except Exception:
-        return {}
+    from .files import read_json
+
+    return read_json(_schedule_state_path(settings))
 
 
 def _save_schedule_state(settings: dict, state: dict) -> None:
-    path = _schedule_state_path(settings)
+    from .files import write_text
+
+    write_text(_schedule_state_path(settings), json.dumps(state))
+
+
+@contextlib.contextmanager
+def _schedule_state(settings: dict) -> Iterator[dict]:
+    """Change the state file in one step; the live check and the side work write it in parallel."""
+    path = f"{_schedule_state_path(settings)}.lock"
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    # Several processes save this file; a shared temp name could interleave.
-    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f)
-    os.replace(tmp, path)
+    _LOCK_PATHS.add(os.path.realpath(path))
+    fd = _open_lock_file(path)
+    try:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break  # a lost update is better than a scheduler that hangs
+                time.sleep(0.02)
+        state = _load_schedule_state(settings)
+        yield state
+        _save_schedule_state(settings, state)
+    finally:
+        # Not only closed: a child forked in this moment holds a copy of the fd.
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _due(last: Any, interval: float, now: float) -> bool:
+    """True once `interval` seconds have passed since `last`.
+
+    A time in the future (the clock was set back) counts as due: otherwise the
+    job would rest until the clock has caught up.
+    """
+    try:
+        age = now - float(last or 0)
+    except (TypeError, ValueError):
+        return True
+    return not 0 <= age < interval
 
 
 _LOCK_FDS: dict[str, int] = {}
@@ -1556,7 +2022,18 @@ def _warn_if_job_lock_stuck(path: str, fd: int) -> None:
     )
 
 
-def _job_lock(settings: dict, name: str, ttl_seconds: int = 3600) -> str:
+def _open_lock_file(path: str) -> int:
+    try:
+        return os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    except PermissionError:
+        # Created by a process of another user. flock() needs no write access.
+        return os.open(path, os.O_RDONLY)
+
+
+_lock_fallback_warned = False
+
+
+def _job_lock(settings: dict, name: str) -> str:
     """Take a cross-process job lock, or return "" when another process has it.
 
     flock() on a file in the data directory: the kernel releases it when the
@@ -1564,34 +2041,59 @@ def _job_lock(settings: dict, name: str, ttl_seconds: int = 3600) -> str:
     never block the job (the old create-exclusive lock file survived those
     and blocked until its TTL; taking over a stale one was racy). A forked
     child drops inherited locks (`_drop_inherited_job_locks`).
-    `ttl_seconds` is kept for callers; a hung holder is ended by Dispatcharr.
     """
-    os.makedirs(_data_dir(settings), exist_ok=True)
-    path = os.path.join(_data_dir(settings), f".{name}.lock")
+    global _lock_fallback_warned
+    data_dir = _data_dir(settings)
+    os.makedirs(data_dir, exist_ok=True)
+    path = os.path.join(data_dir, f".{name}.lock")
     if path in _LOCK_FDS:
         return ""  # already held by this process
-    _LOCK_PATHS.add(os.path.realpath(path))
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        _warn_if_job_lock_stuck(path, fd)
-        os.close(fd)
-        return ""
-    _LOCK_BUSY_WARNED.pop(path, None)
-    os.ftruncate(fd, 0)
-    os.write(fd, f"{os.getpid()} {int(time.time())}\n".encode())
-    _LOCK_FDS[path] = fd
-    return path
+    # A data folder on a network drive may not support locks at all. All
+    # processes of one container still agree on a file in the temp folder.
+    folder_id = hashlib.sha256(os.path.realpath(data_dir).encode("utf-8")).hexdigest()[:12]
+    for candidate in (path, os.path.join(tempfile.gettempdir(), f"twitcharr-{folder_id}-{name}.lock")):
+        _LOCK_PATHS.add(os.path.realpath(candidate))
+        fd = -1
+        try:
+            fd = _open_lock_file(candidate)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            _warn_if_job_lock_stuck(path, fd)
+            os.close(fd)
+            return ""
+        except OSError as exc:
+            if fd >= 0:
+                os.close(fd)
+            if not _lock_fallback_warned:
+                _lock_fallback_warned = True
+                logger.warning("Twitcharr cannot lock files in %s (%s), using the temp folder", data_dir, exc)
+            continue
+        _LOCK_BUSY_WARNED.pop(path, None)
+        with contextlib.suppress(OSError):  # only for the "held by" warning above
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()} {int(time.time())}\n".encode())
+        _LOCK_FDS[path] = fd
+        return path
+    return ""
+
+
+def _wait_for_job_lock(settings: dict, name: str, seconds: float) -> str:
+    deadline = time.monotonic() + seconds
+    while True:
+        lock = _job_lock(settings, name)
+        if lock or time.monotonic() >= deadline:
+            return lock
+        time.sleep(0.25)
 
 
 def _release_job_lock(path: str) -> None:
     fd = _LOCK_FDS.pop(path, None)
     if fd is not None:
-        try:
-            os.close(fd)  # closing releases the flock
-        except OSError:
-            pass
+        with contextlib.suppress(OSError):
+            # Closing is not enough: a child forked a moment ago still has a copy of the fd.
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def _stable_artwork_url(value: str | None) -> str:
@@ -1632,6 +2134,7 @@ def _guide_semantic_fingerprint(entries: list[dict]) -> str:
                 [seg.get("start"), seg.get("end"), seg.get("title"), seg.get("category")]
                 for seg in entry.get("schedule") or []
             ],
+            "schedule_days": entry.get("schedule_days") or [],
             "upcoming": [(entry.get("upcoming") or {}).get("start") or "", entry.get("upcoming_phase") or ""],
             # Switching offline programmes on or off adds or removes guide rows.
             "offline_programmes": bool(entry.get("offline_programmes", True)),
@@ -1647,16 +2150,16 @@ def _media_refresh_spacing_ok(state: dict, now: float) -> bool:
     # (a refresh re-reads every tuner and takes 10-20 s on Emby); after a failed
     # attempt the next one waits longer.
     spacing = MEDIA_SERVER_REFRESH_RETRY_SECONDS if last_try > last_ok else MEDIA_SERVER_REFRESH_MIN_SPACING_SECONDS
-    return now - last_try >= spacing
+    return _due(last_try, spacing, now)
 
 
 def _scheduled_media_refresh_due(state: dict, fingerprint: str, now: float) -> bool:
-    last_ok = float(state.get("last_media_server_refresh_at") or 0)
     if not _media_refresh_spacing_ok(state, now):
         return False
     return (
         state.get("last_guide_semantic_fingerprint") != fingerprint
-        or now - last_ok >= MEDIA_SERVER_REFRESH_MAX_AGE_SECONDS
+        or bool(state.get("media_refresh_owed"))
+        or _due(state.get("last_media_server_refresh_at"), MEDIA_SERVER_REFRESH_MAX_AGE_SECONDS, now)
     )
 
 
@@ -1669,19 +2172,19 @@ def _ttvlol_update_minute(_settings: dict) -> int:
     return TTVLOL_UPDATE_MINUTE_OF_DAY
 
 
-def _ttvlol_update_time_label(_settings: dict) -> str:
-    return "00:00"
-
-
 def _ttvlol_due(settings: dict, state: dict, now: float) -> bool:
     from . import ttvlol
 
-    if not os.path.exists(ttvlol.plugin_file(_data_dir(settings))):
-        return True
+    data_dir = _data_dir(settings)
     local = time.localtime(now)
-    today = time.strftime("%Y-%m-%d", local)
+    checked_today = state.get("last_ttvlol_day") == time.strftime("%Y-%m-%d", local)
     now_minute = local.tm_hour * 60 + local.tm_min
-    return state.get("last_ttvlol_day") != today and now_minute >= _ttvlol_update_minute(settings)
+    if os.path.exists(ttvlol.plugin_file(data_dir)) and (
+        checked_today or now_minute < _ttvlol_update_minute(settings)
+    ):
+        return False
+    # False during the pause after a failed attempt.
+    return ttvlol.needs_check(data_dir, max_age_hours=0)
 
 
 def _live_logins(entries: list[dict]) -> list[str]:
@@ -1693,235 +2196,262 @@ def _media_server_configured(settings: dict) -> bool:
 
 
 def _sync_fingerprint(settings: dict, guide_fingerprint: str) -> str:
-    """Guide content plus settings: a settings change must also reach Dispatcharr."""
-    payload = json.dumps(settings, ensure_ascii=False, sort_keys=True, default=str)
+    """Guide content plus settings and version: a changed setting or an update must also reach Dispatcharr."""
+    payload = json.dumps([settings, _MANIFEST.get("version")], ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(f"{guide_fingerprint}|{payload}".encode("utf-8")).hexdigest()
 
 
-def _live_check_action(
-    state: dict,
-    entries: list[dict],
-    guide_fingerprint: str,
-    sync_fingerprint: str,
-    now: float,
-    *,
-    media_server: bool,
-) -> str:
+def _live_check_action(state: dict, sync_fingerprint: str, now: float, *, dropping: bool = False) -> str:
     """Decide what one Twitch live check leads to.
 
     Twitch is asked every scheduler tick (anonymous Twitch has no push), but
-    Dispatcharr and the media server are only written when something changed.
-    Going live is applied at once. Going offline must still hold after
-    OFFLINE_CONFIRM_SECONDS, so a stream that drops for a few seconds does not
-    remove and re-create its channel.
+    Dispatcharr is only written when something changed. `dropping`: a channel
+    went offline and is not confirmed yet, see lineup.OFFLINE_CONFIRM_SECONDS.
     """
-    last_full = float(state.get("last_epg_refresh") or 0)
-    if now - last_full >= FULL_SYNC_SECONDS:
+    if _due(state.get("last_epg_refresh"), FULL_SYNC_SECONDS, now):
         return "sync"  # viewer counts and Dispatcharr guide self-heal
-    if state.get("last_synced_fingerprint") == sync_fingerprint:
-        if media_server and _scheduled_media_refresh_due(state, guide_fingerprint, now):
-            return "sync"  # a media-server refresh is still owed (spacing, failure, expiry)
-        return "unchanged"
-    previous = state.get("last_live_logins")
-    if isinstance(previous, list):
-        live = set(_live_logins(entries))
-        gone = set(previous) - live
-        if gone and not live - set(previous):
-            pending = set(state.get("offline_pending") or [])
-            since = float(state.get("offline_pending_since") or now)
-            if not gone <= pending or now - since < OFFLINE_CONFIRM_SECONDS:
-                return "confirm-offline"
-    return "sync"
+    if state.get("last_synced_fingerprint") != sync_fingerprint:
+        return "sync"
+    return "confirm-offline" if dropping else "unchanged"
 
 
 def _settings_have_twitch_inputs(settings: dict) -> bool:
     return bool(_text_setting(settings, "channels"))
 
 
+def _set_paused(settings: dict, paused: bool) -> None:
+    """Uninstall pauses the schedulers of all processes; the next sync action lifts that.
+
+    The marker names the PluginConfig row, so it does not outlive the plugin:
+    deleted and installed again, it has a new row and starts by itself.
+    """
+    from apps.plugins.models import PluginConfig
+
+    if not paused and not _load_schedule_state(settings).get("paused"):
+        return
+    config_id = PluginConfig.objects.filter(key=PLUGIN_KEY).values_list("id", flat=True).first()
+    with _schedule_state(settings) as state:
+        if not paused:
+            state.pop("paused", None)
+            return
+        state["paused"] = str(config_id)
+        for key in ("last_synced_fingerprint", "last_epg_refresh", "last_live_check", "media_run", "media_logos"):
+            state.pop(key, None)
+
+
+def _automatic_work_allowed(settings: dict) -> bool:
+    """False after Uninstall, while the plugin is disabled, and once it is deleted."""
+    config = _enabled_config()
+    return config is not None and _load_schedule_state(settings).get("paused") != str(config[0])
+
+
 def _run_scheduled_tick() -> None:
-    settings = _load_settings()
+    """One scheduler pass: ask Twitch, compare, write, then the slow side work.
 
-    now = time.time()
-    state = _load_schedule_state(settings)
+    Several processes run this loop. Whoever gets the live-check lock does the
+    pass; the side work has locks of its own, so a slow media server or
+    download never delays the next live check.
+    """
+    config = _enabled_config()
+    if config is None or _load_schedule_state(config[1]).get("paused") == str(config[0]):
+        return
+    settings = config[1]
+    check = _live_check(settings)
+    if check is None:
+        return
+    _serve_media_server(settings, check)
+    _upkeep(settings, check)
 
-    if _ttvlol_due(settings, state, now):
-        lock = _job_lock(settings, "ttvlol_update", ttl_seconds=30 * 60)
-        if lock:
+
+def _live_check(settings: dict) -> _Check | None:
+    """Ask Twitch and bring Dispatcharr in line; None when this process has nothing to follow up on."""
+    from . import epg, lineup
+
+    lock = _job_lock(settings, "epg_refresh")
+    if not lock:
+        return None
+    try:
+        # Every Celery worker process runs its own scheduler loop; the
+        # shared state keeps Twitch at one check per tick overall.
+        now = time.time()
+        if not _due(_load_schedule_state(settings).get("last_live_check"), SCHEDULER_POLL_SECONDS - 5, now):
+            return None
+        check = _gather_entries(settings) if _settings_have_twitch_inputs(settings) else None
+        nothing = _why_nothing_to_sync(settings, check)
+        if nothing:
+            _skip_live_check(settings, nothing)
+            return None
+        _report_once_a_day(settings, _check_notes(check))
+
+        state = _load_schedule_state(settings)
+        fingerprint = _sync_fingerprint(settings, _guide_semantic_fingerprint(check.entries))
+        action = _live_check_action(state, fingerprint, now, dropping=bool(check.lineup.dropping))
+        healing = not _due(state.get("last_channels_created"), HEAL_SECONDS, now)
+        if (action == "sync" or healing) and not _automatic_work_allowed(settings):
+            return None  # disabled, deleted or uninstalled while Twitch was answering
+        if action == "sync":
+            _remember_sync(settings, check, _write_lineup(settings, check))
+            return check
+        lineup.save(_data_dir(settings), check.memory)
+        healed = _heal_guide(settings, check.entries) if healing else None
+        repaired = bool(healed and (healed["programs_healed"] or healed["epg_link"]["linked_channels"]))
+        if repaired:
+            epg.invalidate_dispatcharr_output_cache()
+        with _schedule_state(settings) as state:
+            state["last_live_check"] = int(time.time())
+            state["last_live_check_action"] = action
+            state["last_epg_status"] = "ok"
+            state.pop("last_epg_error", None)
+            state.pop("last_epg_skip_reason", None)
+            if repaired:
+                state["media_refresh_owed"] = True
+        return check
+    except Exception as e:
+        logger.exception("Scheduled Twitcharr refresh failed")
+        with _schedule_state(settings) as state:
+            state.update({
+                "last_epg_status": "error",
+                "last_epg_error": str(e),
+                # Keeps the other worker processes from retrying at once.
+                "last_live_check": int(time.time()),
+            })
+        return None
+    finally:
+        _release_job_lock(lock)
+
+
+def _skip_live_check(settings: dict, reasons: list[str]) -> None:
+    """There is no usable lineup in the settings: leave Dispatcharr alone and say why."""
+    if not _settings_have_twitch_inputs(settings):
+        _release_recordings(settings)
+    _report_once_a_day(settings, {reason: reason for reason in reasons})
+    with _schedule_state(settings) as state:
+        state.pop("last_epg_error", None)
+        state.update({
+            "last_live_check": int(time.time()),
+            "last_epg_status": "skipped",
+            "last_epg_skip_reason": " ".join(reasons),
+        })
+
+
+# How long the side work waits for a guide refresh when a recording can only
+# start once the media server has the live programme.
+RECORDING_GUIDE_WAIT_SECONDS = 20
+
+
+def _serve_media_server(settings: dict, check: _Check) -> None:
+    """Bring Emby/Jellyfin in line with Dispatcharr: guide, recordings, channel logos."""
+    if not _media_server_configured(settings):
+        if _load_schedule_state(settings).get("recordings"):
+            _release_recordings(settings)
+        return
+    lock = _job_lock(settings, "media_server")
+    if not lock:
+        return  # the previous pass is still waiting for the server
+    try:
+        if not _automatic_work_allowed(settings):
+            return
+        progress = _follow_guide_refresh(settings)
+        state = _load_schedule_state(settings)
+        if progress != "running" and _scheduled_media_refresh_due(
+            state, state.get("guide_fingerprint") or "", time.time()
+        ):
+            started = _start_guide_refresh(settings)
+            if started.get("status") == "error":
+                _report_once_a_day(settings, {"media server": f"Emby/Jellyfin guide refresh: {started.get('message')}"})
+        recordings = state.get("recordings") or {}
+        if _recordings_wanted(settings, recordings, check) - set(recordings):
+            deadline = time.monotonic() + RECORDING_GUIDE_WAIT_SECONDS
+            while _load_schedule_state(settings).get("media_run") and time.monotonic() < deadline:
+                time.sleep(2)
+                progress = _follow_guide_refresh(settings)
+        try:
+            _sync_recordings(settings, check)
+        except Exception:
+            logger.exception("Twitcharr DVR recording update failed")
+        # Channel items get recreated by a guide refresh, so check them all then.
+        _sync_media_logos(settings, force=progress == "done")
+    except Exception:
+        logger.exception("Twitcharr media-server update failed")
+    finally:
+        _release_job_lock(lock)
+
+
+def _upkeep(settings: dict, check: _Check) -> None:
+    """Slow jobs that only need the internet: ttv.lol, proxies, stream schedules, first measurement."""
+    lock = _job_lock(settings, "upkeep")
+    if not lock:
+        return
+    try:
+        for name, job in (
+            ("ttv.lol update", _scheduled_ttvlol_update),
+            ("ttv.lol proxy ranking", _scheduled_proxy_ranking),
+            ("stream schedule download", _download_schedules),
+            ("bandwidth check", _first_bandwidth_check),
+        ):
             try:
-                result = _run_update_ttvlol(settings, force=False)
-                state = _load_schedule_state(settings)
-                state.update({
-                    "last_ttvlol_check": int(time.time()),
-                    "last_ttvlol_day": time.strftime("%Y-%m-%d", time.localtime()),
-                    "last_ttvlol_status": "ok",
-                    "last_ttvlol_result": result,
-                })
-                _save_schedule_state(settings, state)
-            except Exception as e:
-                logger.exception("Scheduled ttv.lol update failed")
-                state = _load_schedule_state(settings)
-                state.update({
-                    "last_ttvlol_check": int(time.time()),
-                    "last_ttvlol_status": "error",
-                    "last_ttvlol_error": str(e),
-                })
-                _save_schedule_state(settings, state)
-            finally:
-                _release_job_lock(lock)
-
-    # Twitch live check on every scheduler tick (anonymous Twitch has no push).
-    if True:
-        lock = _job_lock(settings, "epg_refresh", ttl_seconds=30 * 60)
-        if lock:
-            try:
-                # Every Celery worker process runs its own scheduler loop; the
-                # shared state keeps Twitch at one check per tick overall.
-                state = _load_schedule_state(settings)
-                now = time.time()
-                if now - float(state.get("last_live_check") or 0) < SCHEDULER_POLL_SECONDS - 5:
-                    pass
-                elif not _settings_have_twitch_inputs(settings):
-                    state = _load_schedule_state(settings)
-                    state.update({
-                        "last_epg_refresh": int(time.time()),
-                        "last_epg_status": "skipped",
-                        "last_epg_skip_reason": "no twitch inputs configured",
-                    })
-                    _save_schedule_state(settings, state)
-                else:
-                    prebuilt = _gather_entries(settings)
-                    fingerprint = _guide_semantic_fingerprint(prebuilt[2])
-                    sync_fingerprint = _sync_fingerprint(settings, fingerprint)
-                    media_server = _media_server_configured(settings)
-                    lookup_complete = _lookup_complete(prebuilt[0])
-                    action = _live_check_action(
-                        state, prebuilt[2], fingerprint, sync_fingerprint, now,
-                        media_server=media_server,
-                    )
-                    if action == "sync" and not lookup_complete and not (
-                        now - float(state.get("last_epg_refresh") or 0) >= FULL_SYNC_SECONDS
-                        or (
-                            media_server
-                            and now - float(state.get("last_media_server_refresh_at") or 0)
-                            >= MEDIA_SERVER_REFRESH_MAX_AGE_SECONDS
-                        )
-                    ):
-                        # A partial Twitch answer is not a change; wait for a full
-                        # one. Due self-heal and expiry refreshes still run (prune off).
-                        action = "lookup-incomplete"
-                    if action != "sync":
-                        state = _load_schedule_state(settings)
-                        state["last_live_check"] = int(time.time())
-                        state["last_live_check_action"] = action
-                        if action == "confirm-offline":
-                            gone = sorted(
-                                set(state.get("last_live_logins") or []) - set(_live_logins(prebuilt[2]))
-                            )
-                            if gone != state.get("offline_pending"):
-                                state["offline_pending"] = gone
-                                state["offline_pending_since"] = int(now)
-                        elif action == "unchanged":
-                            state.pop("offline_pending", None)
-                            state.pop("offline_pending_since", None)
-                        _save_schedule_state(settings, state)
-                        try:
-                            _sync_recordings(settings, prebuilt[2], action)
-                        except Exception:
-                            logger.exception("Twitcharr DVR recording update failed")
-                    else:
-                        refresh_media_server = media_server and _scheduled_media_refresh_due(
-                            state, fingerprint, now
-                        )
-                        if refresh_media_server:
-                            # Recorded first, so an exception later in the sync
-                            # cannot turn into a media-server refresh per tick.
-                            state = _load_schedule_state(settings)
-                            state["last_media_server_attempt_at"] = int(time.time())
-                            _save_schedule_state(settings, state)
-                        sync_result = _run_sync_channels(
-                            settings,
-                            prebuilt=prebuilt,
-                            warm_images=False,
-                            refresh_media_server=refresh_media_server,
-                            refresh_on_channel_change=media_server
-                            and _media_refresh_spacing_ok(state, now),
-                        )
-                        state = _load_schedule_state(settings)
-                        state.pop("last_epg_error", None)
-                        state.update({
-                            "last_epg_refresh": int(time.time()),
-                            "last_epg_status": "ok" if sync_result.get("status") != "error" else "error",
-                            "last_epg_pid": os.getpid(),
-                            "last_epg_code": _CODE_ID,
-                            "last_sync_result": sync_result,
-                            "last_epg_result": sync_result.get("guide", {}),
-                            "last_media_server_refresh": sync_result.get("media_server_refresh", {}),
-                            "last_live_check": int(time.time()),
-                            "last_live_check_action": "sync",
-                        })
-                        if sync_result.get("status") != "error" and lookup_complete:
-                            # A failed or partial sync is not remembered as done.
-                            state["last_synced_fingerprint"] = sync_fingerprint
-                            state["last_live_logins"] = _live_logins(prebuilt[2])
-                        if sync_result.get("media_server_status") not in {None, "skipped"}:
-                            state["last_media_server_attempt_at"] = int(time.time())
-                        state.pop("offline_pending", None)
-                        state.pop("offline_pending_since", None)
-                        if sync_result.get("media_server_status") in {"ok", "partial"}:
-                            state.update({
-                                "last_guide_semantic_fingerprint": fingerprint,
-                                "last_media_server_refresh_at": int(time.time()),
-                            })
-                        _save_schedule_state(settings, state)
-                        try:
-                            # After the sync: the media server's guide now
-                            # holds the live programme to record.
-                            _sync_recordings(settings, prebuilt[2], action)
-                        except Exception:
-                            logger.exception("Twitcharr DVR recording update failed")
-                        try:
-                            _sync_media_logos(
-                                settings,
-                                force=sync_result.get("media_server_status") in {"ok", "partial"},
-                            )
-                        except Exception:
-                            logger.exception("Twitcharr media-server logo update failed")
-                        if _proxy_rank_due(settings, state, time.time()):
-                            live_logins = [e.get("login") for e in prebuilt[2] if e.get("live") and e.get("login")]
-                            try:
-                                _rank_proxies(settings, live_logins)
-                            except Exception:
-                                logger.exception("Twitcharr ttv.lol proxy ranking failed")
-            except Exception as e:
-                logger.exception("Scheduled Twitcharr refresh failed")
-                state = _load_schedule_state(settings)
-                state.update({
-                    "last_epg_refresh": int(time.time()),
-                    "last_epg_status": "error",
-                    "last_epg_error": str(e),
-                    # Keeps the other worker processes from retrying at once.
-                    "last_live_check": int(time.time()),
-                })
-                _save_schedule_state(settings, state)
-            finally:
-                _release_job_lock(lock)
-
-    if _bandwidth_check_due(settings, _load_schedule_state(settings), time.time()):
-        # Automatic quality without any measurement yet (fresh install):
-        # measure once. Later the runner measures before every start.
-        lock = _job_lock(settings, "bandwidth", ttl_seconds=10 * 60)
-        if lock:
-            try:
-                result = _run_measure_bandwidth(settings)
-                if result.get("status") != "ok":
-                    # No retry every tick: every stream start measures anyway.
-                    state = _load_schedule_state(settings)
-                    state["last_bandwidth_at"] = int(time.time())
-                    _save_schedule_state(settings, state)
+                job(settings, check)
             except Exception:
-                logger.exception("Scheduled bandwidth check failed")
-            finally:
-                _release_job_lock(lock)
+                logger.exception("Scheduled %s failed", name)
+    finally:
+        _release_job_lock(lock)
+
+
+def _scheduled_ttvlol_update(settings: dict, _check: _Check) -> None:
+    if not _ttvlol_due(settings, _load_schedule_state(settings), time.time()):
+        return
+    try:
+        result = _run_update_ttvlol(settings, force=False)
+    except Exception as e:
+        # ttvlol remembers when to try again.
+        logger.warning("Scheduled ttv.lol update failed: %s", e)
+        outcome = {"last_ttvlol_status": "error", "last_ttvlol_error": str(e)}
+    else:
+        outcome = {
+            "last_ttvlol_day": time.strftime("%Y-%m-%d", time.localtime()),
+            "last_ttvlol_status": "ok",
+            "last_ttvlol_result": result,
+            "last_ttvlol_error": None,
+        }
+    with _schedule_state(settings) as state:
+        state.update({"last_ttvlol_check": int(time.time()), **outcome})
+
+
+def _scheduled_proxy_ranking(settings: dict, check: _Check) -> None:
+    if _proxy_rank_due(settings, _load_schedule_state(settings), time.time()):
+        _rank_proxies(settings, _live_logins(check.entries))
+
+
+def _download_schedules(settings: dict, check: _Check) -> None:
+    """Fetch due stream schedules; the next live check sees and writes the changes."""
+    if not _bool_setting(settings, "show_schedule", True):
+        return
+    from . import schedule
+
+    channels = {login: user.id for login, user in check.lineup.users.items() if user.id}
+    if channels:
+        schedule.refresh_schedules(channels, _data_dir(settings))
+
+
+def _first_bandwidth_check(settings: dict, _check: _Check) -> None:
+    """Automatic quality without any measurement yet (fresh install): measure once.
+
+    Later the runner measures before every start.
+    """
+    if not _bandwidth_check_due(settings, _load_schedule_state(settings), time.time()):
+        return
+    from . import bandwidth
+
+    try:
+        _record_bandwidth(settings, bandwidth.measure_bandwidth_quick(), trigger="scheduler")
+    except Exception as exc:
+        logger.info("Twitcharr could not measure the connection yet: %s", exc)
+        # No retry every tick: every stream start measures anyway.
+        with _schedule_state(settings) as state:
+            state["last_bandwidth_at"] = int(time.time())
+        return
+    with _schedule_state(settings) as state:
+        state["last_epg_refresh"] = 0  # the next check writes the measured quality into the StreamProfile
 
 
 def _follow_plugin_reload() -> bool:
@@ -1973,6 +2503,10 @@ def _scheduler_loop() -> None:
             from django.db import close_old_connections
 
             close_old_connections()
+            if _plugin_was_deleted():
+                logger.info("Twitcharr scheduler exiting: the plugin was deleted")
+                _remove_unmanaged_data_dir()
+                return
             _run_scheduled_tick()
         except ImportError as exc:
             logger.info("Twitcharr scheduler exiting after plugin reload: %s", exc)
@@ -1992,11 +2526,7 @@ def _scheduler_loop() -> None:
 
 def _start_scheduler() -> bool:
     global _scheduler_thread
-    if _is_web_server_process():
-        logger.info(
-            "Twitcharr scheduler not started in web-server process; "
-            "it runs in the Celery worker processes instead"
-        )
+    if not _is_celery_worker():
         return False
     with _scheduler_lock:
         if _scheduler_thread and _scheduler_thread.is_alive():
@@ -2023,36 +2553,74 @@ def _stop_scheduler() -> bool:
 
 
 def _delete_legacy_celery_tasks() -> dict:
+    """Remove the periodic tasks of very old versions, if any are left."""
     try:
+        from django_celery_beat.models import PeriodicTask
+
         from core.scheduling import delete_periodic_task
 
-        return {
-            "legacy_epg_task_removed": bool(delete_periodic_task(LEGACY_EPG_TASK_NAME)),
-            "legacy_ttvlol_task_removed": bool(delete_periodic_task(LEGACY_TTVLOL_TASK_NAME)),
-        }
+        names = (LEGACY_EPG_TASK_NAME, LEGACY_TTVLOL_TASK_NAME)
+        found = set(PeriodicTask.objects.filter(name__in=names).values_list("name", flat=True))
+        for name in found:
+            delete_periodic_task(name)
     except Exception:
-        return {"legacy_epg_task_removed": False, "legacy_ttvlol_task_removed": False}
+        logger.debug("Could not look for old periodic tasks", exc_info=True)
+        found = set()
+    return {
+        "legacy_epg_task_removed": LEGACY_EPG_TASK_NAME in found,
+        "legacy_ttvlol_task_removed": LEGACY_TTVLOL_TASK_NAME in found,
+    }
 
 
 def _ensure_schedule_running() -> dict:
     """Make sure the background scheduler is running and report its status."""
-    merged = _load_settings()
     started = _start_scheduler()
-    if _scheduler_is_running():
-        scheduler_state = "running"
-    elif _is_web_server_process():
-        # Actions run in web workers; the scheduler lives in Celery workers.
-        scheduler_state = "running in background worker processes"
-    else:
-        scheduler_state = "stopped"
     return {
         "status": "ok",
-        "scheduler": scheduler_state,
+        # Actions may run in a web worker; the scheduler lives in Celery workers.
+        "scheduler": "running" if _scheduler_is_running() else "running in background worker processes",
         "started_now": started,
         "epg_refresh": f"Twitch checked every {SCHEDULER_POLL_SECONDS} s; Dispatcharr and media server updated only on changes",
         "ttvlol_update": "check newest verified release daily at midnight (server time)",
         **_delete_legacy_celery_tasks(),
     }
+
+
+class _Busy(Exception):
+    """An action cannot run right now; the text tells the user why."""
+
+
+# Longest wait of a button for a scheduled check that is still running.
+ACTION_WAIT_SECONDS = 45
+
+
+@contextlib.contextmanager
+def _sync_action(settings: dict) -> Iterator[None]:
+    """Run one sync action at a time and never next to a scheduled check. Lifts the pause after Uninstall."""
+    action_lock = _job_lock(settings, "action")
+    if not action_lock:
+        raise _Busy("Twitcharr is already busy with a sync or refresh that was started before. Wait until it is done.")
+    check_lock = ""
+    try:
+        check_lock = _wait_for_job_lock(settings, "epg_refresh", ACTION_WAIT_SECONDS)
+        if not check_lock:
+            raise _Busy("The automatic Twitch check is still running. Try again in a minute.")
+        _set_paused(settings, False)
+        yield
+    finally:
+        _release_job_lock(check_lock)
+        _release_job_lock(action_lock)
+
+
+@contextlib.contextmanager
+def _exclusive_action(settings: dict, name: str, seconds: float, message: str) -> Iterator[None]:
+    lock = _wait_for_job_lock(settings, name, seconds)
+    if not lock:
+        raise _Busy(message)
+    try:
+        yield
+    finally:
+        _release_job_lock(lock)
 
 
 # ---------------------------------------------------------------------------
@@ -2061,7 +2629,7 @@ def _ensure_schedule_running() -> dict:
 
 class Plugin:
     name = "Twitcharr"
-    version = str(_MANIFEST.get("version") or "1.3.2")
+    version = str(_MANIFEST.get("version") or "1.5.0")
     description = (
         "Twitch Live TV for Dispatcharr with anonymous metadata, Streamlink "
         "playback, XMLTV guide data and channel sync. No Twitch sign-in required."
@@ -2089,8 +2657,9 @@ class Plugin:
     def run(self, action: str, params: dict, context: dict):
         settings = _merge_defaults((context or {}).get("settings") or {})
         if _migrate_legacy_settings():
-            settings = _merge_defaults(_stored_settings() or (context or {}).get("settings") or {})
+            settings = _load_settings()
         plugin_logger = (context or {}).get("logger") or logger
+        progress = (context or {}).get("report_progress") or _no_progress
         params = params or {}
 
         try:
@@ -2103,29 +2672,38 @@ class Plugin:
                 }
 
             result: dict
-            if action == "setup":
-                result = _run_setup(settings)
-            elif action == "sync_channels":
-                result = _run_sync_channels(settings)
-            elif action == "refresh_epg":
-                result = _run_refresh_epg(settings)
+            if action in {"setup", "sync_channels", "refresh_epg", "run_all"}:
+                work = {
+                    "setup": _run_setup,
+                    "sync_channels": _run_sync_channels,
+                    "refresh_epg": _run_refresh_epg,
+                    "run_all": _run_all,
+                }[action]
+                with _sync_action(settings):
+                    result = work(settings, progress)
             elif action == "update_ttvlol":
                 result = _run_update_ttvlol(settings, force=_bool_setting(params, "force", False))
-            elif action == "run_all":
-                result = _run_all(settings)
             elif action == "refresh_media_server":
-                result = _run_refresh_media_server(settings)
+                with _exclusive_action(
+                    settings, "media_server", ACTION_WAIT_SECONDS,
+                    "Twitcharr is still updating the media server. Try again in a minute.",
+                ):
+                    result = _run_refresh_media_server(settings, progress)
             elif action == "measure_bandwidth":
-                result = _run_measure_bandwidth(settings)
+                with _exclusive_action(settings, "bandwidth", 0, "A measurement is already running."):
+                    result = _run_measure_bandwidth(settings)
             elif action == "test_proxies":
                 result = _run_test_proxies(settings)
             elif action == "uninstall":
                 result = _run_uninstall(settings)
             else:
                 result = {"status": "error", "message": f"Unknown action: {action}"}
-            if validation["warnings"]:
+            if validation["warnings"] and action != "uninstall":
                 result["validation"] = validation
+                _with_notes(result, validation["warnings"])
             return result
+        except _Busy as busy:
+            return {"status": "partial", "message": str(busy)}
         except Exception as e:
             plugin_logger.exception("Action %s failed", action)
             return {"status": "error", "message": str(e)}
@@ -2143,10 +2721,13 @@ class Plugin:
         }
 
         try:
+            settings = _merge_defaults(context.get("settings") or {})
             if reason in uninstall_reasons:
-                settings = _merge_defaults(context.get("settings") or {})
-                return _run_uninstall(settings)
+                return _outside_transaction(lambda: _run_uninstall(settings, deleted=True))
             _stop_scheduler()
+            if reason == "disable":
+                # Nobody would end them any more once the streamer goes offline.
+                _release_recordings(settings)
             return {
                 "status": "ok",
                 "message": "Scheduler stopped.",
@@ -2159,7 +2740,7 @@ class Plugin:
     def uninstall(self, context: dict | None = None):
         settings = _merge_defaults((context or {}).get("settings") or {})
         try:
-            return _run_uninstall(settings)
+            return _outside_transaction(lambda: _run_uninstall(settings, deleted=True))
         except Exception as e:
             logger.exception("Plugin uninstall cleanup failed")
             return {"status": "error", "message": str(e)}

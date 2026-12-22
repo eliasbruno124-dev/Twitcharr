@@ -1,6 +1,6 @@
 {
   "name": "Twitcharr",
-  "version": "1.4.5",
+  "version": "1.5.0",
   "description": "A polished Twitch Live TV lineup for Dispatcharr. Add channels or discovery rules, then sync channels, streams and XMLTV guide data using anonymous Twitch metadata only. No OAuth, Client ID, Client Secret or Twitch sign-in required.",
   "author": "eliasbruno124",
   "maintainers": ["eliasbruno124-dev"],
@@ -152,7 +152,15 @@
       "label": "Ad blocker",
       "type": "boolean",
       "default": true,
-      "description": "Plays through the ad-free ttv.lol proxies (server list fetched and tested automatically). If an ad comes through anyway, Twitcharr switches to another proxy that has the stream without the ad and continues at exactly the same point, without a jump or a change of resolution; only if no proxy is ad-free, it tries the embedded Twitch player. It keeps searching until a source has picture. Playlists are also asked for through the TTV LOL PRO HTTP proxies, which keeps Twitch's newer ads away; if nothing is ad-free in time, an 'Ad break' card with a countdown keeps the picture moving."
+      "description": "When Twitch puts ads into the stream, Twitcharr plays the same moment from the channel's running recording or from another session that has no ads, and returns to the live picture afterwards. If neither works, an 'Ad break' card with a countdown keeps the picture moving. Turn off to play exactly what Twitch sends, ads included."
+    },
+    {
+      "id": "http_proxies",
+      "label": "Own HTTP proxy for ad-free playback",
+      "type": "string",
+      "default": "",
+      "placeholder": "http://user:password@host:port",
+      "description": "Optional, only used while the ad blocker is on: an HTTP proxy in a country where Twitch shows no ads, for example a VPN container with an HTTP proxy. Several can be separated by commas; write special characters in a password as %40, %2C and so on. Only the small playlist requests at the start of a stream go through it, the video itself comes straight from Twitch."
     },
     {
       "id": "media_server_url",
@@ -184,10 +192,11 @@
     {
       "id": "setup",
       "label": "Sync now",
-      "description": "Runs the complete refresh flow: update ttv.lol if needed, refresh Twitch data, write the guide, sync channels and refresh the media server.",
+      "description": "Runs the complete refresh flow in the background: update ttv.lol if needed, refresh Twitch data, write the guide, sync channels and have the media server read the new guide.",
       "button_label": "Sync now",
       "button_variant": "filled",
-      "button_color": "blue"
+      "button_color": "blue",
+      "async": true
     },
     {
       "id": "refresh_epg",
@@ -195,7 +204,8 @@
       "description": "Refreshes Twitch live status, writes XMLTV guide data and updates Dispatcharr EPG rows before refreshing clients.",
       "button_label": "Refresh guide",
       "button_variant": "outline",
-      "button_color": "blue"
+      "button_color": "blue",
+      "async": true
     },
     {
       "id": "sync_channels",
@@ -203,7 +213,8 @@
       "description": "Writes the current guide, creates or updates channels, links them to fresh EPG rows immediately and refreshes the media server.",
       "button_label": "Sync channels",
       "button_variant": "outline",
-      "button_color": "blue"
+      "button_color": "blue",
+      "async": true
     },
     {
       "id": "run_all",
@@ -211,7 +222,8 @@
       "description": "Runs the ttv.lol check, refreshes Twitch metadata, writes the guide, syncs channels and refreshes the media server in one pass.",
       "button_label": "Full refresh",
       "button_variant": "outline",
-      "button_color": "blue"
+      "button_color": "blue",
+      "async": true
     },
     {
       "id": "measure_bandwidth",
@@ -224,7 +236,7 @@
     {
       "id": "test_proxies",
       "label": "Test proxies",
-      "description": "Tests each ttv.lol proxy server and reports reachability, HTTP status, latency and the order currently used.",
+      "description": "Tests each ttv.lol proxy server and your own HTTP proxies and reports which ones are reachable.",
       "button_label": "Test proxies",
       "button_variant": "outline",
       "button_color": "blue"
@@ -235,7 +247,8 @@
       "description": "Triggers Refresh Guide on the configured Emby or Jellyfin server so channel and EPG changes appear there after sync.",
       "button_label": "Refresh server",
       "button_variant": "outline",
-      "button_color": "blue"
+      "button_color": "blue",
+      "async": true
     },
     {
       "id": "update_ttvlol",
@@ -248,14 +261,14 @@
     {
       "id": "uninstall",
       "label": "Uninstall",
-      "description": "Removes the managed StreamProfile, OutputProfile, EPG source, channels, streams and unused Twitcharr logos, then refreshes Emby/Jellyfin once if configured.",
+      "description": "Removes the managed StreamProfile, OutputProfile, EPG source, channels, streams and unused Twitcharr logos, then refreshes Emby/Jellyfin once if configured. Automatic updates stay paused until the next sync.",
       "button_label": "Uninstall",
       "button_variant": "outline",
       "button_color": "red",
       "confirm": {
         "required": true,
         "title": "Remove all managed objects?",
-        "message": "Deletes the Twitch StreamProfile, OutputProfile, EPG source and every channel or stream created by Twitcharr. The plugin and its settings stay in place. Emby/Jellyfin Refresh Guide is triggered afterwards if configured."
+        "message": "Deletes the Twitch StreamProfile, OutputProfile, EPG source and every channel or stream created by Twitcharr, and ends its running recordings. The plugin and its settings stay in place, automatic updates are paused until you press Sync now. Emby/Jellyfin Refresh Guide is triggered afterwards if configured."
       }
     }
   ]
