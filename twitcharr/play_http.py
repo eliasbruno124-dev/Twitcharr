@@ -151,13 +151,19 @@ class _Names:
                 if failed and not name.running:
                     raise HttpError("server name not found")
                 if not name.running or now - name.asked >= NAME_AGAIN and name.running < MAX_LOOKUPS:
-                    name.running += 1
-                    name.asked = now
-                    threading.Thread(target=self._ask, args=(host, port, name), name="twitcharr-dns",
-                                     daemon=True).start()
+                    self._start(host, port, name)
                 self._changed.wait(limits.tick())
             now = self._clock()
             return sorted(name.addresses, key=lambda address: self._avoided.get(address[0], 0.0) > now)
+
+    def _start(self, host: str, port: int, name: _Name) -> None:
+        name.asked = self._clock()
+        try:
+            threading.Thread(target=self._ask, args=(host, port, name), name="twitcharr-dns", daemon=True).start()
+            name.running += 1  # _ask() waits for the lock before it counts down again
+        except RuntimeError:
+            if not name.addresses and not name.running:
+                raise HttpError("no thread for the name lookup") from None
 
     def _ask(self, host: str, port: int, name: _Name) -> None:
         try:
@@ -353,6 +359,7 @@ class Http:
         have = bytearray()
         total = 0
         for _ in range(MAX_RESUMES + 1):
+            headers.pop("Range", None)
             if have:
                 headers["Range"] = f"bytes={len(have)}-"
             link, response = self._send(limits, route, method, target, headers, body)
@@ -377,10 +384,9 @@ class Http:
                     raise HttpStatus(response.status, explanation)
                 if size > limit:
                     raise HttpError("the answer is too large")
-                if have and size != total or skip and text:
-                    have, skip = bytearray(), 0  # another file, or a playlist that has moved on: from the start
+                if have and size != total:
+                    have, skip = bytearray(), 0  # another file: from the start
                     if response.status == 206:
-                        headers.pop("Range", None)
                         continue
                 total = size
                 if self._read(limits, response, have, skip, limit):
@@ -395,16 +401,15 @@ class Http:
                 limits.left()  # the connection broke: load the rest, if there is time
             finally:
                 self._give_back(route, link, keep)
-            if text:
-                have = bytearray()
-                headers.pop("Range", None)
+            if text or _coding(response) != "identity":
+                have = bytearray()  # a playlist may have moved on, and a range counts compressed bytes
         raise HttpError("the answer broke off")
 
     def _read(self, limits: _Limits, response: http.client.HTTPResponse, have: bytearray, skip: int,
               limit: int) -> bool:
         """Append the body to `have`; False if the connection ended before the body did."""
         progress = limits.progress
-        coding = (response.getheader("Content-Encoding") or "identity").lower()
+        coding = _coding(response)
         if coding not in ("identity", "gzip", "x-gzip"):
             raise HttpError("unknown content encoding")
         unpack = zlib.decompressobj(16 + zlib.MAX_WBITS) if coding != "identity" else None
@@ -438,7 +443,7 @@ class Http:
         try:
             while len(data) < ERROR_BODY and (chunk := response.read1(ERROR_BODY - len(data))):
                 data += chunk
-            if (response.getheader("Content-Encoding") or "").lower() in ("gzip", "x-gzip"):
+            if _coding(response) in ("gzip", "x-gzip"):
                 return zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(bytes(data), ERROR_BODY)
         except (OSError, ValueError, zlib.error, http.client.HTTPException):
             pass
@@ -488,6 +493,8 @@ class Http:
             except (OSError, ValueError, http.client.HTTPException):
                 link.close()
                 link = None
+                if kept:
+                    self._drop(route)  # most likely the network has lost them all
                 limits.left()
         raise HttpError("the connection broke before the answer")
 
@@ -504,6 +511,12 @@ class Http:
         for old in stale:
             old.close()
         return link
+
+    def _drop(self, route: _Route) -> None:
+        with self._lock:
+            links = self._idle.pop(route, [])
+        for link in links:
+            link.close()
 
     def _give_back(self, route: _Route, link: _Link, keep: bool) -> None:
         with self._lock:
@@ -667,6 +680,10 @@ def _finished(response: http.client.HTTPResponse) -> bool:
     """The answer was read to its end and the server keeps the connection open."""
     done = response.isclosed() if response.length is None else response.length == 0
     return done and not response.will_close
+
+
+def _coding(response: http.client.HTTPResponse) -> str:
+    return (response.getheader("Content-Encoding") or "identity").strip().lower()
 
 
 def _range_start(response: http.client.HTTPResponse) -> int:

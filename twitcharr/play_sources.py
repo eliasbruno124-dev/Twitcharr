@@ -220,6 +220,8 @@ class Twitch:
 
     def _run(self, command: list[str], timeout: float) -> dict:
         """The JSON that Streamlink prints."""
+        if self._closed:
+            raise Temporary("the player is ending")
         try:
             # No session or process group of its own: Dispatcharr stops a stream by killing the whole group.
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -239,14 +241,15 @@ class Twitch:
             _end(process)
             with self._lock:
                 self._running.discard(process)
-        for text in output:  # depending on its options Streamlink prints the JSON on stderr
-            start = text.find(b"{")
-            try:
-                answer = json.loads(text[start:]) if start >= 0 else None
-            except (ValueError, RecursionError):
-                continue
-            if isinstance(answer, dict) and ("streams" in answer or "error" in answer):
-                return answer
+        for printed in output:  # depending on its options Streamlink prints the JSON on stderr, behind its log
+            text = printed.decode("utf-8", "replace")
+            for start in re.finditer(r"^\{", text, re.MULTILINE):
+                try:
+                    answer = json.JSONDecoder().raw_decode(text, start.start())[0]
+                except (ValueError, RecursionError):
+                    continue
+                if "streams" in answer or "error" in answer:
+                    return answer
         if process.returncode == 2:
             raise NotAvailable("this Streamlink does not know one of the options")
         raise Temporary("Streamlink gave no usable answer")
