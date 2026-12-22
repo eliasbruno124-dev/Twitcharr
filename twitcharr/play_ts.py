@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import lru_cache
-from itertools import pairwise
+from itertools import pairwise, zip_longest
 from math import gcd
 from typing import NamedTuple
 
@@ -33,10 +33,12 @@ PMT_PID = 0x1000
 JOIN_GAP = CLOCK // 4
 # How much audio from around it a cut part takes along; LATE_AUDIO is one AAC frame at 32 kHz or more.
 EARLY_AUDIO, LATE_AUDIO = CLOCK // 10, CLOCK // 30
-# Two qualities do not end their audio at the same frame. Players that count samples would run ahead of
-# the picture by every frame that is missing, so a hole up to this long is filled with silence.
-AUDIO_HOLE = CLOCK // 2
-STRAY = 2 * CLOCK  # audio this far outside its own piece has broken time stamps
+# A hole in the audio up to this long is filled with silence. Every ffmpeg on the way holds the pictures back for 10 s
+# when a track stops (measured), and players that count samples run ahead of the picture by every missing frame.
+AUDIO_HOLE = 15 * CLOCK
+# Some recordings have their audio several seconds beside the pictures (measured December 2026). Further outside its own
+# piece it has broken time stamps.
+STRAY = 12 * CLOCK
 CODECS = {0x1B: "h264", 0x24: "hevc"}
 AUDIO_TYPES = (0x0F, 0x11)  # AAC as ADTS, AAC as LATM
 ADTS_RATES = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
@@ -551,11 +553,11 @@ def cut(data: bytes, info: TsInfo, start: float | None, end: float | None) -> by
     Each is the first keyframe that is not more than one frame plus 50 ms early.
     Two cuts at the same time therefore share no picture and lose none.
 
-    Which audio belongs to a keyframe is not the same in every file: it may be
-    written ahead of the pictures or behind them, one AAC frame per PES or ten,
-    and a segment that ends there may have one frame more than one that goes on.
-    A part gets every audio PES that can belong to it, and TsWriter leaves out
-    what the piece before it already had.
+    Audio goes by its own time stamps, never by its place in the file: it may
+    be written seconds ahead of the pictures or behind them, one AAC frame per
+    PES or ten, and a segment that ends there may have one frame more than one
+    that goes on. A part gets every audio PES that can belong to it, and
+    TsWriter leaves out what the piece before it already had.
     """
     packets = _Packets(data, info)
     video, audio, marks = packets.video, packets.audio, packets.marks
@@ -573,21 +575,15 @@ def cut(data: bytes, info: TsInfo, start: float | None, end: float | None) -> by
     if first and first is video[0]:
         first = None  # nothing but its own audio can be in front of it
     begin, stop = first.packet if first else 0, last.packet if last else packets.count
-    audio_begin, audio_stop = begin, stop
-    if first:  # from the PES that is still sounding shortly before the keyframe is decoded
-        audio_begin = next((unit.packet for unit, following in pairwise(audio)
-                            if unit.packet < begin and _around(following.pts - first.dts) > -EARLY_AUDIO), begin)
-    if last:
-        audio_stop = next((unit.packet for unit in audio
-                           if unit.packet >= stop and _around(unit.pts - last.pts) >= LATE_AUDIO), packets.count)
     kept = bytearray(packets.count)
     kept[begin:stop] = marks[begin:stop].translate(_match(VIDEO, 0xFF, VIDEO))
-    for packet in _find_all(marks, AUDIO, audio_begin, audio_stop):
-        kept[packet] = AUDIO
-    if first:  # the end of a PES that starts before the part
-        whole = next((unit.packet for unit in audio if unit.packet >= audio_begin), audio_stop)
-        for packet in _find_all(kept, AUDIO, 0, whole):
-            kept[packet] = 0
+    for unit, following in zip_longest(audio, audio[1:]):
+        # From the PES that is still sounding shortly before the first keyframe is decoded.
+        early = first and following and _around(following.pts - first.dts) <= -EARLY_AUDIO
+        if early or last and _around(unit.pts - last.pts) >= LATE_AUDIO:
+            continue
+        for packet in _find_all(marks, AUDIO, unit.packet, following.packet if following else packets.count):
+            kept[packet] = AUDIO
     if VIDEO not in kept[begin:stop]:
         return b""
     return _tables(info.video_pid, info.video_codec, info.audio_pid) + _joined(packets.data, kept)
@@ -672,6 +668,8 @@ class TsWriter:
         self._last_dts: int | None = None
         self._audio_end: int | None = None
         self._audio_lag = 0  # where the audio would end by its number of samples, minus _audio_end
+        self._silent = b""  # an AAC frame with nothing in it, like the ones of the stream
+        self._silent_length = 1920
         self._counters = {VIDEO: 0, AUDIO: 0}
         self._tracks: tuple[str, bool] | None = None
         self._version = 0
@@ -745,19 +743,16 @@ class TsWriter:
                 for packet in packets.unit(AUDIO, number)[0]:
                     marks[packet] = 0
         if not times:
-            return [], b""
+            return [], self._fill(base + span)
         numbers = list(times)
         tail = packets.unit(AUDIO, numbers[-1])[1]
         aac = _aac(tail)
         length, half = aac.length, aac.length // 2
+        if aac.frames:
+            self._silent, self._silent_length = _silent_frame(tail[aac.frames[0]:], aac.channels), length
+        first = times[numbers[0]]
+        silence = self._fill(first)
         due = base - CLOCK // 20 if self._audio_end is None else self._audio_end + self._audio_lag
-        first, missing = times[numbers[0]], times[numbers[0]] - due
-        silence, count = b"", 0
-        if self._audio_end is not None and aac.frames and half <= missing <= AUDIO_HOLE:
-            frame = _silent_frame(tail[aac.frames[0]:], aac.channels)
-            if frame:
-                count = (missing + half) // length
-                silence = b"".join(_audio_packets(self._audio_end, frame * count))
         while numbers and times[numbers[0]] < due - half:
             number = numbers.pop(0)
             places, body = packets.unit(AUDIO, number)
@@ -774,12 +769,23 @@ class TsWriter:
             if rest:
                 break
             if not numbers:
-                return [], b""  # all of it was old
+                return [], self._fill(base + span)  # all of it was old
             first = times[numbers[0]]
-        lag = due + count * length - first  # more than half a frame only behind a hole that stays
+        lag = due - first  # more than half a frame only behind a hole that stays
         self._audio_lag = lag if -half < lag <= half and self._audio_end is not None else 0
         self._audio_end = max(times.values()) + length * max(1, len(aac.frames))
         return [packets.audio[number] for number in numbers], silence
+
+    def _fill(self, until: int) -> bytes:
+        """Silence from where the audio ended up to `until`, in whole AAC frames."""
+        if self._audio_end is None or not self._silent:
+            return b""
+        length, missing = self._silent_length, until - self._audio_end - self._audio_lag
+        if not length // 2 <= missing <= AUDIO_HOLE:
+            return b""
+        count, begin = (missing + length // 2) // length, self._audio_end
+        self._audio_end += count * length
+        return b"".join(_audio_packets(begin, self._silent * count))
 
     def _order_decoding(self, out: bytearray, video: list[_Pes], begin: int) -> None:
         """Keep the decoding times rising across the seam.
