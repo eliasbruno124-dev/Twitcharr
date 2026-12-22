@@ -30,8 +30,11 @@ PROFILE_NAME = "Twitcharr (ad-free, low-latency)"
 OUTPUT_PROFILE_NAME = "Twitcharr Emby AAC Video First"
 OUTPUT_PROFILE_COMMAND = "ffmpeg"
 MEDIA_SERVER_OUTPUT_FORMAT = "mpegts"
+# Not with "nobuffer": it throws away what ffmpeg reads while it detects the
+# format, so the first 2-4 s of picture were missing and the sound began up to
+# 1.7 s before it (measured December 2026 with ffmpeg 6.1).
 OUTPUT_PROFILE_PARAMETERS = (
-    "-fflags +discardcorrupt+genpts+nobuffer "
+    "-fflags +discardcorrupt+genpts "
     "-probesize 512K -analyzeduration 0 "
     "-i pipe:0 "
     "-map 0:v:0 -map 0:a:0? -sn -dn "
