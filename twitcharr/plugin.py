@@ -1110,13 +1110,17 @@ def _run_update_ttvlol(settings: dict, *, force: bool = False) -> dict:
     data_dir = _data_dir(settings)
     result = ttvlol.update_ttvlol(data_dir, force=force)
     _write_player_files(settings)  # its options may only be used once it is there
+    # A release the installed Streamlink cannot load is left out; the reason starts with its name.
+    left_out = result.skipped_reason.startswith("ttv.lol release")
+    if result.updated:
+        message = f"ttv.lol updated to {result.release_tag or 'latest'} ({result.bytes_written} bytes)."
+    elif left_out:
+        message = f"{result.skipped_reason}."
+    else:
+        message = f"ttv.lol is on the newest verified release ({result.release_tag or 'latest'})."
     return {
-        "status": "ok",
-        "message": (
-            f"ttv.lol updated to {result.release_tag or 'latest'} ({result.bytes_written} bytes)."
-            if result.updated
-            else f"ttv.lol is on the newest verified release ({result.release_tag or 'latest'})."
-        ),
+        "status": "partial" if left_out else "ok",
+        "message": message,
         "updated": result.updated,
         "release_tag": result.release_tag,
         "path": result.target_path,
@@ -1600,10 +1604,17 @@ def _validate_settings(settings: dict) -> dict:
 
     media_url = _text_setting(settings, "media_server_url")
     media_key = _text_setting(settings, "media_server_api_key")
+    auto_record = _text_setting(settings, "auto_record")
     if bool(media_url) != bool(media_key):
         warnings.append("Set both Emby/Jellyfin URL and API key, or leave both empty.")
-    elif _text_setting(settings, "auto_record") and not media_url:
+    elif auto_record and not media_url:
         warnings.append("'Record automatically' needs the Emby/Jellyfin URL and API key.")
+    if auto_record:
+        from . import recorder
+
+        problems: list[str] = []
+        recorder.parse_record_setting(auto_record, problems)
+        warnings.extend(f"Record automatically: {problem}" for problem in problems)
 
     indicator = _text_setting(settings, "live_indicator_mode", "xmltv", fallback_on_empty=True)
     if indicator not in {"xmltv", "emoji", "both", "none"}:

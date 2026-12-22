@@ -15,7 +15,7 @@
       "type": "text",
       "default": "",
       "placeholder": "gronkh, papaplatte(family), knossi\ntop:de:25\ngame:Just Chatting:10\nsearch:knossi",
-      "description": "Enter Twitch names or URLs, separated by commas or line breaks. Discovery rules are supported: top, top:<lang>:<n>, game:<category>:<n>, search:<text>:<n>. Append (profile1, profile2) to any entry to add its channels to specific Dispatcharr channel profiles."
+      "description": "Enter Twitch names or channel addresses, separated by commas, spaces or line breaks; # starts a comment. Discovery rules are supported: top, top:<lang>:<n>, game:<category>:<n>, search:<text>:<n>; put a name that contains a comma in quotes. Append (profile1, profile2) to any entry to add its channels to specific Dispatcharr channel profiles."
     },
     {
       "id": "channel_profiles",
@@ -95,7 +95,7 @@
       "label": "Show stream schedule",
       "type": "boolean",
       "default": true,
-      "description": "Adds the public Twitch stream schedule to the guide for the next 7 days: title, category and time of each planned stream, also after a live programme. Read anonymously from Twitch's public schedule calendar and checked again at most once an hour per channel."
+      "description": "Adds the public Twitch stream schedule to the guide for the next 7 days: title, category and time of each planned stream, also after a live programme. Read anonymously from Twitch's public schedule calendar and checked again about once an hour per channel."
     },
     {
       "id": "upcoming_lead_minutes",
@@ -160,7 +160,7 @@
       "type": "string",
       "default": "",
       "placeholder": "http://user:password@host:port",
-      "description": "Optional, only used while the ad blocker is on: an HTTP proxy in a country where Twitch shows no ads, for example a VPN container with an HTTP proxy. Several can be separated by commas; write special characters in a password as %40, %2C and so on. Only the small playlist requests at the start of a stream go through it, the video itself comes straight from Twitch."
+      "description": "Optional, only used while the ad blocker is on: an HTTP proxy in a country where Twitch shows no ads, for example a VPN container with an HTTP proxy (it has to support CONNECT; SOCKS does not work). Several can be separated by commas; write special characters in a password as %40, %2C and so on. Only the small playlist requests at the start of a stream go through it, the video itself comes straight from Twitch."
     },
     {
       "id": "media_server_url",
@@ -168,7 +168,7 @@
       "type": "text",
       "default": "",
       "placeholder": "http://jellyfin:8096",
-      "description": "Optional Emby or Jellyfin base URL. Twitcharr triggers Refresh Guide when the guide visibly changes, otherwise once every 20 hours, and keeps the channel logos there up to date."
+      "description": "Optional Emby or Jellyfin base URL. Twitcharr triggers Refresh Guide when the guide visibly changes, otherwise once every 20 hours, and keeps the channel logos there up to date. If the server redirects to another address, enter that one."
     },
     {
       "id": "media_server_api_key",
@@ -185,7 +185,7 @@
       "type": "text",
       "default": "",
       "placeholder": "gronkh, papaplatte\n*",
-      "description": "Twitch names whose streams the Emby/Jellyfin DVR records from going live to going offline, separated by commas or line breaks; * records every channel. Needs the URL and API key above and a recording folder in the media server. A short stream drop does not end the recording; a longer one continues in a new file. A recording you cancel in the media server is not restarted until the next stream."
+      "description": "Twitch names whose streams the Emby/Jellyfin DVR records from going live to going offline, separated by commas or line breaks; * records every channel. Names and addresses as in the channel field, but no discovery rules. Needs the URL and API key above and a recording folder in the media server. A short stream drop does not end the recording; a longer one continues in a new file. A recording you cancel in the media server is not restarted until the next stream."
     }
   ],
   "actions": [
@@ -236,7 +236,7 @@
     {
       "id": "test_proxies",
       "label": "Test proxies",
-      "description": "Tests each ttv.lol proxy server and your own HTTP proxies and reports which ones are reachable.",
+      "description": "Tests each ttv.lol proxy server, opens a live stream through each of your own HTTP proxies, and reports which ones work and from which country.",
       "button_label": "Test proxies",
       "button_variant": "outline",
       "button_color": "blue"
@@ -253,7 +253,7 @@
     {
       "id": "update_ttvlol",
       "label": "Update ttv.lol",
-      "description": "Checks GitHub for the newest stable ttv.lol release and installs it only after its published SHA-256 digest and Python syntax validate.",
+      "description": "Checks GitHub for the newest stable ttv.lol release and installs it only after its published SHA-256 digest validates and the installed Streamlink can load it.",
       "button_label": "Verify ttv.lol",
       "button_variant": "outline",
       "button_color": "blue"
