@@ -90,7 +90,7 @@ class Engine:
     # For a stream that had to wait for the end of an ad with nothing to show.
     SHORT_HOLD = 4.0
     # What a late recording costs once is kept as distance to live, so the next ad break needs no card.
-    MAX_EXTRA_HOLD = 8.0
+    MAX_EXTRA_HOLD = 12.0
     # After an interruption older content is skipped: nobody wants to be further behind live than this.
     MAX_LATE = 12.0
 
@@ -291,11 +291,11 @@ class Engine:
                      "it is not shown")
 
     def _pause_passed(self, piece: Piece) -> None:
-        """Live content goes out: the break is over when no ad is ahead any more."""
+        """Live content goes out: the break is over when no ad is ahead any more, and no hole that it has left."""
         pause = self.pause
         if pause is None:
             return
-        if self.sessions.ahead or piece.feed.ahead:
+        if self.sessions.ahead or piece.feed.ahead or piece.feed.after_ads is None or self.live.gap_ahead:
             pause.quiet = None
             return
         pause.quiet = pause.quiet or self.now

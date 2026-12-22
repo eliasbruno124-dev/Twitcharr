@@ -4,8 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from .play_hls import AdWatch, Playlist, Segment, Variant
-from .play_http import HttpStatus, Progress
-from .play_sources import NotAvailable, Offline, Session
+from .play_http import HttpError, HttpStatus, Progress
+from .play_sources import NotAvailable, Offline, Session, Temporary
 from .play_ts import CLOCK, WRAP, Picture, TsInfo
 
 # Time stamps start over after 26.5 hours.
@@ -31,11 +31,9 @@ def reason(error: Exception | None) -> str:
         return "empty answer"
     if isinstance(error, HttpStatus):
         return f"HTTP {error.status}"
-    if isinstance(error, TimeoutError):
-        return "took too long"
-    if isinstance(error, NotAvailable | Offline):
+    if isinstance(error, HttpError | NotAvailable | Offline | Temporary):
         return str(error) or type(error).__name__
-    return type(error).__name__
+    return "took too long" if isinstance(error, TimeoutError) else type(error).__name__
 
 
 @dataclass(eq=False)
@@ -82,6 +80,12 @@ class Piece:
     def numbered(self) -> bool:
         """Twitch gave it a live number, which is the same in every session."""
         return self.segment is not None and self.segment.num is not None
+
+    @property
+    def nearly_there(self) -> bool:
+        """Most of it is loaded: no reason to start all over."""
+        progress = self.job.progress if self.job else None
+        return progress is not None and progress.size > 0 and progress.bytes >= 0.7 * progress.size
 
     @property
     def length(self) -> float:
@@ -173,7 +177,7 @@ class Reserve:
         """
         level = self.total - now
         first = self.peak is None
-        self.peak = level if first else min(self.peak, level + self.behind)  # empty is empty
+        self.peak = level if first else min(self.peak, level + max(self.behind, self.step))  # empty is empty
         self.total += seconds
         if usual or first:
             self.peak = max(self.peak, self.total - over - now)

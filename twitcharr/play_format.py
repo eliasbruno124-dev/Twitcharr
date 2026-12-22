@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from . import play_quality
 from .play_hls import Variant
 from .play_quality import Adapter, Load, Step
-from .play_state import JOIN, SEGMENT_SECONDS, Job, Piece
+from .play_state import JOIN, SEGMENT_SECONDS, Job, Piece, reason
 from .play_ts import TsInfo
 from .play_video import Target
 
@@ -60,6 +60,8 @@ class Quality:
         self.measuring = False
         if job.error is None:
             self.mbps = job.result
+        else:
+            self.engine.log(f"the bandwidth for this stream could not be measured ({reason(job.error)})")
 
     @property
     def chosen(self) -> bool:
@@ -233,7 +235,7 @@ class Quality:
         self.share_at = engine.now
         for piece in list(engine.live.pieces.values()):
             # What waits or crawls is loaded in the new quality; on the way up the running download may finish.
-            if piece.state == "new" or piece.state == "loading" and not step.up and not self._nearly_there(piece):
+            if piece.state == "new" or piece.state == "loading" and not step.up and not piece.nearly_there:
                 engine.live.drop(piece)
 
     def loads(self, quality: Variant) -> None:
@@ -251,14 +253,10 @@ class Quality:
             above = self.adapter.ladder[self.adapter.ladder.index(quality) - 1]
             self._change(Step(above, f"{quality.name} does not load", up=True))
 
-    def _nearly_there(self, piece: Piece) -> bool:
-        progress = piece.job.progress
-        return bool(progress.size) and progress.bytes >= 0.7 * progress.size
-
     def _watch_downloads(self) -> None:
         """A download that cannot make it in time is given up early and repeated in a smaller quality."""
         engine, adapter = self.engine, self.adapter
-        for piece in [piece for piece in engine.downloads.active if piece.num is not None]:
+        for piece in list(engine.downloads.active):
             job, progress = piece.job, piece.job.progress
             if progress.first is None:
                 engine.later(job.started + HUNG_SECONDS)
@@ -276,7 +274,9 @@ class Quality:
             rate = progress.bytes * 8e-6 / waited
             size = progress.size or piece.variant.mbps * piece.segment.duration * 125000
             left = max(0.0, size - progress.bytes) * 8e-6 / max(rate, 0.01)
-            if engine.now + left > self._last_moment(piece) and not self._nearly_there(piece):
+            # A part of the recording may be late because Twitch wrote it late: then a smaller one is no help.
+            slow = piece.num is not None or left > 0.5 * piece.segment.duration
+            if slow and engine.now + left > self._last_moment(piece) and not piece.nearly_there:
                 line = rate * len(engine.downloads.active)
                 adapter.note(Load(engine.now, engine.now - job.started, progress.first - job.started,
                                   progress.bytes * 8e-6, piece.segment.duration, done=False))
@@ -286,7 +286,10 @@ class Quality:
     def _last_moment(self, piece: Piece) -> float:
         """When a segment must be there so that no viewer runs dry."""
         engine = self.engine
-        before = SEGMENT_SECONDS * max(0, piece.num - (engine.live.num or piece.num - 1) - 1)
+        if piece.num is None:
+            before = engine.recording.before(piece)
+        else:
+            before = SEGMENT_SECONDS * max(0, piece.num - (engine.live.num or piece.num - 1) - 1)
         if not engine.played:
             return engine.began + START_SECONDS + before
         return engine.reserve.dry + before - JOIN

@@ -5,6 +5,7 @@ still does; what it brings later is thrown away. So nothing can hold up the engi
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -17,8 +18,8 @@ from dataclasses import asdict
 
 from . import bandwidth, play_hls, play_ts
 from .play_hls import Playlist, Segment, Variant
-from .play_http import Http, HttpStatus, Progress
-from .play_sources import Archive, Session, Twitch
+from .play_http import Http, Progress
+from .play_sources import Archive, Session, Temporary, Twitch
 from .play_state import Job, Known, Source
 from .play_ts import Picture, TsInfo, TsWriter
 from .play_video import Encoder, Target
@@ -26,7 +27,7 @@ from .play_video import Encoder, Target
 # A job may end by itself with a better reason than "took too long".
 GRACE_SECONDS = 0.3
 PLAYLIST_BYTES = 8_000_000  # the recording of a very long broadcast
-HEAD_BYTES = 8192  # the picture format is in the first packets of a segment
+HEAD_BYTES = 16384  # the picture format is in the first packets of a segment
 # Twitch keeps an unused session for 10 minutes.
 SESSION_SECONDS = 600.0
 # A stream that had to start again because the line got slow starts with what it found out, not with a measurement.
@@ -155,20 +156,14 @@ class World:
                 init = self.inits[segment.map_url] = self.http.get(segment.map_url, timeout=until - self.now())
             data = self.encoder.remux(init, data, limit=max(0.5, until - self.now()))
             if data is None:
-                raise ValueError("this part of the stream cannot be repacked")
+                raise Temporary("this part of the stream cannot be repacked")
         return one_axis(data, play_ts.inspect(data))
 
     def _head(self, job: Job, segment: Segment) -> TsInfo:
-        """What a segment looks like, from its first packets if the server hands out parts of it."""
+        """What a segment looks like, from its first packets."""
         if segment.map_url:
             return self._segment(job, segment)[1]
-        try:
-            data = self.http.get(segment.url, timeout=job.limit, headers={"Range": f"bytes=0-{HEAD_BYTES - 1}"})
-        except HttpStatus as answer:
-            if answer.status != 206:
-                raise
-            data = answer.body
-        return play_ts.inspect(data)
+        return play_ts.inspect(self.http.get(segment.url, timeout=job.limit, first=HEAD_BYTES))
 
     # --- pictures ---------------------------------------------------------------------------------
 
@@ -188,14 +183,17 @@ class World:
 
     def _made(self, job: Job, data: bytes | None) -> tuple[bytes, TsInfo]:
         if data is None:
-            raise TimeoutError if self.now() >= job.started + job.limit else ValueError("ffmpeg did not make it")
+            raise TimeoutError if self.now() >= job.started + job.limit else Temporary("ffmpeg did not make it")
         return data, play_ts.inspect(data)
 
     # --- the line, files ----------------------------------------------------------------------------
 
     def _measure(self, job: Job) -> float:
         """What is free on the line right now. With what the other streams load it is also what the line carries."""
-        result = self.measure()
+        try:
+            result = self.measure()
+        except RuntimeError as exc:
+            raise Temporary(str(exc)) from None
         if self.share is not None:
             others = sum(other["rate"] for other in self.share.others())
             auto = bandwidth.read_auto_quality(self.share.data_dir)
@@ -225,7 +223,7 @@ def one_axis(data: bytes, info: TsInfo) -> tuple[bytes, TsInfo]:
     if not jumps:
         return data, info
     edges = [0, *jumps, len(keys)]
-    first, last = max(zip(edges, edges[1:], strict=False), key=lambda part: part[1] - part[0])
+    first, last = max(itertools.pairwise(edges), key=lambda part: part[1] - part[0])
     half = data[keys[first][0] if first else 0:keys[last][0] if last < len(keys) else None]
     if first:
         half = data[:2 * play_ts.PACKET] + half  # Twitch writes the tables only once, at the very beginning

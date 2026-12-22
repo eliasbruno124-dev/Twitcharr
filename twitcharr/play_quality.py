@@ -26,6 +26,8 @@ UP_LOAD = 0.5
 # ... for this long. In the first minute a bad start measurement is corrected faster.
 UP_AFTER_SECONDS = 60.0
 UP_AFTER_START_SECONDS = 15.0
+# With twice that much room there is no doubt: after a short dip of the line the good picture is back soon.
+UP_EASY_SECONDS = 15.0
 START_PHASE_SECONDS = 60.0
 # The first segments after a step up are a trial: one slow one takes it back at once.
 TRIAL_SEGMENTS = 2
@@ -231,8 +233,9 @@ class Adapter:
         wait = self.up_wait
         if not self.up_fails and now - self.started < START_PHASE_SECONDS:
             wait = UP_AFTER_START_SECONDS
-        window = [load for load in self.loads if load.at >= now - min(wait, UP_AFTER_SECONDS)]
-        if now - self.changed < wait or len(window) < 4:
+        easy = UP_EASY_SECONDS * 2 ** self.up_fails
+        quiet = now - self.changed
+        if quiet < min(wait, easy):
             return None
         if any(o["rate"] < self.playing.mbps - 0.01 and o["can_up"] for o in others):
             return None  # a stream with less goes first
@@ -241,10 +244,19 @@ class Adapter:
         # stream just loaded at is a lower limit for the line.
         room = max(capacity, self.rate(5) + sum(rates)) - sum(rates) if others else 0.0
         for variant in self.ladder[:self.ladder.index(self.playing)]:
-            late = sum(1 for load in window if not load.done or self._predict(variant, load) >= need * load.duration)
-            if late <= 1 and (not others or variant.mbps * MARGIN <= room):
+            if others and variant.mbps * MARGIN > room:
+                continue
+            if quiet >= wait and self._late(variant, now - min(wait, UP_AFTER_SECONDS), need) <= 1 \
+                    or quiet >= easy and self._late(variant, now - UP_EASY_SECONDS, need / 2) == 0:
                 return Step(variant, "the line has room again", up=True)
         return None
+
+    def _late(self, variant, since: float, share: float) -> int:
+        """How many segments since then would have taken more than `share` of their duration in `variant`."""
+        window = [load for load in self.loads if load.at >= since]
+        if len(window) < 4:
+            return len(self.loads) + 2  # too few to tell
+        return sum(1 for load in window if not load.done or self._predict(variant, load) >= share * load.duration)
 
     def apply(self, step: Step, now: float) -> None:
         if step.up:

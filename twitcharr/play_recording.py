@@ -27,6 +27,8 @@ START_SECONDS = 6.0
 BEHIND_SECONDS = 4.0
 # The output is never further than this from the end of the recording.
 WINDOW_SECONDS = 100.0
+# A new part is noticed and loaded this long after it turned up in the index.
+NEXT_SECONDS = 2.0
 # So much is loaded ahead when it is there.
 AHEAD_SECONDS = 15.0
 # A recording that begins later than the broadcast differs from it by this much at most.
@@ -43,7 +45,8 @@ class Recording:
         self.again = 0.0  # next attempt to open it
         self.failures = 0
         self.archive: Archive | None = None
-        self.variant: Variant | None = None
+        self.quality: Variant | None = None  # of the live stream
+        self.variant: Variant | None = None  # the same here
         self.index: Playlist | None = None
         self.starts: list[float] = []  # broadcast time at the start of each part
         self.total = 0.0  # and at the end of the last one
@@ -87,6 +90,7 @@ class Recording:
                 self.state = "opening"
                 engine.start("archive", limit=ARCHIVE_LIMIT, done=self._opened)
         elif self.state == "open":
+            self._follow_quality()
             if self.taken is None or self.taken < engine.pause.began - 1.0:
                 self._load_index()  # the one from the last ad break says nothing about now
                 return
@@ -106,8 +110,8 @@ class Recording:
         quality = engine.quality.wanted()
         archive = job.result
         if job.error is None and archive.variants and quality is not None:
-            self.archive, self.variant, self.state = archive, play_quality.match(archive.variants, quality), "open"
-            self.failures = 0
+            self.archive, self.state, self.failures = archive, "open", 0
+            self.quality, self.variant = quality, play_quality.match(archive.variants, quality)
             return
         final = job.error is None or isinstance(job.error, NotAvailable | Offline)
         self.failures += 1
@@ -125,6 +129,24 @@ class Recording:
         for number in list(self.parts):
             self._drop(number)
         self.reset()
+
+    def _follow_quality(self) -> None:
+        """The stream changed its quality: go on with the same one here. The parts of all of them begin together."""
+        quality = self.engine.quality.wanted()
+        if quality is self.quality:
+            return
+        before, self.quality = self.variant, quality
+        self.variant = play_quality.match(self.archive.variants, quality)
+        if self.variant == before:
+            return
+        self.taken = None
+        if self.reading is not None:
+            self.engine.cancel(self.reading)
+            self.reading = None
+        for number, piece in list(self.parts.items()):
+            slower = self.variant.mbps < before.mbps and not piece.nearly_there
+            if piece.state == "new" or piece.state == "loading" and slower:
+                self._drop(number)
 
     def _load_index(self) -> None:
         """Again as soon as the next part should be in it."""
@@ -257,6 +279,11 @@ class Recording:
                 return
         self._load_index()
 
+    def before(self, piece: Piece) -> float:
+        """Seconds of content that go out before this part."""
+        number = next((n for n, part in self.parts.items() if part is piece), None)
+        return 0.0 if number is None or self.at is None else max(0.0, self.starts[number] - self.at)
+
     def _live_in(self, piece: Piece, live: Piece | None = None) -> float | None:
         """Where in this part the live content takes over, in seconds after its start."""
         live = live or self.engine.live.next_loaded()
@@ -328,7 +355,16 @@ class Recording:
             first = piece.start(engine.pos) + begin
             same_axis = abs(first - engine.pos) < WINDOW_SECONDS
             moment = engine.release_at(first + SEGMENT_SECONDS) if same_axis else engine.reserve.due
+        if engine.card.running and takeover is None:
+            moment = max(moment, self._steady_from(position))
         return Choice(piece, begin, finish, moment)
+
+    def _steady_from(self, position: float) -> float:
+        """From when on the output can go on here without running dry before the next part: one long card is better
+        than two short ones."""
+        if self.grown is None:
+            return self.engine.now
+        return self.grown + self.index.segments[-1].duration + NEXT_SECONDS - (self.total - position)
 
     def wrote(self, choice: Choice) -> None:
         number = next(n for n, part in self.parts.items() if part is choice.piece)
