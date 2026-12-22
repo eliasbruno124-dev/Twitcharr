@@ -348,3 +348,14 @@ def health_check(
         out["status"] = "degraded"
         out["degraded_reasons"] = failures
     return out
+
+
+def test_http_proxies(proxies: list[str], login: str = "") -> list[dict]:
+    """{"proxy": "host:port", "ok": bool, "country": "PT" or "", "seconds": float, "message": str} for each proxy."""
+    out = []
+    for proxy in proxies:
+        address = proxy.split("://", 1)[-1].rsplit("@", 1)[-1].strip("/")
+        result = test_proxies(f"httpproxy://{proxy.split('://', 1)[-1]}")[0]
+        out.append({"proxy": address, "ok": result["status"] == "ok", "country": "",
+                    "seconds": result.get("latency_ms", 0) / 1000, "message": result["status"]})
+    return out

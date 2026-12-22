@@ -234,7 +234,7 @@ def _wait_for_task_idle(
     task_id: str,
     *,
     previous_marker: tuple[str, str, str] = ("", "", ""),
-    max_seconds: int = 30,
+    max_seconds: float = 30,
 ) -> bool:
     """Wait until the newly-triggered task has actually run and gone idle.
 
@@ -464,6 +464,34 @@ def _expire_jellyfin_xmltv_cache(base: str, headers: dict[str, str]) -> dict[str
         return {"status": "error", "message": f"XMLTV cache refresh failed: {exc}"}
 
 
+def start_guide_refresh(
+    *,
+    base_url: str,
+    api_key: str,
+    safe_m3u_path: str = "",
+    ensure_tuner: bool = True,
+) -> dict[str, Any]:
+    """Start the guide refresh without waiting: {"status": "started" | "busy" | "error" | "skipped", "message", "marker"}."""
+    result = trigger_guide_refresh(base_url=base_url, api_key=api_key, safe_m3u_path=safe_m3u_path,
+                                   ensure_tuner=ensure_tuner, warm_images=False, wait_seconds=0)
+    status = "started" if result.get("status") in {"ok", "partial"} else result.get("status", "error")
+    return {"status": status, "message": result.get("message", ""),
+            "marker": {"task_id": result.get("task_id", ""), "previous": result.get("previous", [])}}
+
+
+def check_guide_refresh(*, base_url: str, api_key: str, marker: Any) -> str:
+    """How a refresh from `start_guide_refresh` is doing: "running", "done", "failed" or "unknown"."""
+    try:
+        resp = requests.get(f"{_normalize_url(base_url)}/ScheduledTasks", headers=_headers(api_key), timeout=6)
+        task = next(t for t in resp.json() if t.get("Id") == marker["task_id"])
+    except Exception:
+        return "unknown"
+    now = _task_execution_marker(task)
+    if str(task.get("State") or "").lower() != "idle" or list(now) == list(marker["previous"]):
+        return "running"
+    return "done" if now[2].lower() == "completed" else "failed"
+
+
 def trigger_guide_refresh(
     *,
     base_url: str,
@@ -471,6 +499,7 @@ def trigger_guide_refresh(
     safe_m3u_path: str = "",
     ensure_tuner: bool = True,
     warm_images: bool = True,
+    wait_seconds: float = 30,
 ) -> dict[str, Any]:
     """Trigger the Live TV guide refresh on Emby or Jellyfin.
 
@@ -546,6 +575,7 @@ def trigger_guide_refresh(
             headers,
             task_id,
             previous_marker=previous_marker,
+            max_seconds=wait_seconds,
         )
         warmup = (
             warm_live_tv_image_cache(base_url=base, api_key=key)
@@ -575,6 +605,7 @@ def trigger_guide_refresh(
             "task_id": task_id,
             "task_name": target.get("Name", ""),
             "guide_completed": guide_completed,
+            "previous": list(previous_marker),
             "tuner_update": tuner_update,
             "xmltv_cache": xmltv_cache,
             "image_cache": warmup,

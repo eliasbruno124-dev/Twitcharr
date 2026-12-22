@@ -151,7 +151,17 @@ class TwitchClient:
         self._fetched_logins: set[str] = set()
         # Logins Twitch did not answer for in this cycle (GraphQL error or a
         # truncated batch). Their channels must not be pruned as "not found".
-        self.lookup_failed: set[str] = set()
+        self.failed_logins: set[str] = set()
+        # Logins Twitch explicitly says do not exist.
+        self.missing_logins: set[str] = set()
+        # Discovery rules without a valid answer, and what the others found; keys from `rule_key`.
+        self.failed_rules: set[str] = set()
+        self.rule_logins: dict[str, list[str]] = {}
+
+    @property
+    def lookup_failed(self) -> set[str]:
+        """Everything Twitch left unanswered: true when anything is missing."""
+        return self.failed_logins | self.failed_rules
 
     def _headers(self) -> dict:
         return {
@@ -214,17 +224,18 @@ class TwitchClient:
             ]
             responses = self._post_gql(payload)
             if len(responses) < len(batch):
-                self.lookup_failed.update(batch[len(responses):])
+                self.failed_logins.update(batch[len(responses):])
             for login, item in zip(batch, responses):
                 self._fetched_logins.add(login)
                 errors = item.get("errors") or []
                 if errors:
                     logger.warning("Twitch GraphQL warning for %s: %s", login, errors[:1])
-                    self.lookup_failed.add(login)
+                    self.failed_logins.add(login)
                     continue
                 user = ((item.get("data") or {}).get("user") or None)
                 if not user:
                     logger.warning("Twitch channel not found: %s", login)
+                    self.missing_logins.add(login)
                     continue
 
                 normalized_login = (user.get("login") or login).lower()
@@ -286,7 +297,7 @@ class TwitchClient:
         except Exception:
             logger.exception("Twitch game-streams discovery failed for %r", name)
             # A failed discovery must not look like "these channels are gone".
-            self.lookup_failed.add(f"discovery:game:{name}")
+            self.failed_rules.add(rule_key({"type": "game", "value": name, "limit": limit}))
             return []
         edges = (((data or [{}])[0].get("data") or {}).get("game") or {}).get("streams") or {}
         out: list[str] = []
@@ -312,7 +323,7 @@ class TwitchClient:
         except Exception:
             logger.exception("Twitch top-streams discovery failed (lang=%r)", languages)
             # A failed discovery must not look like "these channels are gone".
-            self.lookup_failed.add("discovery:top")
+            self.failed_rules.add(rule_key({"type": "top", "languages": languages, "limit": limit}))
             return []
         edges = (((data or [{}])[0].get("data") or {}).get("streams") or {}).get("edges") or []
         out: list[str] = []
@@ -335,7 +346,7 @@ class TwitchClient:
         except Exception:
             logger.exception("Twitch channel search failed for %r", query)
             # A failed discovery must not look like "these channels are gone".
-            self.lookup_failed.add(f"discovery:search:{query}")
+            self.failed_rules.add(rule_key({"type": "search", "value": query, "limit": limit}))
             return []
         channels = (((data or [{}])[0].get("data") or {}).get("searchFor") or {}).get("channels") or {}
         out: list[str] = []
@@ -359,7 +370,18 @@ def _lower_existing(logins: Iterable[str], values: dict) -> list[str]:
     return [login.strip().lower() for login in logins if login and login.strip().lower() in values]
 
 
-def parse_login_list(raw: str) -> list[dict]:
+def rule_key(item: dict) -> str:
+    """One text per discovery rule, for example "top:de:25" or "game:just chatting:10"."""
+    if item["type"] == "login":
+        return item["value"]
+    if item["type"] == "top":
+        subject = ",".join(sorted(item.get("languages") or ()))
+    else:
+        subject = str(item["value"]).lower()
+    return ":".join(part for part in (item["type"], subject, str(item["limit"])) if part)
+
+
+def parse_login_list(raw: str, problems: list[str] | None = None) -> list[dict]:
     """Parse the textarea content into a list of resolution items.
 
     Returns a list of dicts. Each dict is one of:
@@ -395,6 +417,8 @@ def parse_login_list(raw: str) -> list[dict]:
         parsed = _parse_single_token(t)
         if parsed is not None:
             items.append(parsed)
+        elif problems is not None:
+            problems.append(f'"{t[:60]}" is not a channel name, an address or a rule.')
     return _dedup_items(items)
 
 
@@ -555,6 +579,8 @@ def resolve_logins(client: TwitchClient, items: list[dict]) -> tuple[list[str], 
         elif item["type"] == "search":
             candidates = client.search_channels(item["value"], limit=item["limit"])
 
+        if item["type"] != "login" and rule_key(item) not in client.failed_rules:
+            client.rule_logins[rule_key(item)] = list(candidates)
         item_profiles = item.get("profiles") or []
         for login in candidates:
             login = (login or "").strip().lower()

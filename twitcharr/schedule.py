@@ -356,6 +356,33 @@ def download_icalendar(broadcaster_id: str, *, session: requests.Session | None 
     return text
 
 
+def cached_schedules(channels: dict[str, str], data_dir: str, *, now: datetime | None = None) -> dict:
+    """Upcoming schedule occurrences per login from the disk cache, without any request."""
+    now = now or datetime.now(timezone.utc)
+    window_end = now + timedelta(days=SCHEDULE_HORIZON_DAYS)
+    cache = _load_cache(cache_path(data_dir))
+    out: dict[str, list[ScheduleSegment]] = {}
+    for login, user_id in channels.items():
+        item = cache.get(login)
+        if not isinstance(item, dict) or item.get("user_id") != user_id or not item.get("ical"):
+            continue
+        try:
+            segments = parse_icalendar(item["ical"], window_start=now, window_end=window_end)
+        except Exception:
+            logger.warning("Could not read the Twitch schedule of %s", login, exc_info=True)
+            continue
+        if segments:
+            out[login] = segments
+    return out
+
+
+def refresh_schedules(channels: dict[str, str], data_dir: str, *, budget: float = 8.0, limit: int = 40) -> bool:
+    """Download the plans that are due. True if one of them changed."""
+    before = cached_schedules(channels, data_dir)
+    load_schedules(channels, data_dir)
+    return cached_schedules(channels, data_dir) != before
+
+
 def load_schedules(
     channels: dict[str, str],
     data_dir: str,

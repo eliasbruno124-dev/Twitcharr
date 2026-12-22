@@ -306,3 +306,9 @@ def sync_recordings(
         elif a["action"] in {"error", "stop-failed"}:
             logger.warning("Twitcharr recording %s: %s", a["login"], a.get("error"))
     return state, actions
+
+
+def release_recordings(state: dict[str, dict], *, base_url: str, api_key: str, budget: float = 6.0) -> dict[str, dict]:
+    """End every recording Twitcharr started; returns what could not be ended ({} = all done)."""
+    left, _actions = sync_recordings(base_url=base_url, api_key=api_key, entries=[], wanted=set(), recordings=state)
+    return left

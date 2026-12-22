@@ -189,7 +189,7 @@ def _latest_release_asset() -> dict[str, str | int]:
     }
 
 
-def update_ttvlol(data_dir: str, *, force: bool = False) -> TtvlolUpdateResult:
+def update_ttvlol(data_dir: str, *, force: bool = False, timeout: float = 10.0) -> TtvlolUpdateResult:
     """Install the newest stable upstream release after SHA-256 verification.
 
     `force=True` reinstalls the newest asset; verification remains mandatory.
@@ -290,6 +290,11 @@ def update_ttvlol(data_dir: str, *, force: bool = False) -> TtvlolUpdateResult:
         etag=new_etag,
         sha256=actual_sha256,
     )
+
+
+def usable(data_dir: str) -> bool:
+    """True if twitch.py is installed and the installed Streamlink can load it."""
+    return os.path.exists(plugin_file(data_dir))
 
 
 def info(data_dir: str) -> dict:
