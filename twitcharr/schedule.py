@@ -10,9 +10,10 @@ dates (EXDATE) and moved occurrences (RECURRENCE-ID). `parse_icalendar`
 expands them into concrete occurrences inside a time window.
 
 Schedules change rarely, so the raw calendar of each channel is cached on
-disk and fetched again only after SCHEDULE_CACHE_SECONDS. The occurrences are
-expanded from the cached text on every guide build, so the guide stays right
-as time passes without asking Twitch again.
+disk and fetched again about once an hour. The occurrences are expanded from
+the cached text on every guide build (`cached_schedules`), so the guide stays
+right as time passes without asking Twitch again, and never waits for it:
+`refresh_schedules` runs on its own, after the live check.
 """
 
 from __future__ import annotations
@@ -23,26 +24,40 @@ import os
 import re
 import tempfile
 import time
+import zlib
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from typing import Callable, Iterable
+from datetime import UTC, datetime, timedelta
 
 import requests
+
+from . import web
+from .text_clean import clean_text
 
 logger = logging.getLogger(__name__)
 
 ICALENDAR_URL = "https://api.twitch.tv/helix/schedule/icalendar"
-SCHEDULE_CACHE_SECONDS = 60 * 60
+# A calendar is fetched again after 45 to 75 minutes. Every channel has its own
+# time in that range: loaded together once, they do not expire together.
+SCHEDULE_CACHE_SECONDS = 45 * 60
+SCHEDULE_SPREAD_SECONDS = 30 * 60
 SCHEDULE_RETRY_SECONDS = 10 * 60
+# Channels of a discovery rule come and go; their calendars stay this long after the last download.
+UNUSED_SECONDS = 3 * 60 * 60
 SCHEDULE_HORIZON_DAYS = 7
 REQUEST_TIMEOUT_SECONDS = 5
-# Guide builds also run inside synchronous plugin actions: never spend more
-# than this on schedule downloads in one build. Channels left over keep their
-# cached calendar and are fetched in the next build.
+PARALLEL = 4
+# For all downloads of one call together. Channels left over keep their cached
+# calendar and are fetched by the next call.
 FETCH_BUDGET_SECONDS = 8
+FETCH_LIMIT = 40
 MAX_CALENDAR_BYTES = 256 * 1024
 MAX_RRULE_STEPS = 5000
 CACHE_FILE_NAME = "schedule_cache.json"
+# Entry of the cache file for the service as a whole; no channel can have this name.
+SERVICE = "."
 
 _WEEKDAYS = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
 _DATETIME_RE = re.compile(r"^(\d{8})(?:T(\d{6}))?(Z)?$")
@@ -124,9 +139,9 @@ def _zone(tzid: str | None):
         from zoneinfo import ZoneInfo
 
         return ZoneInfo(name)
-    except Exception:
+    except (KeyError, ValueError, OSError):
         logger.debug("Unknown schedule time zone %r, using UTC", tzid)
-        return timezone.utc
+        return UTC
 
 
 def _parse_dt(value: str, tzid: str | None) -> tuple[datetime, object] | None:
@@ -140,12 +155,12 @@ def _parse_dt(value: str, tzid: str | None) -> tuple[datetime, object] | None:
     except ValueError:
         return None
     if utc:
-        return parsed, timezone.utc
-    return parsed, _zone(tzid) or timezone.utc
+        return parsed, UTC
+    return parsed, _zone(tzid) or UTC
 
 
 def _to_utc(naive: datetime, zone) -> datetime:
-    return naive.replace(tzinfo=zone).astimezone(timezone.utc)
+    return naive.replace(tzinfo=zone).astimezone(UTC)
 
 
 def _parse_rrule(value: str) -> dict:
@@ -177,9 +192,9 @@ def _rrule_occurrences(start: datetime, rule: dict, zone, limit: datetime) -> It
         parsed = _parse_dt(rule["UNTIL"], None)
         if parsed:
             naive, until_zone = parsed
-            if until_zone is timezone.utc and rule["UNTIL"].endswith("Z"):
+            if until_zone is UTC and rule["UNTIL"].endswith("Z"):
                 # UNTIL in UTC: compare in the event's own zone.
-                naive = naive.replace(tzinfo=timezone.utc).astimezone(zone).replace(tzinfo=None)
+                naive = naive.replace(tzinfo=UTC).astimezone(zone).replace(tzinfo=None)
             if len(rule["UNTIL"].strip()) == 8:
                 naive = naive.replace(hour=23, minute=59, second=59)
             until = naive
@@ -247,9 +262,9 @@ def parse_icalendar(text: str, *, window_start: datetime, window_end: datetime) 
         elif name == "RRULE":
             current["RRULE"] = _parse_rrule(value)
         elif name == "SUMMARY":
-            current["title"] = _unescape(value)
+            current["title"] = clean_text(_unescape(value), 255)
         elif name == "CATEGORIES":
-            current["category"] = _unescape(value.split(",")[0]) if value else ""
+            current["category"] = clean_text(_unescape(value.split(",")[0]), 255)
         elif name == "UID":
             current["uid"] = value.strip()
         elif name == "STATUS":
@@ -322,24 +337,42 @@ def _load_cache(path: str) -> dict:
 
 def _save_cache(path: str, data: dict) -> None:
     directory = os.path.dirname(path) or "."
+    tmp = ""
     try:
         os.makedirs(directory, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".schedule_cache.", dir=directory)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            # Dispatcharr's containers may read it as another user; mkstemp makes it private.
+            os.fchmod(handle.fileno(), 0o644)
             json.dump(data, handle, ensure_ascii=False)
         os.replace(tmp, path)
     except OSError:
         logger.warning("Could not write the Twitch schedule cache %s", path, exc_info=True)
+        if tmp and os.path.exists(tmp):
+            os.unlink(tmp)
 
 
-def download_icalendar(broadcaster_id: str, *, session: requests.Session | None = None) -> str:
+def _entry(cache: dict, login: str) -> dict:
+    item = cache.get(login)
+    return item if isinstance(item, dict) else {}
+
+
+def _stamp(item: dict, key: str) -> float:
+    value = item.get(key)
+    return float(value) if isinstance(value, (int, float)) else 0.0
+
+
+def download_icalendar(broadcaster_id: str, *, session: requests.Session | None = None,
+                       seconds: float = REQUEST_TIMEOUT_SECONDS) -> str:
     """Raw iCalendar of one channel. A channel without schedule gives ""."""
-    http = session or requests
-    resp = http.get(
+    resp = web.request(
+        "GET",
         ICALENDAR_URL,
+        seconds=seconds,
+        max_bytes=MAX_CALENDAR_BYTES,
+        session=session,
         params={"broadcaster_id": broadcaster_id},
         headers={"User-Agent": "Mozilla/5.0 Twitcharr", "Accept": "text/calendar"},
-        timeout=REQUEST_TIMEOUT_SECONDS,
     )
     if resp.status_code == 404:
         return ""
@@ -347,27 +380,47 @@ def download_icalendar(broadcaster_id: str, *, session: requests.Session | None 
         raise RuntimeError(f"Twitch schedule request failed ({resp.status_code})")
     # Twitch sends "text/calendar" without a charset, so requests would
     # decode as ISO-8859-1 and garble emoji titles. iCalendar is UTF-8.
-    resp.encoding = "utf-8"
-    text = resp.text or ""
-    if len(text) > MAX_CALENDAR_BYTES:
-        raise RuntimeError("Twitch schedule too large")
+    text = resp.content.decode("utf-8", errors="replace")
     if text.strip() and "BEGIN:VCALENDAR" not in text[:200].upper():
         raise RuntimeError("Twitch schedule is not an iCalendar")
     return text
 
 
-def cached_schedules(channels: dict[str, str], data_dir: str, *, now: datetime | None = None) -> dict:
-    """Upcoming schedule occurrences per login from the disk cache, without any request."""
-    now = now or datetime.now(timezone.utc)
-    window_end = now + timedelta(days=SCHEDULE_HORIZON_DAYS)
+def _within(seconds: float, since: float, now: float) -> bool:
+    """A time in the future does not count: the clock was set back since."""
+    return 0 <= now - since < seconds
+
+
+def _due(login: str, user_id: str, item: dict, now: float) -> bool:
+    if _within(SCHEDULE_RETRY_SECONDS, _stamp(item, "failed_at"), now):
+        return False
+    lifetime = SCHEDULE_CACHE_SECONDS + zlib.crc32(login.encode()) % SCHEDULE_SPREAD_SECONDS
+    return item.get("user_id") != user_id or not _within(lifetime, _stamp(item, "fetched_at"), now)
+
+
+def _segments(text: str, now: datetime) -> list[ScheduleSegment]:
+    return parse_icalendar(text, window_start=now, window_end=now + timedelta(days=SCHEDULE_HORIZON_DAYS))
+
+
+def cached_schedules(
+    channels: dict[str, str],
+    data_dir: str,
+    *,
+    now: datetime | None = None,
+) -> dict[str, list[ScheduleSegment]]:
+    """Upcoming schedule occurrences per login, from the last downloads only.
+
+    `channels` maps login -> Twitch user id.
+    """
+    now = now or datetime.now(UTC)
     cache = _load_cache(cache_path(data_dir))
     out: dict[str, list[ScheduleSegment]] = {}
     for login, user_id in channels.items():
-        item = cache.get(login)
-        if not isinstance(item, dict) or item.get("user_id") != user_id or not item.get("ical"):
+        item = _entry(cache, login)
+        if item.get("user_id") != user_id or not item.get("ical"):
             continue
         try:
-            segments = parse_icalendar(item["ical"], window_start=now, window_end=window_end)
+            segments = _segments(item["ical"], now)
         except Exception:
             logger.warning("Could not read the Twitch schedule of %s", login, exc_info=True)
             continue
@@ -376,11 +429,103 @@ def cached_schedules(channels: dict[str, str], data_dir: str, *, now: datetime |
     return out
 
 
-def refresh_schedules(channels: dict[str, str], data_dir: str, *, budget: float = 8.0, limit: int = 40) -> bool:
-    """Download the plans that are due. True if one of them changed."""
-    before = cached_schedules(channels, data_dir)
-    load_schedules(channels, data_dir)
-    return cached_schedules(channels, data_dir) != before
+def refresh_schedules(
+    channels: dict[str, str],
+    data_dir: str,
+    *,
+    budget: float = FETCH_BUDGET_SECONDS,
+    limit: int = FETCH_LIMIT,
+    now: datetime | None = None,
+    session: requests.Session | None = None,
+    downloader: Callable[[str], str] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> bool:
+    """Download the calendars that are due. True if a plan in the guide's window changed.
+
+    Takes at most `budget` seconds and `limit` calendars, the oldest first. A
+    failed download keeps the cached calendar and waits SCHEDULE_RETRY_SECONDS
+    before the next try; if all of them fail, everything waits that long.
+    """
+    now = now or datetime.now(UTC)
+    stamp = now.timestamp()
+    path = cache_path(data_dir)
+    cache = _load_cache(path)
+    if _within(SCHEDULE_RETRY_SECONDS, _stamp(_entry(cache, SERVICE), "failed_at"), stamp):
+        return False
+    due = [login for login, user_id in channels.items()
+           if user_id and _due(login, user_id, _entry(cache, login), stamp)]
+    due.sort(key=lambda login: _stamp(_entry(cache, login), "fetched_at"))
+    loaded, failed = _download(due[:limit], channels, clock() + budget, clock, session, downloader)
+
+    changed = False
+    for login, text in loaded.items():
+        before = _entry(cache, login)
+        old = before.get("ical") if before.get("user_id") == channels[login] else ""
+        changed = changed or _differs(old or "", text, now)
+        cache[login] = {"user_id": channels[login], "fetched_at": int(stamp), "ical": text}
+    for login in failed:
+        cache[login] = {**_entry(cache, login), "failed_at": int(stamp)}
+    if loaded or failed:
+        cache.pop(SERVICE, None)
+    if _is_down(loaded, failed):
+        cache[SERVICE] = {"failed_at": int(stamp)}
+
+    unused = [login for login in cache if login not in channels and not any(
+        _within(UNUSED_SECONDS, _stamp(_entry(cache, login), key), stamp) for key in ("fetched_at", "failed_at"))]
+    for login in unused:
+        del cache[login]
+    if loaded or failed or unused:
+        _save_cache(path, cache)
+    return changed
+
+
+def _is_down(loaded: dict[str, str], failed: list[str]) -> bool:
+    """Several failures and not one success: it is Twitch's schedule service, not these channels."""
+    return len(failed) >= PARALLEL and not loaded
+
+
+def _download(
+    logins: list[str],
+    channels: dict[str, str],
+    deadline: float,
+    clock: Callable[[], float],
+    session: requests.Session | None,
+    downloader: Callable[[str], str] | None,
+) -> tuple[dict[str, str], list[str]]:
+    """The calendars that arrived before `deadline`, and the channels whose download failed."""
+    loaded: dict[str, str] = {}
+    failed: list[str] = []
+    sessions = web.SessionPool()
+
+    def fetch(login: str) -> None:
+        seconds = min(REQUEST_TIMEOUT_SECONDS, deadline - clock())
+        if seconds <= 0 or _is_down(loaded, failed):
+            return
+        try:
+            if downloader:
+                loaded[login] = downloader(channels[login])
+                return
+            with nullcontext(session) if session else sessions.session() as http:
+                loaded[login] = download_icalendar(channels[login], session=http, seconds=seconds)
+        except Exception as exc:  # noqa: BLE001 - whatever went wrong, the cached calendar stays
+            why = web.reason(exc) if isinstance(exc, requests.RequestException) else exc
+            logger.info("Twitch schedule for %s not loaded (%s); keeping the cached one", login, why)
+            failed.append(login)
+
+    if logins:
+        with ThreadPoolExecutor(max_workers=1 if session else PARALLEL) as pool:
+            list(pool.map(fetch, logins))
+    return loaded, failed
+
+
+def _differs(old: str, new: str, now: datetime) -> bool:
+    """Whether the guide would look different. Twitch writes the time of the request into every calendar."""
+    if old == new:
+        return False
+    try:
+        return _segments(old, now) != _segments(new, now)
+    except Exception:  # noqa: BLE001 - unreadable: `cached_schedules` reports it
+        return True
 
 
 def load_schedules(
@@ -392,58 +537,6 @@ def load_schedules(
     downloader: Callable[[str], str] | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, list[ScheduleSegment]]:
-    """Upcoming schedule occurrences per login.
-
-    `channels` maps login -> Twitch user id. Calendars older than
-    SCHEDULE_CACHE_SECONDS are downloaded again within FETCH_BUDGET_SECONDS;
-    a failed download keeps the cached calendar and waits
-    SCHEDULE_RETRY_SECONDS before the next try.
-    """
-    now = now or datetime.now(timezone.utc)
-    window_end = now + timedelta(days=SCHEDULE_HORIZON_DAYS)
-    path = cache_path(data_dir)
-    cache = _load_cache(path)
-    stamp = now.timestamp()
-    download = downloader or (lambda uid: download_icalendar(uid, session=session))
-
-    changed = False
-    deadline = clock() + FETCH_BUDGET_SECONDS
-    for login, user_id in channels.items():
-        if not user_id:
-            continue
-        item = cache.get(login) if isinstance(cache.get(login), dict) else {}
-        fresh = (
-            item.get("user_id") == user_id
-            and stamp - float(item.get("fetched_at") or 0) < SCHEDULE_CACHE_SECONDS
-        )
-        retry_wait = stamp - float(item.get("failed_at") or 0) < SCHEDULE_RETRY_SECONDS
-        if fresh or retry_wait or clock() >= deadline:
-            continue
-        try:
-            text = download(user_id)
-        except Exception as exc:
-            logger.info("Twitch schedule for %s not loaded (%s); keeping the cached one", login, exc)
-            item = dict(item)
-            item["failed_at"] = int(stamp)
-            cache[login] = item
-            changed = True
-            continue
-        cache[login] = {"user_id": user_id, "fetched_at": int(stamp), "ical": text}
-        changed = True
-
-    if changed:
-        _save_cache(path, cache)
-
-    out: dict[str, list[ScheduleSegment]] = {}
-    for login, user_id in channels.items():
-        item = cache.get(login)
-        if not isinstance(item, dict) or item.get("user_id") != user_id or not item.get("ical"):
-            continue
-        try:
-            segments = parse_icalendar(item["ical"], window_start=now, window_end=window_end)
-        except Exception:
-            logger.warning("Could not read the Twitch schedule of %s", login, exc_info=True)
-            continue
-        if segments:
-            out[login] = segments
-    return out
+    """`refresh_schedules` and then `cached_schedules`, for actions that may take a few seconds."""
+    refresh_schedules(channels, data_dir, now=now, session=session, downloader=downloader, clock=clock)
+    return cached_schedules(channels, data_dir, now=now)

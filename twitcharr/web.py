@@ -15,6 +15,8 @@ from __future__ import annotations
 import socket
 import threading
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import requests
@@ -98,6 +100,21 @@ class Session(requests.Session):
                 socket.socket.shutdown(connection.sock, socket.SHUT_RDWR)
             except (AttributeError, OSError, TypeError, ValueError):
                 pass
+
+
+class SessionPool:
+    """Sessions for threads that work side by side: each keeps its connection open for the next request."""
+
+    def __init__(self) -> None:
+        self._idle: list[Session] = []
+
+    @contextmanager
+    def session(self) -> Iterator[Session]:
+        session = self._idle.pop() if self._idle else Session()
+        try:
+            yield session
+        finally:
+            self._idle.append(session)
 
 
 class _Worker(threading.Thread):

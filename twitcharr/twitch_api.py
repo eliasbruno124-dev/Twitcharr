@@ -21,6 +21,7 @@ import re
 import time
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -164,7 +165,7 @@ class TwitchClient:
 
     def __init__(self, *, session: requests.Session | None = None):
         self._session = session
-        self._sessions: list[web.Session] = []
+        self._sessions = web.SessionPool()
         self._users: dict[str, TwitchUser] = {}
         self._streams: dict[str, TwitchStream] = {}
         self._games: dict[str, TwitchGame] = {}
@@ -247,18 +248,15 @@ class TwitchClient:
             if stop:
                 results[index] = stop[0]
                 return
-            session = self._session or (self._sessions.pop() if self._sessions else web.Session())
             try:
-                results[index] = self._post_gql(payloads[index], session=session, deadline=deadline)
+                with nullcontext(self._session) if self._session else self._sessions.session() as session:
+                    results[index] = self._post_gql(payloads[index], session=session, deadline=deadline)
                 answered.append(index)
             except Exception as exc:  # noqa: BLE001 - handed to the caller, the other requests go on
                 results[index] = exc
                 failed.append(index)
                 if isinstance(exc, _Throttled) or (len(failed) >= PARALLEL and not answered):
                     stop.append(exc)
-            finally:
-                if session is not self._session:
-                    self._sessions.append(session)
 
         # Start anywhere: when time or Twitch's patience runs out, it must not hit the same channels in every check.
         first = random.randrange(len(payloads))
