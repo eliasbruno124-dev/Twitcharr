@@ -336,8 +336,7 @@ class Engine:
             if self.pause is not None and before is not None and JOIN < start + choice.begin - before < AXIS_SECONDS:
                 self.pause.missing += start + choice.begin - before
             if self.pause is not None and piece.feed.kind is not None and piece.num not in self.sessions.main.seen:
-                self.pause.bridged += seconds
-                self.pause.proxied += seconds if piece.feed.kind == STANDBY else 0.0
+                self.pause.others[piece.feed.kind] += seconds
             self.live.wrote(piece, before)
             self.recording.reset()
             self._pause_passed(piece)
@@ -346,6 +345,9 @@ class Engine:
 
     def _watch_ads(self) -> None:
         main = self.sessions.main
+        if main is None and self.pause is not None:
+            self.pause = None  # its session has ended with the broadcast
+            self.card.clear()
         if main is None or not self.quality.chosen:
             return
         if self.pause is None:
@@ -374,8 +376,9 @@ class Engine:
         self.pause = None
         self.sessions.remember_at = self.now  # with what the recording has shown
         self.card.clear()
+        proxied = pause.others[STANDBY]
         parts = [f"{seconds:.0f} s {name}" for seconds, name in
-                 ((pause.bridged - pause.proxied, "from another session"), (pause.proxied, "over a ttv.lol proxy"),
+                 ((pause.others.total() - proxied, "from another session"), (proxied, "over a ttv.lol proxy"),
                   (pause.recorded, "from the recording"),
                   (pause.card, "of the card"), (0.0 if pause.card else pause.missing, "are missing")) if seconds >= 0.5]
         self.log(f"ad break over, the live stream goes on ({' and '.join(parts) or 'nothing is missing'})")

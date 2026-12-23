@@ -148,8 +148,8 @@ class Quality:
                 or self.heading or self.heads >= HEAD_TRIES):
             return
         feed = main if main.newest is not None else engine.bridge.feed
-        if feed is None:
-            return  # while only ads are listed there is nothing to look at
+        if feed is None or play_quality.match(feed.session.variants, top).name != top.name:
+            return  # only ads are listed, or this session lacks the best quality: there is nothing to look at
         known = feed.known.get(top.name)
         if known:
             self.heading, self.heads = True, self.heads + 1
@@ -175,7 +175,7 @@ class Quality:
         if piece.variant.name != top.name:
             picture = self.pictures.get(top.name)
             if picture is None:
-                return False
+                return self.guessed  # until a piece of the best quality shows the true one
         elif picture is not None:
             self.pictures[top.name] = picture
         self._set_format(picture, top, piece.info)
@@ -221,7 +221,7 @@ class Quality:
     def convert(self) -> None:
         """Loaded pieces become ready, usually at once. One with another picture is converted first."""
         engine = self.engine
-        pieces = [*(engine.live.pieces[n] for n in sorted(engine.live.pieces)), *engine.recording.parts.values()]
+        pieces = self._in_order()
         busy = any(piece.state == "scaling" for piece in pieces)
         for piece in pieces:
             # Two that arrive almost together: the one that goes out first is converted first.
@@ -238,6 +238,14 @@ class Quality:
             elif not busy:
                 busy = True
                 self._scale(piece)
+
+    def _in_order(self) -> list[Piece]:
+        """The pieces at hand as they go out: what is left from before an ad, the recording, the content after it."""
+        live = self.engine.live
+        numbers = sorted(live.pieces)
+        joined = sum(number == (live.num or 0) + place for place, number in enumerate(numbers, 1))
+        return [*(live.pieces[number] for number in numbers[:joined]), *self.engine.recording.parts.values(),
+                *(live.pieces[number] for number in numbers[joined:])]
 
     def _scale(self, piece: Piece) -> None:
         piece.state = "scaling"
@@ -320,8 +328,10 @@ class Quality:
         for piece in list(engine.downloads.active):
             job, progress = piece.job, piece.job.progress
             if progress.first is None:
-                engine.later(min(job.started + HUNG_SECONDS, engine.now + WATCH_SECONDS))
-                if engine.now >= job.started + HUNG_SECONDS and piece.tries < 2:
+                engine.later(engine.now + WATCH_SECONDS)
+                if engine.now < job.started + HUNG_SECONDS:
+                    engine.later(job.started + HUNG_SECONDS)
+                elif piece.tries < 2:
                     engine.downloads.stop(piece)
                     engine.downloads.failed(piece, "no answer")
                 continue

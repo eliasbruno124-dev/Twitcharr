@@ -7,9 +7,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from .play_hls import AdWatch
 from .play_sessions import HUNG_SECONDS, SESSION_LIMIT, SPARE_SECONDS
 from .play_sources import Offline, Session
-from .play_state import JOIN, Feed, Job, Pause, Source, reason
+from .play_state import Feed, Job, Pause, Source, reason
 
 if TYPE_CHECKING:
     from .play_engine import Engine
@@ -25,6 +26,8 @@ AGAIN_SECONDS = 1.0
 MOST_FAILURES = 5  # in one break
 # So many failed requests for its playlist in a row are the end of a session.
 GIVE_UP_ERRORS = 5
+# Less than this of a break from one kind of session is no help: many have some content first, and then the ads.
+HELP_SECONDS = 10.0
 
 # The session over a public proxy (`Standby`).
 STANDBY = -1  # its `Feed.kind`
@@ -51,7 +54,7 @@ class Bridge:
         self.engine = engine
         self.standby = Standby(engine)
         self.kinds = engine.options.types.against_ads
-        self.first = 0  # the kind to begin with: the one that helped last
+        self.first = 0  # the kind to begin with
         self.opening: list[Job] = []
         # in this ad break
         self.pause: Pause | None = None
@@ -62,8 +65,15 @@ class Bridge:
 
     @property
     def feed(self) -> Feed | None:
-        """The session that has what comes next, and no ad ahead."""
+        """The session that lists content, and no ad after it."""
         return next((feed for feed in self.feeds if self.engine.sessions.delivers(feed)), None)
+
+    @property
+    def enough(self) -> bool:
+        """The stream goes on with one of them. Not when a piece is missing before what it lists: another one may still
+        have that."""
+        feed, hole = self.feed, self.engine.live.hole
+        return feed is not None and (hole is None or hole > (feed.newest or 0))
 
     @property
     def trying(self) -> bool:
@@ -78,7 +88,7 @@ class Bridge:
     @property
     def holds(self) -> bool:
         """There is no need to load the same from the recording: a session has it, or may have it in a moment."""
-        if self.feed is not None:
+        if self.feed is not None and self.feed.after_ads is not None:  # not only the end of its ads
             return True
         until = self.engine.pause.began + ANSWER_SECONDS
         if not self.trying or any(feed.ahead for feed in self.feeds) or self.engine.now >= until:
@@ -94,33 +104,38 @@ class Bridge:
         engine = self.engine
         if not engine.options.adblock:
             return
+        if self.feeds and engine.pause is not self.pause:
+            self._learn()
+            self.feeds = []  # in the next break they get the ads like the first session
         if engine.pause is None:
-            if self.feeds and self.count == len(MOMENTS) and self.feed is None:
-                self.first = (self.first + self.count) % len(self.kinds)  # of a longer list the others next time
-            self.feeds = []
             self.standby.plan()
             return
         if engine.pause is not self.pause:
-            # The ones of the break before get the ads like the first session.
             self.pause, self.count, self.failures, self.open_at = engine.pause, 0, 0, 0.0
-            self.feeds = self.standby.join()
+            self.feeds = self.standby.join(self.pause)
         if engine.sessions.back and not engine.live.gap_ahead:
             return  # the break is over
-        feed = self.feed
-        if feed is not None and feed.kind != STANDBY:
-            self.first = feed.kind
-        for other in [feed] if feed is not None else self.feeds:
-            if self._worth_asking(other):
+        feed, enough = self.feed, self.enough
+        for other in self.feeds:
+            helps = other is feed or feed is None or not enough and other.answered is None
+            if helps and self._worth_asking(other):
                 engine.sessions.ask(other, engine.quality.wanted())
-        while feed is None and self._open_next():
+        while not enough and self._open_next():
             pass
         self.standby.plan()
 
+    def _learn(self) -> None:
+        """The next break begins with the kind that helped most in this one, or else with the next ones of a longer
+        list."""
+        seconds, kind = max((self.pause.others[kind], kind) for kind in range(len(self.kinds)))
+        if seconds >= HELP_SECONDS:
+            self.first = kind
+        elif self.count == len(MOMENTS):
+            self.first = (self.first + self.count) % len(self.kinds)
+
     @staticmethod
     def _worth_asking(feed: Feed) -> bool:
-        if feed.ended or feed.ahead and feed.watch.room <= JOIN:
-            return False
-        return feed.gone < MOST_GONE if feed.routes else feed.errors < GIVE_UP_ERRORS
+        return not feed.ended and (feed.gone < MOST_GONE if feed.routes else feed.errors < GIVE_UP_ERRORS)
 
     def _open_next(self) -> bool:
         engine, pause = self.engine, self.pause
@@ -180,8 +195,8 @@ class Standby:
         self.told = 0  # of these: in the log
         self.useless = 0  # breaks in a row in which it was no help
         # in this ad break, or in the last one
-        self.joined = False
-        self.spoiled = False  # it has ads in there
+        self.pause: Pause | None = None  # None = it is over, and what the session was good for is known
+        self.spoiled = False  # it has ads in there: the next proxy opens another one
         self.ads = False  # one of them had
         self.count = 0  # opened
 
@@ -190,22 +205,31 @@ class Standby:
         """There is none, or it plays nothing any more."""
         return self.feed is None or self.feed.ended or self.feed.gone >= MOST_GONE
 
+    @property
+    def doubtful(self) -> bool:
+        """Another one is needed: there is none, it has ads, or it does not load over any of the proxies. That is not
+        always their fault: one was dead over both of them while they served others (seen December 2026)."""
+        if self.lost or self.spoiled:
+            return True
+        if self.engine.pause is None:
+            return self.feed.errors >= 2 * len(self.feed.routes)  # nobody waits for it now
+        return bool(self.engine.sessions.trouble(self.feed))
+
     def plan(self) -> None:
-        engine, feed = self.engine, self.feed
-        if engine.pause is None and self.joined:
-            self._judge()
-        elif engine.pause is None and feed is not None:
-            self._keep(feed)
-        else:
-            if engine.pause is not None and feed is not None and feed.ahead:
-                self.spoiled = self.ads = True
-            while self._wanted():
-                self._open()
+        if self.engine.pause is None:
+            if self.pause is not None:
+                self._judge()
+            if self.feed is not None:
+                self._keep(self.feed)
+        elif self.feed is not None and self.feed.ahead:
+            self.spoiled = self.ads = True
+        while self._wanted():
+            self._open()
 
     def _wanted(self) -> bool:
-        """Another one is needed, and this is the moment to open it."""
+        """This is the moment to open another one."""
         engine, options = self.engine, self.engine.options
-        if not options.public_proxies or options.proxies or self.useless >= MOST_USELESS:
+        if not options.public_proxies or options.proxies or self.useless >= MOST_USELESS or not self.doubtful:
             return False
         moment = self.open_at
         if engine.pause is None:
@@ -213,11 +237,11 @@ class Standby:
                 return False
             moment = max(moment, engine.began + SETTLE_SECONDS)
         else:
-            if engine.bridge.feed is not None or self.count + len(self.opening) >= MOST_IN_A_BREAK:
+            if engine.bridge.enough or self.count + len(self.opening) >= MOST_IN_A_BREAK:
                 return False
-            if not self.lost and not (self.spoiled and not engine.bridge.answer_due):
-                return False  # it helps, or first one that needs no proxy is tried
-            if self.opening:  # a second proxy next to one that is slow or dead
+            if self.spoiled and engine.bridge.answer_due:
+                return False  # first one that needs no proxy is tried
+            if self.opening and engine.played:  # a second proxy next to one that is slow or dead
                 moment = max(moment, self.opening[-1].started + HUNG_SECONDS)
         if engine.now < moment:
             engine.later(moment)
@@ -241,7 +265,7 @@ class Standby:
             return
         feed = Feed(source.label, job.result, engine.now, via=source.via, routes=tuple(engine.options.public_proxies),
                     kind=STANDBY)
-        if self.lost or self.spoiled:
+        if self.doubtful:
             self.feed, self.spoiled, self.look_at = feed, False, engine.now
         if engine.pause is not None and engine.pause is engine.bridge.pause:
             self.count += 1
@@ -266,9 +290,8 @@ class Standby:
         if self.lost or engine.now - (feed.opened if feed.answered is None else feed.answered) >= SPARE_SECONDS:
             self.feed = None
             self._failed("its playlist does not load")
-            engine.again()
             return
-        if feed.answered is not None and not feed.errors:
+        if feed.answered is not None and not feed.errors and not self.spoiled:
             self.failures = self.told = 0
         if feed.polls or quality is None:
             return
@@ -279,27 +302,29 @@ class Standby:
         self.look_at = engine.now + KEEP_SECONDS
         engine.sessions.read_playlist(feed, quality)
 
-    def join(self) -> list[Feed]:
+    def join(self, pause: Pause) -> list[Feed]:
         """An ad break begins: from now on it is asked like the others."""
-        if self.joined:
+        if self.pause is not None:
             self._judge()
-        self.joined, self.spoiled, self.ads = True, False, False
+        self.pause, self.spoiled, self.ads = pause, False, False
         self.count, self.failures, self.open_at = 0, 0, 0.0
         feed = self.feed
         if feed is None:
             return []
         feed.opened = feed.fresh = self.engine.now
         feed.answered, feed.errors, feed.gone, feed.next_poll = None, 0, 0, 0.0
+        feed.watch = AdWatch()  # an ad in its last playlist is long over
         return [feed]
 
     def _judge(self) -> None:
-        """The break is over."""
-        self.joined = False
-        if self.feed is not None and self.feed.answered is not None and not self.spoiled:
+        """The break is over. A session that was no help stays until there is another one: a second break may follow."""
+        helped, self.pause = self.pause.others[STANDBY] >= HELP_SECONDS, None
+        self.spoiled = self.spoiled and not helped
+        if helped or self.feed is not None and self.feed.answered is not None and not self.spoiled:
             self.useless = 0
         elif self.ads:
             self.useless += 1
-        if self.feed is not None and self.spoiled:
-            self.feed = None
+        if self.spoiled:
             self._failed("it has the same ads")
-            self.engine.again()
+        if self.useless >= MOST_USELESS:
+            self.feed = None

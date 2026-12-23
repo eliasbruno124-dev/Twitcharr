@@ -1,6 +1,7 @@
 """The things the player works with: jobs, pieces of video, what a session lists, clocks. No decisions here."""
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 
 from .play_hls import AdWatch, Playlist, Segment, Variant
@@ -320,8 +321,7 @@ class Pause:
     began: float
     first: bool  # before any content: a pre-roll
     recorded: float = 0.0
-    bridged: float = 0.0
-    proxied: float = 0.0  # of that over a public proxy
+    others: Counter[int] = field(default_factory=Counter)  # seconds from other sessions, by `Feed.kind`
     card: float = 0.0
     missing: float = 0.0  # content that nothing could replace, with or without a card in its place
     length: float = 0.0  # as logged

@@ -215,8 +215,15 @@ class Live:
     @property
     def gap_ahead(self) -> bool:
         """The content at hand has a hole that is still to come."""
+        return self.hole is not None
+
+    @property
+    def hole(self) -> int | None:
+        """The first number that is missing in the content at hand. None = there is no hole in it."""
+        if self.num is None:
+            return None
         numbers = self.engine.sessions.listed(self.num)
-        return self.num is not None and bool(numbers) and numbers[-1] - self.num != len(numbers)
+        return next((wanted for wanted, number in enumerate(numbers, self.num + 1) if number != wanted), None)
 
     def next_loaded(self) -> Piece | None:
         """The first segment whose time stamps are known."""
