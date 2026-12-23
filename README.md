@@ -234,18 +234,18 @@ When an ad does come, Twitch names it in the playlist a few seconds before it
 begins. Twitcharr hands on every piece of video 8 seconds after it was published,
 so that is enough time to get the same content without the ad:
 
-1. From another session. One is opened as soon as the ad is announced, and if it
-   has no ad, the stream goes on from there.
-2. From the recording Twitch makes of the running stream. It has the same picture
+1. From a second session of the stream that has been running along over a
+   [public proxy](#public-proxies) since before the ad. In the countries these
+   proxies are in, Twitch shows few ads. If it has the ad as well or does not
+   answer, up to two new ones are opened over the proxies.
+2. From another session without a proxy, which is opened then, too.
+3. From the recording Twitch makes of the running stream. It has the same picture
    and the same time stamps, is a few seconds behind live and has no ads. The
    channel must have its recordings switched on and open to everyone. On 23
    December 2026, 37 of 64 live channels had one: 18 of 20 English and 14 of 30
    German ones, and 5 of 14 with few viewers. If the recording of a channel was
-   late once, its next streams stay up to 4 seconds further behind live.
-3. On a channel without a recording, from a session over a
-   [public proxy](#public-proxies) that has been running along since before the
-   ad. If that one has the ad as well, up to three more sessions without a proxy
-   and one over another proxy are tried.
+   late once, its next streams stay up to 4 seconds further behind live. On a
+   channel without one, two more sessions without a proxy are tried.
 4. If nothing helps, a card covers the break, in the picture format of the stream
    and with silence:
 
@@ -279,11 +279,11 @@ installation reads it once a day, so a change there needs no new version.
 #### Public proxies
 
 The ttv.lol project runs HTTP proxies in countries where Twitch shows few ads.
-Twitcharr uses them on channels without a recording: 15 seconds after the start it
-opens a second session of the stream over such a proxy, and that one takes over
-when the first one gets an ad. How it is opened matters. On 23 December 2026, 8 of
-9 sessions that were opened as an embedded player had no ad in a break, but none
-of 69 that were opened as the website.
+15 seconds after the start of a stream Twitcharr opens a second session of it over
+such a proxy, and that one takes over when the first one gets an ad. How it is
+opened matters. On 23 December 2026, 8 of 9 sessions that were opened as an
+embedded player had no ad in a break, but none of 69 that were opened as the
+website.
 
 Not every server behind these proxies works all the time: on that day one of three
 did not answer. Twitcharr then takes the next one after 0.4 seconds, and it keeps

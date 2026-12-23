@@ -178,11 +178,12 @@ class Bridge:
 
 
 class Standby:
-    """A session over a public proxy of ttv.lol, for the ad breaks of a channel without a recording.
+    """A session over a public proxy of ttv.lol, for the ad breaks.
 
     Twitch sells few ads in the countries these proxies are in. As an embedded player such a session was free of them in
     8 of 9 breaks, as the website in none of 69 (measured December 2026). The proxies do not always answer, so it is
-    opened before the break and read over whichever of them does.
+    opened before the break and read over whichever of them does. It comes before the recording, which many channels do
+    not have and which is sometimes too late: in 3 of 15 breaks for some seconds.
     """
 
     def __init__(self, engine: Engine) -> None:
@@ -247,8 +248,8 @@ class Standby:
         if engine.now < moment:
             engine.later(moment)
             return False
-        engine.recording.look()
-        return engine.recording.state == "none"
+        engine.recording.look()  # that there is none should be known before the first break, too
+        return True
 
     def _open(self) -> None:
         options = self.engine.options
@@ -314,7 +315,7 @@ class Standby:
         if feed is None:
             return []
         feed.opened = feed.fresh = self.engine.now
-        feed.answered, feed.errors, feed.gone, feed.next_poll = None, 0, 0, 0.0
+        feed.answered, feed.errors, feed.gone, feed.failing, feed.next_poll = None, 0, 0, None, 0.0
         feed.watch = AdWatch()  # an ad in its last playlist is long over
         return [feed]
 

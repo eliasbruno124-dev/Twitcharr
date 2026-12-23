@@ -152,14 +152,14 @@
       "label": "Ad blocker",
       "type": "boolean",
       "default": true,
-      "description": "When Twitch puts ads into the stream, Twitcharr plays the same moment from the channel's running recording or from another session that has no ads, and returns to the live picture afterwards. If neither works, an 'Ad break' card with a countdown keeps the picture moving. Turn off to do without the recording, other sessions and proxies: the card then stands for the whole ad break. The ads themselves are never shown, because a change of the picture format can end the playback in Emby and Jellyfin."
+      "description": "When Twitch puts ads into the stream, Twitcharr plays the same moment from another session that has no ads or from the channel's running recording, and returns to the live picture afterwards. If neither works, an 'Ad break' card with a countdown keeps the picture moving. Turn off to do without the recording, other sessions and proxies: the card then stands for the whole ad break. The ads themselves are never shown, because a change of the picture format can end the playback in Emby and Jellyfin."
     },
     {
       "id": "public_proxies",
       "label": "Public ttv.lol proxies in ad breaks",
       "type": "boolean",
       "default": true,
-      "description": "For channels without a recording, while the ad blocker is on. A second session of the stream runs through a public HTTP proxy of the ttv.lol project, in a country where Twitch shows few ads, and takes over during an ad break. It asks for a small playlist every 45 seconds, more often during a break. The video always comes straight from Twitch. Volunteers run these proxies, and Twitcharr does not belong to that project; turn this off to do without them."
+      "description": "While the ad blocker is on, a second session of every stream runs through a public HTTP proxy of the ttv.lol project, in a country where Twitch shows few ads, and takes over during an ad break. It asks for a small playlist every 20 seconds, and every 2 seconds during a break. The video always comes straight from Twitch. Volunteers run these proxies, and Twitcharr does not belong to that project; turn this off to do without them."
     },
     {
       "id": "http_proxies",
