@@ -275,12 +275,20 @@ class Engine:
             choice = self._next()
             if choice is None:
                 return
-            if choice.at > self.now + 0.001:
-                self.later(choice.at)
+            if choice.at <= self.now + 0.001:
+                self._put(choice)
+                continue
+            self.later(choice.at)
+            # An ad without a card has left the viewers less in hand, and one of the longest segments would now come too
+            # late for them. During a break the card decides.
+            if self.pause is not None or not self.played or choice.at < self.reserve.dry + 0.1:
                 return
-            self._put(choice)
+            if self.now < self.reserve.last_call:
+                self.later(self.reserve.last_call)
+                return
+            self._put(choice, usual=False)
 
-    def _put(self, choice: Choice) -> None:
+    def _put(self, choice: Choice, usual: bool = True) -> None:
         piece, info = choice.piece, choice.piece.info
         recorded = piece.num is None
         seconds = choice.finish - choice.begin
@@ -301,7 +309,7 @@ class Engine:
         self.world.write(piece.data, info, info.start + choice.begin if choice.begin > 0.001 else None,
                          info.start + choice.finish if choice.finish < piece.length - 0.001 else None, over)
         self.reserve.step = self.sessions.step
-        self.reserve.wrote(self.now, seconds, over, usual=self.pause is None or not self.played)
+        self.reserve.wrote(self.now, seconds, over, usual=usual and (self.pause is None or not self.played))
         if not self.played:
             self.played = True
             self.log(f"stream runs after {self.now - self.began:.1f} s with {piece.variant.name} from "

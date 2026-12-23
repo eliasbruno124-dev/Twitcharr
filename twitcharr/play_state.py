@@ -201,6 +201,11 @@ class Reserve:
         """When somebody has nothing left to play."""
         return self.total - (self.peak or 0.0) + self.depth
 
+    @property
+    def last_call(self) -> float:
+        """What goes out by then nobody has to wait for."""
+        return self.dry - 0.2
+
 
 @dataclass(eq=False)
 class Feed:

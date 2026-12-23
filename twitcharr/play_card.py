@@ -92,7 +92,7 @@ class Card:
         if engine.quality.target is None:
             return None
         if engine.recording.helps or not self.running and engine.live.on_its_way():
-            return engine.reserve.dry - 0.2  # something better is on its way: wait as long as nobody notices
+            return engine.reserve.last_call  # something better is on its way: wait as long as nobody notices
         return min(self._due() if self.running else engine.reserve.due + GRACE_SECONDS, engine.reserve.dry)
 
     def _due(self) -> float:
