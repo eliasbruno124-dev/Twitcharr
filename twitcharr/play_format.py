@@ -231,11 +231,14 @@ class Quality:
             self._complete(piece.info)
             if self.fits(piece.info):
                 piece.state = "ready"
-            elif not self.cpu.usable(engine.now):
+            elif not self.cpu.usable(engine.now) and not self.cpu.was_usable(piece.job.started):
                 piece.state = "failed"
                 if engine.now - engine.last_content > STUCK_SECONDS and engine.played:
                     engine.restart("the picture has another format and this machine is too slow to convert it")
-            elif not busy:
+            elif self.cpu.broken:  # load it again, in the quality that plays now
+                (engine.live if piece.num is not None else engine.recording).drop(piece)
+                engine.again()
+            elif not busy:  # what was asked for before scaling was given up as too slow is still converted
                 busy = True
                 self._scale(piece)
 
@@ -254,16 +257,17 @@ class Quality:
                                       limit=max(6.0, 2.0 * piece.length), done=lambda job: self._scaled(piece, job))
 
     def _scaled(self, piece: Piece, job: Job) -> None:
+        done = job.error is None and job.result
         share = (job.finished - job.started) / max(0.1, piece.length)
-        if job.error is None and job.result:
+        if not done:
+            piece.tries += 1
+            share = max(1.0, share) if isinstance(job.error, TimeoutError) else None
+        note = self.cpu.note(self.engine.now, share)
+        if done:
             piece.data, piece.info = job.result
             piece.state = "ready"
-        elif isinstance(job.error, TimeoutError):
-            piece.state, share = "failed", max(1.0, share)
         else:
-            piece.tries, share = piece.tries + 1, None
-            piece.state = "loaded" if piece.tries < 2 else "failed"
-        note = self.cpu.note(self.engine.now, share)
+            piece.state = "loaded" if piece.tries < 2 or self.cpu.broken else "failed"
         if note:
             self.engine.log(f"stream: {note}{f' ({reason(job.error)})' if job.error else ''}")
 

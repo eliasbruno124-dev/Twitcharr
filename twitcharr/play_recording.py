@@ -92,6 +92,9 @@ class Recording:
     def _drop(self, number: int) -> None:
         self.engine.downloads.stop(self.parts.pop(number))
 
+    def drop(self, piece: Piece) -> None:
+        self._drop(next(number for number, part in self.parts.items() if part is piece))
+
     def plan(self) -> None:
         engine = self.engine
         if engine.pause is None:

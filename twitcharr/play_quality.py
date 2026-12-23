@@ -301,17 +301,27 @@ class Cpu:
             self.off_until, self.shares, self.failures = None, [], 0
         return self.off_until is None
 
+    def was_usable(self, moment: float) -> bool:
+        """Scaling was not off yet."""
+        return self.off_until is None or moment < self.off_until - CPU_RETRY_SECONDS
+
+    @property
+    def broken(self) -> bool:
+        """Scaling is not slow, it does not work at all."""
+        return self.failures >= 2
+
     def note(self, now: float, share: float | None) -> str:
         """`share` = seconds of work per second of video, None = did not work. Returns a line for the log."""
         if share is None:
             self.failures += 1
-            if self.failures >= 2:
+            if self.broken and self.off_until is None:
                 self.off_until = now + CPU_RETRY_SECONDS
                 return "scaling did not work, it is off for the next 10 minutes"
             return ""
         self.failures = 0
         self.shares = (self.shares + [share])[-3:]
-        if sum(1 for s in self.shares if s > CPU_SLOW_SHARE) < 2:
+        slow = sum(1 for s in self.shares if s > CPU_SLOW_SHARE)
+        if self.off_until is not None or slow < 2 and share < FAILED_SHARE:
             return ""
         self.shares = []
         if not self.half:
