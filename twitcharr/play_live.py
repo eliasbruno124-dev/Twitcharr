@@ -268,9 +268,16 @@ class Live:
         known, start = self.anchor
         if number <= known:
             return start
-        lengths = self.engine.sessions.durations()
-        usual = lengths.get(number, self.engine.sessions.step)
-        return start + sum(lengths.get(n, usual) for n in range(known, number))
+        listed = self.engine.sessions.segments()
+        missing = next((n for n in reversed(range(known, number)) if n not in listed), None)
+        if missing is not None and self.dated is not None and self.dated[0] == known:
+            # Nobody lists the segments that an ad has replaced, and they may have been longer than the usual ones.
+            again = listed.get(missing + 1)
+            if again is not None and again.date is not None:
+                start += again.date - self.dated[1]
+                known = missing + 1
+        usual = listed[number].duration if number in listed else self.engine.sessions.step
+        return start + sum(listed[n].duration if n in listed else usual for n in range(known, number))
 
     def end_of_content(self) -> float | None:
         """Time stamp where the content at hand ends because of an ad. None = it goes on."""

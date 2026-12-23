@@ -455,6 +455,10 @@ class Sessions:
                 return feed, segment, play_quality.match(feed.session.variants, quality)
         return None
 
-    def durations(self) -> dict[int, float]:
-        return {number: segment.duration for feed in self.suppliers() for table in feed.known.values()
+    def segments(self) -> dict[int, Segment]:
+        """Every segment of the content that a session lists or has listed lately, by its number."""
+        return {number: segment for feed in self.suppliers() for table in feed.known.values()
                 for number, segment in table.items()}
+
+    def durations(self) -> dict[int, float]:
+        return {number: segment.duration for number, segment in self.segments().items()}
