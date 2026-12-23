@@ -33,8 +33,9 @@ HELP_SECONDS = 10.0
 STANDBY = -1  # its `Feed.kind`
 # A stream has to run this long before one is opened: nobody needs it who only looks into the channel.
 SETTLE_SECONDS = 15.0
-# Its playlist is read this often to keep it, sooner after an error.
-KEEP_SECONDS = 45.0
+# Its playlist is read this often to keep it and the connection to it (`IDLE_SECONDS` in play_http), sooner after an
+# error. While new connections to a proxy failed, 34 of 35 requests over open ones were answered (measured December 2026).
+KEEP_SECONDS = 20.0
 KEEP_AGAIN_SECONDS = 5.0
 # When none of the proxies has opened one, they are asked again after this time, then after twice as long and so on.
 STANDBY_AGAIN_SECONDS = 10.0
@@ -180,8 +181,8 @@ class Standby:
     """A session over a public proxy of ttv.lol, for the ad breaks of a channel without a recording.
 
     Twitch sells few ads in the countries these proxies are in. As an embedded player such a session was free of them in
-    8 of 9 breaks, as the website in none of 69 (measured December 2026). The proxies fail for minutes at a time, so it
-    is opened before the break and read over whichever of them answers.
+    8 of 9 breaks, as the website in none of 69 (measured December 2026). The proxies do not always answer, so it is
+    opened before the break and read over whichever of them does.
     """
 
     def __init__(self, engine: Engine) -> None:
@@ -192,7 +193,7 @@ class Standby:
         self.open_at = 0.0
         self.look_at = 0.0
         self.failures = 0  # in a row
-        self.told = 0  # of these: in the log
+        self.told: set[str] = set()  # why, as far as it is in the log
         self.useless = 0  # breaks in a row in which it was no help
         # in this ad break, or in the last one
         self.pause: Pause | None = None  # None = it is over, and what the session was good for is known
@@ -279,8 +280,8 @@ class Standby:
         first, most = (STANDBY_AGAIN_SECONDS, STANDBY_MOST_SECONDS) if engine.pause is None else (
             PAUSE_AGAIN_SECONDS, PAUSE_MOST_SECONDS)
         self.open_at = engine.now + (0.0 if others else min(first * 2.0 ** (rounds - 1), most))
-        if self.told < proxies:
-            self.told += 1
+        if why not in self.told:
+            self.told.add(why)
             engine.log(f"a session over a ttv.lol proxy is no help to this stream ({why})")
 
     def _keep(self, feed: Feed) -> None:
@@ -292,7 +293,8 @@ class Standby:
             self._failed("its playlist does not load")
             return
         if feed.answered is not None and not feed.errors and not self.spoiled:
-            self.failures = self.told = 0
+            self.failures = 0
+            self.told.clear()
         if feed.polls or quality is None:
             return
         moment = feed.next_poll + min(KEEP_AGAIN_SECONDS * feed.errors, KEEP_SECONDS) if feed.errors else self.look_at

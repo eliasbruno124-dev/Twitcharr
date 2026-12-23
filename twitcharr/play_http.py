@@ -34,7 +34,6 @@ IDLE_PER_TARGET = 4
 # A request over a connection that was open already gets this long for its first byte. The network may have dropped
 # the connection without telling us; a new one then has the rest of the time.
 REUSE_PATIENCE = 2.0
-ADDRESS_SECONDS = 1.5  # for each address of a name, while there is another one to try
 TICK = 0.2  # a waiting request looks this often whether it was cancelled
 NAME_FRESH = 300.0
 NAME_RETRY = 30.0  # after a failed lookup the old addresses are used this long before asking again
@@ -42,6 +41,14 @@ NAME_PATIENCE = 0.5  # how long a lookup may take when there are old addresses t
 FAMILY_SECONDS = 600.0  # so long IPv6 comes last after it did not get through but IPv4 did (or the other way round)
 NAME_AGAIN = 1.5  # a lost DNS packet costs 5 s in the C library; a second lookup beside it usually answers at once
 MAX_LOOKUPS = 3
+# Some names answer with one address at a time, in turn, and its server may be dead: both public proxies share three
+# servers, one of them did not answer at all (measured December 2026). So while no connection stands, the next address is
+# tried beside the first one, and the name is looked up again.
+DIAL_SECONDS = 0.4
+DIAL_TICK = 0.05
+MOST_DIALS = 6
+ADDRESS_SECONDS = 3600.0  # so long an address stays known after it was in an answer
+BAD_SECONDS = 300.0  # so long one that did not work comes last
 MAX_REDIRECTS = 3
 MAX_RESUMES = 4
 CHUNK = 65536
@@ -117,7 +124,7 @@ Address = tuple[int, tuple]  # family, socket address
 
 @dataclass
 class _Name:
-    addresses: list[Address] = field(default_factory=list)  # in the order to try them
+    addresses: dict[Address, float] = field(default_factory=dict)  # and when an answer had them last
     until: float = 0.0  # fresh until then
     running: int = 0
     asked: float = 0.0
@@ -125,20 +132,23 @@ class _Name:
 
 
 class _Names:
-    """Name lookups that cannot hold up a request.
+    """Name lookups that cannot hold up a request, and what is known about the addresses.
 
     getaddrinfo() knows no time limit and blocks for up to 10-20 s when a DNS server does not answer. It runs in a
-    thread of its own; the request waits only as long as its time allows, or goes on with the addresses of the last
-    successful lookup.
+    thread of its own; the request waits only as long as its time allows, or goes on with the addresses of earlier
+    lookups.
     """
 
     def __init__(self, clock: Callable[[], float]):
         self._clock = clock
         self._changed = threading.Condition()
         self._names: dict[tuple[str, int], _Name] = {}
+        self._worked: dict[Address, float] = {}  # when it did last
+        self._failed: dict[Address, float] = {}
         self._avoided: dict[int, float] = {}  # address family -> until when
 
-    def find(self, host: str, port: int, limits: _Limits) -> list[Address]:
+    def find(self, host: str, port: int, limits: _Limits) -> None:
+        """Wait until there are addresses."""
         with self._changed:
             name = self._names.setdefault((host, port), _Name())
             begun, failures = self._clock(), name.failures
@@ -153,8 +163,37 @@ class _Names:
                 if not name.running or now - name.asked >= NAME_AGAIN and name.running < MAX_LOOKUPS:
                     self._start(host, port, name)
                 self._changed.wait(limits.tick())
+
+    def again(self, host: str, port: int, since: float) -> bool:
+        """Look the name up once more, unless that was done after `since`. False = no answer is on its way."""
+        with self._changed:
+            name = self._names[host, port]
+            if not name.running and name.asked < since:
+                self._start(host, port, name)
+            return name.running > 0
+
+    def next(self, host: str, port: int, tried: list[Address]) -> Address | None:
+        """The address to try now: one that worked comes first, one that failed a short time ago comes last."""
+        with self._changed:
             now = self._clock()
-            return sorted(name.addresses, key=lambda address: self._avoided.get(address[0], 0.0) > now)
+            left = {address: (self._avoided.get(address[0], 0.0) > now, self.failed(address),
+                              -self._worked.get(address, 0.0), -seen)
+                    for address, seen in self._names[host, port].addresses.items() if address not in tried}
+            return min(left, key=lambda address: left[address], default=None)
+
+    def failed(self, address: Address) -> bool:
+        moment = self._failed.get(address)
+        return moment is not None and self._clock() - moment < BAD_SECONDS
+
+    def rate(self, address: Address, good: bool) -> None:
+        with self._changed:
+            (self._failed if good else self._worked).pop(address, None)
+            (self._worked if good else self._failed)[address] = self._clock()
+
+    def avoid(self, families: set[int]) -> None:
+        """A container often has IPv6 addresses but no way out: do not find that out again for every server."""
+        with self._changed:
+            self._avoided.update(dict.fromkeys(families, self._clock() + FAMILY_SECONDS))
 
     def _start(self, host: str, port: int, name: _Name) -> None:
         name.asked = self._clock()
@@ -171,28 +210,17 @@ class _Names:
         except (OSError, UnicodeError):
             found = []
         with self._changed:
+            now = self._clock()
             name.running -= 1
             if found:
-                fresh = list(dict.fromkeys((item[0], item[4]) for item in found))
-                known = [address for address in name.addresses if address in fresh]
-                name.addresses = known + [address for address in fresh if address not in known]
-                name.until = self._clock() + NAME_FRESH
+                name.addresses.update(dict.fromkeys(((item[0], item[4]) for item in found), now))
+                name.until = now + NAME_FRESH
             else:
                 name.failures += 1
+            for known in (name.addresses, self._worked, self._failed):
+                for address in [address for address, moment in known.items() if now - moment >= ADDRESS_SECONDS]:
+                    del known[address]
             self._changed.notify_all()
-
-    def rate(self, host: str, port: int, address: Address, good: bool) -> None:
-        """Try an address that works first next time, and one that does not last."""
-        with self._changed:
-            name = self._names.get((host, port))
-            if name is not None and address in name.addresses:
-                name.addresses.remove(address)
-                name.addresses.insert(0 if good else len(name.addresses), address)
-
-    def avoid(self, families: set[int]) -> None:
-        """A container often has IPv6 addresses but no way out: do not find that out again for every server."""
-        with self._changed:
-            self._avoided.update(dict.fromkeys(families, self._clock() + FAMILY_SECONDS))
 
 
 # --- one connection ----------------------------------------------------------------
@@ -252,10 +280,10 @@ class _Socket(io.RawIOBase):
 class _Link:
     """One connection to a server, direct or through a proxy."""
 
-    def __init__(self, sock: socket.socket, limits: _Limits, peer: tuple[str, int, Address] | None = None):
+    def __init__(self, sock: socket.socket, limits: _Limits, address: Address | None = None):
         self.sock = sock
         self.limits = limits
-        self.peer = peer  # host, port and the address in use
+        self.address = address
         self.patience: float | None = None  # until then the first byte has to arrive
         self.idle_since = 0.0
         self.reader = _Reader(_Socket(self), CHUNK)
@@ -395,7 +423,7 @@ class Http:
                     keep = _finished(response)
                     return bytes(have[:first or None])
             except (HttpTimeout, HttpCancelled):
-                self._names.rate(*link.peer, good=False)  # perhaps another server of the network does better
+                self._names.rate(link.address, good=False)  # perhaps another server of the network does better
                 raise
             except HttpError:
                 raise
@@ -493,7 +521,7 @@ class Http:
                 return link, link.ask(limits, method, target, headers, body, kept)
             except HttpError:
                 if not kept:  # it takes connections but does not answer: another server of the network next time
-                    self._names.rate(*link.peer, good=False)
+                    self._names.rate(link.address, good=False)
                 link.close()
                 raise
             except (OSError, ValueError, http.client.HTTPException):
@@ -559,7 +587,7 @@ class Http:
                 limits.step = "TLS"
                 sock = self._encrypt(limits, sock, route.host)
             good = True
-            return _Link(sock, limits, (host, port, address))
+            return _Link(sock, limits, address)
         except HttpError:
             raise
         except ssl.SSLCertVerificationError:
@@ -569,26 +597,57 @@ class Http:
                 raise HttpProxyError("the proxy closed the connection") from None
             raise HttpError("the connection broke while it was set up") from None
         finally:
-            self._names.rate(host, port, address, good)
+            self._names.rate(address, good)
             if not good:
                 sock.close()
 
     def _dial(self, limits: _Limits, host: str, port: int, proxied: bool) -> tuple[socket.socket, Address]:
-        """A TCP connection to the first address that answers."""
-        addresses = self._names.find(host, port, limits)
+        """The first TCP connection that stands."""
+        names = self._names
+        names.find(host, port, limits)
         limits.step = "connection to the proxy" if proxied else "connection"
-        silent: set[int] = set()
-        for index, (family, address) in enumerate(addresses):
-            seconds = limits.left()
-            if index < len(addresses) - 1:
-                seconds = min(ADDRESS_SECONDS, seconds / 2)
-            sock = _try_address(limits, family, address, seconds)
-            if sock is not None:
-                if silent - {family}:
-                    self._names.avoid(silent - {family})
-                return sock, (family, address)
-            silent.add(family)
-            self._names.rate(host, port, (family, address), good=False)
+        tried: list[Address] = []
+        dials: dict[int, tuple[socket.socket, Address]] = {}
+        poll = select.poll()
+        begun = after = refused = limits.clock()
+        try:
+            while True:
+                now = limits.clock()
+                if now >= after or not dials:
+                    address = names.next(host, port, tried) if len(tried) < MOST_DIALS else None
+                    if address is not None:
+                        after = now if names.failed(address) else now + DIAL_SECONDS
+                        tried.append(address)
+                        sock = _begin(*address)
+                        if sock is None:
+                            refused = now
+                            names.rate(address, good=False)
+                        else:
+                            dials[sock.fileno()] = sock, address
+                            poll.register(sock, select.POLLOUT)
+                        continue
+                    waiting = names.again(host, port, (begun + now) / 2 if dials else refused)  # less and less often
+                    if not dials and not (waiting and now - refused < NAME_PATIENCE):
+                        break
+                for number, _ in poll.poll(min(limits.tick(), DIAL_TICK) * 1000):
+                    sock, address = dials.pop(number)
+                    poll.unregister(number)
+                    if not sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                        silent = tried[:tried.index(address)]
+                        names.avoid({other[0] for other in silent} - {address[0]})
+                        for other in silent:
+                            names.rate(other, good=False)
+                        return sock, address
+                    sock.close()
+                    refused = now
+                    names.rate(address, good=False)
+        except HttpTimeout:
+            for _, address in dials.values():
+                names.rate(address, good=False)
+            raise
+        finally:
+            for sock, _ in dials.values():
+                sock.close()
         raise HttpProxyError("no connection to the proxy") if proxied else HttpError("no connection to the server")
 
     def _tunnel(self, limits: _Limits, sock: socket.socket, route: _Route) -> None:
@@ -650,36 +709,21 @@ def read_proxy(via: str) -> tuple[str, int, str]:
     return host, port, login
 
 
-def _try_address(limits: _Limits, family: int, address: tuple, seconds: float) -> socket.socket | None:
-    """Connect to one address within `seconds`; None if that does not work."""
-    end = limits.clock() + seconds
+def _begin(family: int, address: tuple) -> socket.socket | None:
+    """A connection that is being set up; None if that is not possible at all (no IPv6 on this machine)."""
     try:
         sock = socket.socket(family, socket.SOCK_STREAM)
     except OSError:
-        return None  # no IPv6 on this machine
-    connected = False
+        return None
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.setblocking(False)
-        code = sock.connect_ex(address)
-        poll = select.poll()
-        poll.register(sock, select.POLLOUT)
-        while code in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY):
-            rest = min(limits.tick(), end - limits.clock())
-            if rest <= 0:
-                return None
-            if poll.poll(rest * 1000):
-                code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-                break
-        connected = code == 0
-        return sock if connected else None
-    except HttpError:
-        raise
+        if sock.connect_ex(address) in (0, errno.EINPROGRESS):
+            return sock
     except OSError:
-        return None  # refused, or no route to it (IPv6 without a connection)
-    finally:
-        if not connected:
-            sock.close()
+        pass
+    sock.close()
+    return None
 
 
 def _finished(response: http.client.HTTPResponse) -> bool:

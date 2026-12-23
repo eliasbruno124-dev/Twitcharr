@@ -285,12 +285,14 @@ when the first one gets an ad. How it is opened matters. On 23 December 2026, 8 
 9 sessions that were opened as an embedded player had no ad in a break, but none
 of 69 that were opened as the website.
 
-These proxies are often gone for a few minutes. The second session is then read
-over the next one. If there is none when an ad comes, or if it stops loading in
-the middle of the ad, a new one is opened. It asks for its playlist, a few
-kilobytes, every 45 seconds, and every 2 seconds during a break. The video always
-comes straight from Twitch. If it had the same ads in three breaks in a row, the
-stream does without it. The list of proxies is renewed every day.
+Not every server behind these proxies works all the time: on that day one of three
+did not answer. Twitcharr then takes the next one after 0.4 seconds, and it keeps
+a connection that works. If there is no second session when an ad comes, or if it
+stops loading in the middle of the ad, a new one is opened. It asks for its
+playlist, a few kilobytes, every 20 seconds, and every 2 seconds during a break.
+The video always comes straight from Twitch. If it had the same ads in three
+breaks in a row, the stream does without it. The list of proxies is renewed every
+day.
 
 Volunteers run these proxies, and Twitcharr does not belong to their project. They
 see your address and that it talks to Twitch. The connection to Twitch is encrypted
