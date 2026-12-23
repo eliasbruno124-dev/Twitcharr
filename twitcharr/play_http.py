@@ -48,6 +48,7 @@ DIAL_SECONDS = 0.4
 DIAL_TICK = 0.05
 MOST_DIALS = 6
 ADDRESS_SECONDS = 3600.0  # so long an address stays known after it was in an answer
+MOST_KNOWN = 32  # per name, the latest ones
 BAD_SECONDS = 300.0  # so long one that did not work comes last
 MAX_REDIRECTS = 3
 MAX_RESUMES = 4
@@ -173,10 +174,12 @@ class _Names:
             return name.running > 0
 
     def next(self, host: str, port: int, tried: list[Address]) -> Address | None:
-        """The address to try now: one that worked comes first, one that failed a short time ago comes last."""
+        """The address to try now: one that worked comes first. Those that failed a short time ago come last and take
+        turns: after an outage of the line all of them have, and no more than `MOST_DIALS` are tried at a time."""
         with self._changed:
             now = self._clock()
-            left = {address: (self._avoided.get(address[0], 0.0) > now, self.failed(address),
+            left = {address: (self._avoided.get(address[0], 0.0) > now,
+                              self._failed[address] if self.failed(address) else 0.0,
                               -self._worked.get(address, 0.0), -seen)
                     for address, seen in self._names[host, port].addresses.items() if address not in tried}
             return min(left, key=lambda address: left[address], default=None)
@@ -206,7 +209,8 @@ class _Names:
 
     def _ask(self, host: str, port: int, name: _Name) -> None:
         try:
-            found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+            found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP,
+                                       flags=socket.AI_ADDRCONFIG)  # no IPv6 where the machine has none
         except (OSError, UnicodeError):
             found = []
         with self._changed:
@@ -214,6 +218,8 @@ class _Names:
             name.running -= 1
             if found:
                 name.addresses.update(dict.fromkeys(((item[0], item[4]) for item in found), now))
+                for address in sorted(name.addresses, key=lambda known: -name.addresses[known])[MOST_KNOWN:]:
+                    del name.addresses[address]
                 name.until = now + NAME_FRESH
                 for known in (name.addresses, self._worked, self._failed):
                     for address in [address for address, moment in known.items() if now - moment >= ADDRESS_SECONDS]:
@@ -610,19 +616,20 @@ class Http:
         dials: dict[int, tuple[socket.socket, Address]] = {}
         poll = select.poll()
         begun = after = refused = limits.clock()
+        count = 0
         try:
             while True:
                 now = limits.clock()
                 if now >= after or not dials:
-                    address = names.next(host, port, tried) if len(tried) < MOST_DIALS else None
+                    address = names.next(host, port, tried) if count < MOST_DIALS else None
                     if address is not None:
                         after = now if names.failed(address) else now + DIAL_SECONDS
                         tried.append(address)
                         sock = _begin(*address)
-                        if sock is None:
-                            refused = now
+                        if sock is None:  # not even an attempt: neither counts, nor calls for another lookup
                             names.rate(address, good=False)
                         else:
+                            count += 1
                             dials[sock.fileno()] = sock, address
                             poll.register(sock, select.POLLOUT)
                         continue
