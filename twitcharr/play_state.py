@@ -215,6 +215,7 @@ class Feed:
     session: Session
     opened: float
     via: str = ""  # proxy for its playlists
+    routes: tuple[str, ...] = ()  # proxies that take turns in that when one does not answer
     kind: int | None = None  # number of its kind if it was opened against an ad (play_bridge), None = one like any other
     watch: AdWatch = field(default_factory=AdWatch)
     known: dict[str, dict[int, Segment]] = field(default_factory=dict)  # quality -> live number -> segment
@@ -229,6 +230,7 @@ class Feed:
     fresh: float = 0.0  # when something new turned up in the playlist, content or ad
     last: str = ""  # address of the newest segment
     errors: int = 0
+    gone: int = 0  # so many times since its last answer Twitch said that there is no such playlist
     ended: bool = False
     step: float = SEGMENT_SECONDS  # length of its segments, the longest of the last ones
 
@@ -243,6 +245,11 @@ class Feed:
     @property
     def newest(self) -> int | None:
         return max(self.seen, default=None)
+
+    def detour(self, via: str) -> None:
+        """Nothing comes over `via`: the next request takes the next proxy."""
+        if via == self.via and via in self.routes:
+            self.via = self.routes[(self.routes.index(via) + 1) % len(self.routes)]
 
     def take(self, quality: str, playlist: Playlist, now: float,
              reference: tuple[int, float, float] | None = None) -> bool:

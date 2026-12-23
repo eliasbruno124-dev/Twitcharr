@@ -188,7 +188,7 @@ class Recording:
         if self.busy:
             return
         moment = self.asked + INDEX_SECONDS
-        if self.grown is not None and self.index is not None and self.index.segments:
+        if self.taken is not None and self.grown is not None and self.index is not None and self.index.segments:
             moment = max(moment, self.grown + self.index.segments[-1].duration - 1.5)
         if engine.now < moment:
             engine.later(moment)

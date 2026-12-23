@@ -1,21 +1,21 @@
 """Bridge an ad with another session of the same live stream.
 
-Twitch puts the ads into each session on its own: another one may have none, or gets them a few seconds later. Only a few
-are opened: in December 2026 every channel began to have ads in all of them while one address opened some hundred.
+Twitch puts the ads into each session on its own: another one may have none, or gets them a few seconds later. Only a
+few are opened: in December 2026 every channel began to have ads in all of them while one address opened some hundred.
 """
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .play_sessions import SESSION_LIMIT
+from .play_sessions import HUNG_SECONDS, SESSION_LIMIT, SPARE_SECONDS
 from .play_sources import Offline, Session
 from .play_state import JOIN, Feed, Job, Pause, Source, reason
 
 if TYPE_CHECKING:
     from .play_engine import Engine
 
-# One of the kinds in `player_types` is opened at once, the next ones so long after the ad was announced and only without
-# a recording. A stream that begins with an ad has nothing to show yet: two at once.
+# One of the kinds in `player_types` is opened at once, the next ones so long after the ad was announced and only
+# without a recording. A stream that begins with an ad has nothing to show yet: two at once.
 MOMENTS = (0.0, 10.0, 30.0)
 MOMENTS_AT_START = (0.0, 0.0, 10.0)
 # The recording waits this long for the first answer.
@@ -33,12 +33,17 @@ SETTLE_SECONDS = 15.0
 # Its playlist is read this often to keep it, sooner after an error.
 KEEP_SECONDS = 45.0
 KEEP_AGAIN_SECONDS = 5.0
-KEEP_ERRORS = 3
-# When it does not open, or its playlist does not load, the next one follows after this time, then after twice as long ...
+# When none of the proxies has opened one, they are asked again after this time, then after twice as long and so on.
 STANDBY_AGAIN_SECONDS = 10.0
-STANDBY_MOST_SECONDS = 300.0
-# After so many breaks in a row in which it had the ads as well there is no more of them in this stream.
+STANDBY_MOST_SECONDS = 120.0
+PAUSE_AGAIN_SECONDS = 1.0  # the same during an ad break
+PAUSE_MOST_SECONDS = 30.0
+# So many are opened during one break: for the one that was not there, and for one that has the ads as well.
+MOST_IN_A_BREAK = 2
+# After so many breaks in a row in which they had the ads as well there is no more of them in this stream.
 MOST_USELESS = 3
+# Twitch says so often that there is no such playlist: the session is over. Other errors are the proxy's.
+MOST_GONE = 2
 
 
 class Bridge:
@@ -63,7 +68,12 @@ class Bridge:
     @property
     def trying(self) -> bool:
         """One of them may have it in a moment."""
-        return bool(self.opening) or self.standby.opening is not None or self._first_answer()
+        return self.answer_due or bool(self.standby.opening)
+
+    @property
+    def answer_due(self) -> bool:
+        """One of them was opened just now, and what it lists is not known yet."""
+        return bool(self.opening) or self._first_answer()
 
     @property
     def holds(self) -> bool:
@@ -84,11 +94,11 @@ class Bridge:
         engine = self.engine
         if not engine.options.adblock:
             return
-        self.standby.plan()
         if engine.pause is None:
             if self.feeds and self.count == len(MOMENTS) and self.feed is None:
                 self.first = (self.first + self.count) % len(self.kinds)  # of a longer list the others next time
             self.feeds = []
+            self.standby.plan()
             return
         if engine.pause is not self.pause:
             # The ones of the break before get the ads like the first session.
@@ -100,15 +110,24 @@ class Bridge:
         if feed is not None and feed.kind != STANDBY:
             self.first = feed.kind
         for other in [feed] if feed is not None else self.feeds:
-            if not other.ended and other.errors < GIVE_UP_ERRORS and (not other.ahead or other.watch.room > JOIN):
+            if self._worth_asking(other):
                 engine.sessions.ask(other, engine.quality.wanted())
         while feed is None and self._open_next():
             pass
+        self.standby.plan()
+
+    @staticmethod
+    def _worth_asking(feed: Feed) -> bool:
+        if feed.ended or feed.ahead and feed.watch.room <= JOIN:
+            return False
+        return feed.gone < MOST_GONE if feed.routes else feed.errors < GIVE_UP_ERRORS
 
     def _open_next(self) -> bool:
         engine, pause = self.engine, self.pause
         moments = (MOMENTS_AT_START if pause.first else MOMENTS)[:len(self.kinds)]
-        if self.count == len(moments) or self.failures == MOST_FAILURES or self.trying and moments[self.count]:
+        if self.count == len(moments) or self.failures == MOST_FAILURES:
+            return False
+        if moments[self.count] and self.answer_due:
             return False
         if self._first_answer() and not self.count and engine.now < pause.began + ANSWER_SECONDS:
             engine.later(pause.began + ANSWER_SECONDS)
@@ -145,77 +164,115 @@ class Bridge:
 class Standby:
     """A session over a public proxy of ttv.lol, for the ad breaks of a channel without a recording.
 
-    Twitch sells no ads in the country of the proxy, and decides about them when a break begins: a session that was opened
-    before stays free of them, one opened during the break gets them like all others (measured December 2026).
+    Twitch sells few ads in the countries these proxies are in. As an embedded player such a session was free of them in
+    8 of 9 breaks, as the website in none of 69 (measured December 2026). The proxies fail for minutes at a time, so it
+    is opened before the break and read over whichever of them answers.
     """
 
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
         self.feed: Feed | None = None
-        self.opening: Job | None = None
-        self.proxy = 0  # which one is next
+        self.opening: list[Job] = []
+        self.proxy = 0  # which one opens the next session
         self.open_at = 0.0
         self.look_at = 0.0
         self.failures = 0  # in a row
+        self.told = 0  # of these: in the log
         self.useless = 0  # breaks in a row in which it was no help
-        self.joined = False  # the ad break that runs, or the last one
-        self.spoiled = False  # it had ads in there
+        # in this ad break, or in the last one
+        self.joined = False
+        self.spoiled = False  # it has ads in there
+        self.ads = False  # one of them had
+        self.count = 0  # opened
+
+    @property
+    def lost(self) -> bool:
+        """There is none, or it plays nothing any more."""
+        return self.feed is None or self.feed.ended or self.feed.gone >= MOST_GONE
 
     def plan(self) -> None:
-        engine, options, feed = self.engine, self.engine.options, self.feed
+        engine, feed = self.engine, self.feed
         if engine.pause is None and self.joined:
             self._judge()
-        elif feed is not None and engine.pause is not None:
-            self.spoiled = self.spoiled or feed.ahead
-        elif feed is not None:
+        elif engine.pause is None and feed is not None:
             self._keep(feed)
-        elif self.opening is None and self._wanted():
-            proxies = options.public_proxies
-            source = Source("a ttv.lol proxy", *options.types.proxy, via=proxies[self.proxy % len(proxies)])
-            self.opening = engine.start("session", source, limit=SESSION_LIMIT, done=lambda job: self._opened(source, job))
+        else:
+            if engine.pause is not None and feed is not None and feed.ahead:
+                self.spoiled = self.ads = True
+            while self._wanted():
+                self._open()
 
     def _wanted(self) -> bool:
+        """Another one is needed, and this is the moment to open it."""
         engine, options = self.engine, self.engine.options
         if not options.public_proxies or options.proxies or self.useless >= MOST_USELESS:
             return False
-        if engine.pause is None and not engine.played or engine.pause is not None and not engine.pause.first:
-            return False
-        moment = max(self.open_at, engine.began + SETTLE_SECONDS if engine.pause is None else 0.0)
+        moment = self.open_at
+        if engine.pause is None:
+            if self.opening or not engine.played:
+                return False
+            moment = max(moment, engine.began + SETTLE_SECONDS)
+        else:
+            if engine.bridge.feed is not None or self.count + len(self.opening) >= MOST_IN_A_BREAK:
+                return False
+            if not self.lost and not (self.spoiled and not engine.bridge.answer_due):
+                return False  # it helps, or first one that needs no proxy is tried
+            if self.opening:  # a second proxy next to one that is slow or dead
+                moment = max(moment, self.opening[-1].started + HUNG_SECONDS)
         if engine.now < moment:
             engine.later(moment)
             return False
         engine.recording.look()
         return engine.recording.state == "none"
 
+    def _open(self) -> None:
+        options = self.engine.options
+        via = options.public_proxies[self.proxy % len(options.public_proxies)]
+        self.proxy += 1
+        source = Source("a ttv.lol proxy", *options.types.proxy, via=via)
+        self.opening.append(self.engine.start("session", source, limit=SESSION_LIMIT,
+                                              done=lambda job: self._opened(source, job)))
+
     def _opened(self, source: Source, job: Job) -> None:
-        engine, bridge = self.engine, self.engine.bridge
-        self.opening = None
+        engine = self.engine
+        self.opening.remove(job)
         if not isinstance(job.result, Session) or not job.result.variants:
             self._failed(reason(job.error))
             return
-        self.feed = Feed(source.label, job.result, engine.now, via=source.via, kind=STANDBY)
-        self.look_at = engine.now
-        if engine.pause is not None and engine.pause is bridge.pause:
-            bridge.feeds += self.join()
+        feed = Feed(source.label, job.result, engine.now, via=source.via, routes=tuple(engine.options.public_proxies),
+                    kind=STANDBY)
+        if self.lost or self.spoiled:
+            self.feed, self.spoiled, self.look_at = feed, False, engine.now
+        if engine.pause is not None and engine.pause is engine.bridge.pause:
+            self.count += 1
+            engine.bridge.feeds.append(feed)
 
     def _failed(self, why: str) -> None:
-        self.feed = None
+        """Each proxy gets its turn at once, then all of them later again."""
+        engine, proxies = self.engine, len(self.engine.options.public_proxies)
         self.failures += 1
-        self.proxy += 1
-        self.open_at = self.engine.now + min(STANDBY_AGAIN_SECONDS * 2.0 ** (self.failures - 1), STANDBY_MOST_SECONDS)
-        if self.failures <= len(self.engine.options.public_proxies):
-            self.engine.log(f"a session over a ttv.lol proxy is no help to this stream ({why})")
+        rounds, others = divmod(self.failures, proxies)
+        first, most = (STANDBY_AGAIN_SECONDS, STANDBY_MOST_SECONDS) if engine.pause is None else (
+            PAUSE_AGAIN_SECONDS, PAUSE_MOST_SECONDS)
+        self.open_at = engine.now + (0.0 if others else min(first * 2.0 ** (rounds - 1), most))
+        if self.told < proxies:
+            self.told += 1
+            engine.log(f"a session over a ttv.lol proxy is no help to this stream ({why})")
 
     def _keep(self, feed: Feed) -> None:
         engine, quality = self.engine, self.engine.quality.wanted()
-        if feed.ended or feed.errors >= KEEP_ERRORS:
-            self._failed("the broadcast is over" if feed.ended else "its playlist does not load")
+        if feed.ended:
+            return  # the others will say so in a moment
+        if self.lost or engine.now - (feed.opened if feed.answered is None else feed.answered) >= SPARE_SECONDS:
+            self.feed = None
+            self._failed("its playlist does not load")
+            engine.again()
             return
         if feed.answered is not None and not feed.errors:
-            self.failures = 0
-        moment = feed.next_poll + KEEP_AGAIN_SECONDS if feed.errors else self.look_at
+            self.failures = self.told = 0
         if feed.polls or quality is None:
             return
+        moment = feed.next_poll + min(KEEP_AGAIN_SECONDS * feed.errors, KEEP_SECONDS) if feed.errors else self.look_at
         if engine.now < moment:
             engine.later(moment)
             return
@@ -224,19 +281,25 @@ class Standby:
 
     def join(self) -> list[Feed]:
         """An ad break begins: from now on it is asked like the others."""
+        if self.joined:
+            self._judge()
+        self.joined, self.spoiled, self.ads = True, False, False
+        self.count, self.failures, self.open_at = 0, 0, 0.0
         feed = self.feed
         if feed is None:
             return []
-        self.joined, self.spoiled = True, False
         feed.opened = feed.fresh = self.engine.now
-        feed.answered, feed.errors, feed.next_poll = None, 0, 0.0
+        feed.answered, feed.errors, feed.gone, feed.next_poll = None, 0, 0, 0.0
         return [feed]
 
     def _judge(self) -> None:
         """The break is over."""
         self.joined = False
-        if not self.spoiled:
+        if self.feed is not None and self.feed.answered is not None and not self.spoiled:
             self.useless = 0
-            return
-        self.useless += 1
-        self._failed("it has the same ads")
+        elif self.ads:
+            self.useless += 1
+        if self.feed is not None and self.spoiled:
+            self.feed = None
+            self._failed("it has the same ads")
+            self.engine.again()

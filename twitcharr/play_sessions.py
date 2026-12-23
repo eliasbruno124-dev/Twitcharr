@@ -280,23 +280,28 @@ class Sessions:
 
     def read_playlist(self, feed: Feed, quality: Variant) -> None:
         variant = play_quality.match(feed.session.variants, quality)
+        if feed.polls:
+            feed.detour(feed.via)  # the first request is stuck
         # Twitch puts the ads in by the address that asks for the playlist, each time: a session opened over a proxy and
         # read directly had every ad (measured December 2026).
-        feed.polls.append(self.engine.start("playlist", feed.session, variant, feed.via, limit=PLAYLIST_LIMIT,
-                                            done=lambda job: self._playlist_loaded(feed, quality, job)))
+        via = feed.via
+        feed.polls.append(self.engine.start("playlist", feed.session, variant, via, limit=PLAYLIST_LIMIT,
+                                            done=lambda job: self._playlist_loaded(feed, quality, via, job)))
 
-    def _playlist_loaded(self, feed: Feed, quality: Variant, job: Job) -> None:
+    def _playlist_loaded(self, feed: Feed, quality: Variant, via: str, job: Job) -> None:
         engine, now = self.engine, self.engine.now
         feed.polls = [other for other in feed.polls if other is not job]
+        if job.started < feed.asked:
+            return  # an older request that was overtaken
         if job.error is not None:
+            feed.detour(via)
+            feed.gone += job.gone
             feed.errors += 2 if job.gone else 1
             feed.next_poll = now + min(0.5 * feed.errors, 3.0)
             if feed.kind is None:
                 engine.quality.failed(quality)
             return
-        if job.started < feed.asked:
-            return  # an older request that was overtaken
-        feed.asked, feed.answered, feed.errors = job.started, now, 0
+        feed.asked, feed.answered, feed.errors, feed.gone = job.started, now, 0, 0
         if feed.kind is None:
             engine.quality.loads(quality)
         fresh = feed.take(quality.name, job.result, now, engine.live.dated)
