@@ -123,6 +123,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "adblock": True,
     "public_proxies": True,
     "http_proxies": "",
+    "github_updates": False,
     "max_quality": "auto",
     "connection_bandwidth_mbps": 0,
     "media_server_url": "",
@@ -334,6 +335,19 @@ def _adblock(settings: dict) -> bool:
     return _bool_setting(settings, "adblock", True)
 
 
+def _uses_ttvlol(settings: dict) -> bool:
+    """Whether any server of the ttv.lol project may be asked, by the player, by Streamlink or by a test."""
+    return _adblock(settings) and _bool_setting(settings, "public_proxies", True)
+
+
+def _asks_github(settings: dict) -> bool:
+    """Whether Twitcharr renews its lists and the ttv.lol plugin by itself, or only when a button is pressed.
+
+    The rules of Dispatcharr's plugin catalog want the user to agree to such requests: a missing value means no.
+    """
+    return _bool_setting(settings, "github_updates", False)
+
+
 def _player_type(settings: dict) -> str:
     # Used for direct requests: the embed-player switch and ttv.lol's own
     # fallback. Twitch plays far fewer ads for embedded players.
@@ -351,7 +365,7 @@ def _base_proxies(settings: dict) -> list[str]:
 
 def _proxy_servers(settings: dict) -> str:
     """Proxies used before the first measurement (empty: ttv.lol is off)."""
-    return ",".join(_base_proxies(settings)) if _adblock(settings) else ""
+    return ",".join(_base_proxies(settings)) if _uses_ttvlol(settings) else ""
 
 
 PROXY_RANK_INTERVAL_SECONDS = 60 * 60
@@ -407,14 +421,9 @@ def _http_proxies(settings: dict) -> tuple[list[str], list[str]]:
 def _public_proxies(settings: dict) -> list[str]:
     """ttv.lol's HTTP proxies for ad breaks, as the player wants them: those that answered last time first.
 
-    Nothing is downloaded here, the hourly ranking keeps the list fresh.
+    Nothing is downloaded here, see _renew_lists.
     """
-    from . import ttvlol
-
-    if not _adblock(settings) or not _bool_setting(settings, "public_proxies", True):
-        return []
-    listed = ttvlol.listed_proxies(_data_dir(settings)) or list(DEFAULT_PUBLIC_PROXIES)
-    proxies = [url for url in dict.fromkeys([*_base_proxies(settings), *listed]) if _is_http_proxy(url)]
+    proxies = [url for url in _candidate_proxies(settings) if _is_http_proxy(url)]
     results = _load_schedule_state(settings).get("last_proxy_rank_result")
     places = {result.get("url"): (0 if result.get("status") == "ok" else 2, place)
               for place, result in enumerate(results if isinstance(results, list) else []) if isinstance(result, dict)}
@@ -434,7 +443,7 @@ def _effective_proxy_servers(settings: dict) -> str:
     With ttv.lol turned off Streamlink gets no proxy and plays from Twitch
     directly. Until a measurement exists the built-in list applies.
     """
-    if not _adblock(settings):
+    if not _uses_ttvlol(settings):
         return ""
     fallback = _proxy_servers(settings)
     try:
@@ -450,7 +459,7 @@ def _effective_proxy_servers(settings: dict) -> str:
 
 
 def _proxy_rank_due(settings: dict, state: dict, now: float) -> bool:
-    if not _adblock(settings):
+    if not _uses_ttvlol(settings):
         return False
     if state.get("proxy_rank_key") != _proxy_rank_key(settings):
         return _due(state.get("last_proxy_rank"), SCHEDULER_POLL_SECONDS * 2, now)
@@ -481,25 +490,21 @@ def _proxy_order(base: list[str], results: list[dict]) -> list[str]:
 
 
 def _candidate_proxies(settings: dict) -> list[str]:
+    """Every server of the ttv.lol project that is known: the built-in ones and the list as it was downloaded last."""
     from . import ttvlol
 
-    if not _adblock(settings):
+    if not _uses_ttvlol(settings):
         return []
-    candidates = _base_proxies(settings)
-    for url in ttvlol.project_proxies(_data_dir(settings)):
-        if url not in candidates:
-            candidates.append(url)
-    return candidates
+    listed = ttvlol.listed_proxies(_data_dir(settings)) or DEFAULT_PUBLIC_PROXIES
+    return list(dict.fromkeys([*_base_proxies(settings), *listed]))
 
 
 def _rank_proxies(settings: dict, live_logins: list[str]) -> dict:
     """Measure the ttv.lol proxies against a live channel, best first.
 
-    Candidates are the built-in proxies plus the streamlink-ttvlol project's
-    public list (downloaded daily). Rewrites only the Streamlink config file,
-    which is read at every stream start; running streams keep their proxy.
-    Without a live channel, or when no proxy works (network trouble), the
-    order stays as it is.
+    Rewrites only the Streamlink config file, which is read at every stream
+    start; running streams keep their proxy. Without a live channel, or when no
+    proxy works (network trouble), the order stays as it is.
     """
     from . import diagnostics
 
@@ -1274,6 +1279,16 @@ def _update_ttvlol_for_action(settings: dict) -> dict:
         }
 
 
+def _renew_lists(settings: dict) -> None:
+    """The lists of player types and of public proxies, each at most once a day. A failed download keeps the old one."""
+    from . import player_types, ttvlol
+
+    if player_types.refresh(_data_dir(settings)):
+        logger.info("Twitcharr has a new list of player types for its streams")
+    if _uses_ttvlol(settings):
+        ttvlol.project_proxies(_data_dir(settings))
+
+
 # "Sync now" is called "setup". The others were buttons of their own up to 1.4.5; scripts may still use them.
 SYNC_ACTIONS = {"setup", "sync_channels", "refresh_epg", "run_all"}
 
@@ -1286,6 +1301,11 @@ def _run_setup(settings: dict, progress: Callable[[int, str], None] = _no_progre
     os.makedirs(data_dir, exist_ok=True)
     progress(5, "Checking ttv.lol")
     ttv_result = _update_ttvlol_for_action(settings)
+    if ttv_result["status"] != "error":  # without an answer from GitHub this would only take longer
+        try:
+            _renew_lists(settings)
+        except OSError as exc:
+            logger.warning("Twitcharr could not save its lists from GitHub: %s", exc)
     info: dict[str, Any] = {
         "data_dir": data_dir,
         "ttvlol_release_tag": ttv_result.get("release_tag", ""),
@@ -1701,8 +1721,11 @@ def _run_test_proxies(settings: dict) -> dict:
 
     if not _adblock(settings):
         return {"status": "skipped", "message": "The ad blocker is turned off, no proxy is used.", "proxies": []}
-    results = diagnostics.test_proxies(",".join(_candidate_proxies(settings)), timeout=5.0)
     own, public = _http_proxies(settings)[0], _public_proxies(settings)
+    candidates = _candidate_proxies(settings)
+    if not own and not candidates:
+        return {"status": "skipped", "message": "The public proxies are turned off, no proxy is used.", "proxies": []}
+    results = diagnostics.test_proxies(",".join(candidates), timeout=5.0)
     tested = diagnostics.test_http_proxies([*own, *public]) if own or public else []
     own_results, public_results = tested[:len(own)], tested[len(own):]
     # Several servers stand behind one name. The first test asks a single one, the player the next one when it is dead.
@@ -1712,7 +1735,7 @@ def _run_test_proxies(settings: dict) -> dict:
             r.update(status="ok", latency_ms=int(float(opened[r["url"]].get("seconds") or 0) * 1000))
             r.pop("message", None)
     alive = sum(1 for r in results if r.get("status") == "ok")
-    message = f"{alive}/{len(results)} ttv.lol proxies reachable."
+    message = f"{alive}/{len(results)} ttv.lol proxies reachable." if results else ""
     for name, group in (("Own HTTP proxy", own_results), ("Proxy for ad breaks", public_results)):
         for r in group:
             # "proxy" is host:port, never the credentials.
@@ -1727,7 +1750,7 @@ def _run_test_proxies(settings: dict) -> dict:
     failed = any(not r.get("ok") for r in own_results) or bool(public) and not any(r.get("ok") for r in public_results)
     return {
         "status": "error" if not works else ("partial" if failed else "ok"),
-        "message": message,
+        "message": message.strip(),
         "summary": f"{alive}/{len(results)} proxies reachable",
         "reachable": alive,
         "total": len(results),
@@ -2464,7 +2487,7 @@ def _upkeep(settings: dict, check: _Check) -> None:
         return
     try:
         for name, job in (
-            ("player type list", _refresh_player_types),
+            ("download of the lists", _scheduled_lists),
             ("ttv.lol update", _scheduled_ttvlol_update),
             ("ttv.lol proxy ranking", _scheduled_proxy_ranking),
             ("stream schedule download", _download_schedules),
@@ -2478,16 +2501,13 @@ def _upkeep(settings: dict, check: _Check) -> None:
         _release_job_lock(lock)
 
 
-def _refresh_player_types(settings: dict, _check: _Check) -> None:
-    """Once a day: which kinds of sessions the player opens at Twitch."""
-    from . import player_types
-
-    if player_types.refresh(_data_dir(settings)):
-        logger.info("Twitcharr has a new list of player types for its streams")
+def _scheduled_lists(settings: dict, _check: _Check) -> None:
+    if _asks_github(settings):
+        _renew_lists(settings)
 
 
 def _scheduled_ttvlol_update(settings: dict, _check: _Check) -> None:
-    if not _ttvlol_due(settings, _load_schedule_state(settings), time.time()):
+    if not _asks_github(settings) or not _ttvlol_due(settings, _load_schedule_state(settings), time.time()):
         return
     try:
         result = _run_update_ttvlol(settings, force=False)

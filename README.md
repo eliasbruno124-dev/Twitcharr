@@ -99,8 +99,10 @@ top:de:25
 game:Just Chatting:10
 ```
 
-That is all Dispatcharr needs. From then on Twitcharr keeps everything current
-by itself.
+That is all Dispatcharr needs. From then on Twitcharr keeps channels and guide
+current by itself. Switch on "Daily updates from GitHub" as well, so that the
+playback follows when Twitch changes its ads, see
+[Updates from GitHub](#updates-from-github).
 
 ### Emby and Jellyfin
 
@@ -186,6 +188,7 @@ and stops with an error when it finds such a line.
 | Ad blocker | on | See [Ads](#ads). |
 | Public ttv.lol proxies in ad breaks | on | See [Public proxies](#public-proxies). |
 | Own HTTP proxy for ad-free playback | empty | See [An HTTP proxy of your own](#an-http-proxy-of-your-own). |
+| Daily updates from GitHub | off | Worth switching on, see [Updates from GitHub](#updates-from-github). |
 | Emby / Jellyfin URL, API key | empty | See [Emby and Jellyfin in detail](#emby-and-jellyfin-in-detail). |
 | Record automatically | empty | See [Automatic recording](#automatic-recording). |
 
@@ -193,11 +196,11 @@ and stops with an error when it finds such a line.
 
 | Action | What it does |
 |---|---|
-| Sync now | Brings channels, guide, StreamProfile and ttv.lol up to date and has the media server read the guide. You need it after a change of the settings only if you do not want to wait 30 seconds. |
+| Sync now | Brings channels, guide and StreamProfile up to date, and from GitHub the ttv.lol plugin and the lists against ads. Then the media server reads the guide. You need it after a change of the settings only if you do not want to wait 30 seconds. |
 | Measure bandwidth | Measures the line for at most 2 seconds and says which quality it carries. With Maximum quality `Automatic` every start measures anyway; this value is the fallback. |
 | Test proxies | Opens a live stream through each HTTP proxy, your own and the public ones, and names the country Twitch sees. Also tests the ttv.lol servers. |
 | Refresh Emby / Jellyfin | Has the media server read the guide now and uploads the channel logos. |
-| Update ttv.lol | Installs the newest stable streamlink-ttvlol release, once its SHA-256 digest matches and the installed Streamlink can load it. Happens once a day by itself. |
+| Update ttv.lol | Installs the newest stable streamlink-ttvlol release, once its SHA-256 digest matches and the installed Streamlink can load it. |
 | Uninstall | Deletes everything Twitcharr created in Dispatcharr: channels, streams, profiles, guide source and logos. Recordings Twitcharr started end, their files stay. Your own channels and the streams they play, the channel group and the data folder stay too. Nothing comes back until you press "Sync now". |
 
 ## Playback
@@ -274,8 +277,8 @@ stream, and the hardware transcoding of Emby and Jellyfin ends the playback when
 the format changes.
 
 Which kinds of players get no ads changes from time to time. The list Twitcharr
-uses is [`player-types.json`](player-types.json) in this repository. Every
-installation reads it once a day, so a change there needs no new version.
+uses is [`player-types.json`](player-types.json) in this repository, so a change
+needs no new version, see [Updates from GitHub](#updates-from-github).
 
 #### Public proxies
 
@@ -293,13 +296,13 @@ a connection that works. If there is no second session when an ad comes, or if i
 stops loading in the middle of the ad, a new one is opened. It asks for its
 playlist, a few kilobytes, every 20 seconds, and every 2 seconds during a break.
 The video always comes straight from Twitch. If all of these sessions had the ads in
-three breaks in a row, the stream does without them for half an hour. The list of
-proxies is renewed every day.
+three breaks in a row, the stream does without them for half an hour.
 
 Volunteers run these proxies, and Twitcharr does not belong to their project. They
 see your address and that it talks to Twitch. The connection to Twitch is encrypted
 from end to end, so they do not see which channel it is about. To do without them,
-switch off "Public ttv.lol proxies in ad breaks".
+switch off "Public ttv.lol proxies in ad breaks". Then no server of the project is
+asked any more, also not by the fallback with Streamlink.
 
 #### An HTTP proxy of your own
 
@@ -406,8 +409,8 @@ runs in the web server, so the interface stays responsive.
 | Have Emby/Jellyfin read the guide | When the guide has visibly changed, at most once a minute, and at the latest after 20 hours. Viewer counts are no reason. |
 | Channel logos in Emby/Jellyfin | After each guide refresh, only those that changed. |
 | Stream schedules | About once an hour per channel. |
-| ttv.lol | Once a day a look for a new release and for the list of proxies, once an hour a ranking of the servers. |
-| Player types | Once a day, see [Ads](#ads). |
+| ttv.lol | Once an hour a test which servers of the project answer. |
+| Updates from GitHub | Once a day, only when you have switched them on, see the next section. |
 
 If Twitch does not answer for a channel or a rule, everything stays as it was. A
 suspended or renamed streamer counts as offline, and the channel is removed only
@@ -415,6 +418,23 @@ after 14 days. A channel with a recording or a recording rule in Dispatcharr's o
 DVR is not removed at all, because Dispatcharr would delete the recordings with
 it. That also holds for channels of a rule you take out of the field. Only a name
 you take out goes at once, with everything that belongs to its channel.
+
+### Updates from GitHub
+
+Twitch changes from time to time which sessions get ads, and the ttv.lol project
+changes its servers. With "Daily updates from GitHub" on, the playback follows
+without a new version of Twitcharr. It then downloads once a day:
+
+- [`player-types.json`](player-types.json) from this repository, the kinds of
+  sessions that get few ads
+- the list of proxies of the streamlink-ttvlol project
+- a new release of its plugin, once the SHA-256 digest matches
+
+The setting is off until you switch it on, because Twitcharr does not ask GitHub
+without your consent. GitHub sees your address and the name Twitcharr, nothing else
+is sent. While the setting is off, all three are renewed when you press "Sync now".
+
+New versions of Twitcharr itself come through Dispatcharr's plugin page.
 
 ## Emby and Jellyfin in detail
 

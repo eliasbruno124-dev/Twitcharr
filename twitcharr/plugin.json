@@ -74,7 +74,7 @@
         {"value": "720p", "label": "720p"},
         {"value": "480p", "label": "480p"}
       ],
-      "description": "Automatic measures your internet connection for up to 2 seconds before each stream starts and plays the best quality it can carry, 50 and 60 fps included; the stream keeps that resolution, and on a slow line a lower quality is scaled up to it. A fixed maximum helps when a device on weak Wi-Fi stutters. Streams without that exact quality fall back to the next lower one; a channel that offers nothing smaller plays in its only quality."
+      "description": "Automatic measures your internet connection with Cloudflare's speed test for up to 2 seconds before each stream starts and plays the best quality it can carry, 50 and 60 fps included; the stream keeps that resolution, and on a slow line a lower quality is scaled up to it. A fixed maximum helps when a device on weak Wi-Fi stutters. Streams without that exact quality fall back to the next lower one; a channel that offers nothing smaller plays in its only quality."
     },
     {
       "id": "include_offline",
@@ -159,7 +159,7 @@
       "label": "Public ttv.lol proxies in ad breaks",
       "type": "boolean",
       "default": true,
-      "description": "While the ad blocker is on, a second session of every stream runs through a public HTTP proxy of the ttv.lol project, in a country where Twitch shows few ads, and takes over during an ad break. It asks for a small playlist every 20 seconds, and every 2 seconds during a break. The video always comes straight from Twitch. Volunteers run these proxies, and Twitcharr does not belong to that project; turn this off to do without them."
+      "description": "While the ad blocker is on, a second session of every stream runs through a public HTTP proxy of the ttv.lol project, in a country where Twitch shows few ads, and takes over during an ad break. It asks for a small playlist every 20 seconds, and every 2 seconds during a break. The video always comes straight from Twitch. Once an hour Twitcharr tests which servers of the project answer. Volunteers run them, and Twitcharr does not belong to that project; turned off, none of them is asked."
     },
     {
       "id": "http_proxies",
@@ -168,6 +168,13 @@
       "default": "",
       "placeholder": "http://user:password@host:port",
       "description": "Optional, only used while the ad blocker is on: an HTTP proxy in a country where Twitch shows no ads, for example a VPN container with an HTTP proxy (it has to support CONNECT; SOCKS does not work). Several can be separated by commas; write special characters in a password as %40, %2C and so on. Only the small playlist requests go through it, one about every 2 seconds as long as the stream runs, so it has to stay reachable; the video itself comes straight from Twitch."
+    },
+    {
+      "id": "github_updates",
+      "label": "Daily updates from GitHub",
+      "type": "boolean",
+      "default": false,
+      "description": "Recommended, but off until you agree: once a day Twitcharr then downloads three things from GitHub: its own list of the kinds of sessions that get few ads, the ttv.lol project's list of proxies, and a new release of the ttv.lol plugin. Twitch changes its ads from time to time, and this way playback follows without a new version of Twitcharr. GitHub sees your address and the name Twitcharr, nothing else is sent. Turned off, the three are renewed only when you press \"Sync now\"."
     },
     {
       "id": "media_server_url",
@@ -199,7 +206,7 @@
     {
       "id": "setup",
       "label": "Sync now",
-      "description": "Brings everything up to date at once: channels, guide, StreamProfile and ttv.lol, then has the media server read the new guide. Afterwards Twitcharr keeps it current by itself.",
+      "description": "Brings everything up to date at once: channels, guide and StreamProfile, and from GitHub the ttv.lol plugin and the lists against ads. Then the media server reads the new guide. Afterwards Twitcharr keeps channels and guide current by itself.",
       "button_label": "Sync now",
       "button_variant": "filled",
       "button_color": "blue",
