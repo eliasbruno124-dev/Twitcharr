@@ -5,6 +5,7 @@ still does; what it brings later is thrown away. So nothing can hold up the engi
 """
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import os
@@ -46,8 +47,8 @@ MAX_WAITING = 60
 
 def safe_log(text: str) -> str:
     """Nothing in the log may tell an address, a token or a login."""
-    text = re.sub(r"[a-z]+://[^\s\]\"')]+", "<URL>", text)
-    text = re.sub(r"(?i)(authorization\s*[:=]\s*)(?:(?:oauth|bearer)\s+)?[^\s,\]\"}]+", r"\1<redacted>", text)
+    text = re.sub(r"(?i)[a-z][a-z0-9+.-]{0,20}://[^\s\]\"')]+", "<URL>", text)
+    text = re.sub(r"(?i)(authorization\s*[:=]\s*)(?:(?:oauth|bearer|basic)\s+)?[^\s,\]\"}]+", r"\1<redacted>", text)
     text = re.sub(r"(?i)(oauth:|bearer\s+|(?:token|password|authorization)[=: ]+)[^\s,\]\"}]+", r"\1<redacted>", text)
     return re.sub(r"\b[A-Za-z0-9_+/=-]{48,}\b", "<opaque>", text).rstrip()
 
@@ -184,7 +185,7 @@ class World:
 
     def _made(self, job: Job, data: bytes | None) -> tuple[bytes, TsInfo]:
         if data is None:
-            raise TimeoutError if self.now() >= job.started + job.limit else Temporary("ffmpeg did not make it")
+            raise TimeoutError if self.now() >= job.started + job.limit else Temporary(self.encoder.trouble)
         return data, play_ts.inspect(data)
 
     # --- the line, files ----------------------------------------------------------------------------
@@ -199,8 +200,9 @@ class World:
             others = sum(other["rate"] for other in self.share.others())
             auto = bandwidth.read_auto_quality(self.share.data_dir)
             if auto is not None:
-                bandwidth.write_auto_quality(self.share.data_dir, result.mbps + others,
-                                             safety_margin_pct=auto["safety_margin_pct"])
+                with contextlib.suppress(OSError):  # full disk
+                    bandwidth.write_auto_quality(self.share.data_dir, result.mbps + others,
+                                                 safety_margin_pct=auto["safety_margin_pct"])
         self.log(f"{result.mbps:.0f} Mbit/s are free for this stream (measured in {result.seconds:.1f} s)")
         return result.mbps
 
@@ -221,7 +223,7 @@ def one_axis(data: bytes, info: TsInfo) -> tuple[bytes, TsInfo]:
     Such a piece has no beginning and no end one could work with. The longer half of it does; the other one is lost.
     """
     keys = info.keyframes
-    jumps = [n for n in range(1, len(keys)) if not 0 < keys[n][1] - keys[n - 1][1] < JUMP_SECONDS]
+    jumps = [n for n in range(1, len(keys)) if not 0 <= keys[n][1] - keys[n - 1][1] < JUMP_SECONDS]
     if not jumps:
         return data, info
     edges = [0, *jumps, len(keys)]
@@ -380,7 +382,8 @@ class Notes:
         return full[0] if full else None, half[0] if half else None
 
     def _write(self, path: str, content: dict) -> None:
-        with self.lock:
+        """Only the next start gets better by this: a full or read-only disk must not cost a finished piece."""
+        with self.lock, contextlib.suppress(OSError):
             tmp = f"{path}.{os.getpid()}.tmp"
             os.makedirs(self.folder, exist_ok=True)
             with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as file:

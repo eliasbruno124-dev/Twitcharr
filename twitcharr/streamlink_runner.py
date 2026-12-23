@@ -44,6 +44,7 @@ OPENING_AFTER, OPENING_PACKETS, OPENING_MAX = 1.0, 7, 90.0
 SILENT_AFTER, SILENT_PACKETS, SILENT_MAX = 6.0, 700, 300.0
 FILL_EVERY = 1.0
 FINISH_SECONDS = 5.0  # for the muxer to hand on the last pictures
+HANG_SECONDS = 20.0  # a muxer that takes nothing for so long will not go on
 LEFTOVER_SECONDS = 3600.0
 KNOWN_DAYS = 30
 NOT_CHANNELS = frozenset({"videos", "directory", "settings", "search", "downloads", "p", "team", "embed"})
@@ -65,7 +66,7 @@ def mux_command(ffmpeg: str) -> list[str]:
     """ffmpeg repeats the program tables all the time, so that readers can join the running stream anywhere."""
     return [
         ffmpeg, "-hide_banner", "-loglevel", "warning", "-nostats",
-        "-fflags", "+discardcorrupt+genpts", "-probesize", "1M",
+        "-fflags", "+discardcorrupt+genpts", "-probesize", "5M",
         "-analyzeduration", "1000000", "-i", "pipe:0",
         "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
         "-c:v", "copy", "-c:a", "copy",
@@ -90,9 +91,16 @@ class Pump(threading.Thread):
         self.source, self.target, self.alive, self.clock = source, target, alive, clock
         self.reader_gone = threading.Event()
         self.started_at: float | None = None  # first real data
+        self.last = clock()  # when the reader took the latest of it
+        self.blocked = False  # the reader does not take what it is given
+
+    def _hand_on(self, data: bytes) -> None:
+        self.blocked = True
+        _write_all(self.target, data)
+        self.blocked = False
 
     def run(self) -> None:
-        last, filled, rest = self.clock(), 0.0, b""
+        filled, rest = 0.0, b""
         try:
             while True:
                 if select.select([self.source], [], [], 0.25)[0]:
@@ -101,10 +109,10 @@ class Pump(threading.Thread):
                         return
                     rest += chunk
                     whole = len(rest) // PACKET * PACKET  # null packets may only go between two packets
-                    _write_all(self.target, rest[:whole])
+                    self._hand_on(rest[:whole])
                     rest = rest[whole:]
-                    last = self.clock()
-                    self.started_at = self.started_at or last
+                    self.last = self.clock()
+                    self.started_at = self.started_at or self.last
                     continue
                 now = self.clock()
                 if now - filled < FILL_EVERY or not self.alive():
@@ -112,8 +120,8 @@ class Pump(threading.Thread):
                 running = self.started_at is not None
                 after, packets, longest = (SILENT_AFTER, SILENT_PACKETS, SILENT_MAX) if running else (
                     OPENING_AFTER, OPENING_PACKETS, OPENING_MAX)
-                if after <= now - last <= longest:
-                    _write_all(self.target, NULL_PACKET * packets)
+                if after <= now - self.last <= longest:
+                    self._hand_on(NULL_PACKET * packets)
                     filled = now
         except (OSError, ValueError):
             self.reader_gone.set()
@@ -131,6 +139,7 @@ class Pipeline:
                                       stderr=subprocess.PIPE, bufsize=0)
         threading.Thread(target=relay_errors, args=(self.muxer.stderr, "mux"), daemon=True).start()
         self.fed = False
+        self.feeding: float | None = None  # since when the muxer is being given data
         self.pump = Pump(self.muxer.stdout.fileno(), sys.stdout.fileno(), alive)
         self.pump.start()
 
@@ -140,8 +149,16 @@ class Pipeline:
 
     def write(self, data: bytes) -> None:
         """Into the muxer. Waits until it has taken the data."""
-        self.fed = True
+        self.fed, self.feeding = True, time.monotonic()
         _write_all(self.muxer.stdin.fileno(), data)
+        self.feeding = None
+
+    @property
+    def muxer_hangs(self) -> bool:
+        """It takes nothing more, and that is not because the reader has stopped reading."""
+        since = self.feeding
+        return since is not None and not self.pump.blocked and (
+            time.monotonic() - max(since, self.pump.last) > HANG_SECONDS)
 
     def supervise(self, playing: Callable[[], bool], stuck: Callable[[], bool] = lambda: False) -> int | None:
         """Wait for the end. None = everything was played, else the exit code."""
@@ -151,11 +168,16 @@ class Pipeline:
                 return 128 + self.signal
             if self.pump.reader_gone.is_set():
                 return EXIT_READER_GONE
-            if self.muxer.poll() is not None:
-                return self.muxer.returncode if self.muxer.returncode > 0 else 1
-            if stuck():
-                print("Twitcharr: nobody takes the stream any more, it ends", file=sys.stderr, flush=True)
-                return 1
+            code, why = self.muxer.poll(), ""
+            if code is not None:
+                why = f"its ffmpeg has ended (code {code})"
+            elif self.muxer_hangs:
+                why = "its ffmpeg does not go on"
+            elif stuck():
+                why = "nobody takes it any more"
+            if why:
+                print(f"Twitcharr: the stream ends because {why}", file=sys.stderr, flush=True)
+                return code if code and code > 0 else 1
         if not self.fed:
             return None  # an empty input would only make the muxer complain
         self._close_input()
@@ -260,7 +282,7 @@ def play_channel(login: str, chain: str, *, config: str, ffmpeg: str, streamlink
             margin=1 + auto["safety_margin_pct"] / 100 if auto else quality.MARGIN,
             adblock=settings["adblock"], proxies=settings["http_proxies"], behind=settings["behind"],
             playlist_proxies=settings["playlist_proxies"], known=notes.load(), pid=os.getpid(),
-            cpu=quality.Cpu.remembered(*notes.known_speed(quality.cap_from_chain(limit).lines)))
+            cpu=quality.Cpu.remembered(*notes.known_speed(quality.cap_from_chain(limit).lines), time.monotonic()))
         encoder = _player("play_video").Encoder(ffmpeg)
         try:
             code = engine.Engine(world.World(login, http=http, twitch=twitch, encoder=encoder, output=output,

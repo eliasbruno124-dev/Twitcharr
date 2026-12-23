@@ -5,6 +5,7 @@ has to stand in, its pictures are scaled up to it on the CPU.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from fractions import Fraction
 from typing import TYPE_CHECKING
 
@@ -12,7 +13,7 @@ from . import play_quality
 from .play_hls import Variant
 from .play_live import WATCH_SECONDS
 from .play_quality import Adapter, Load, Step
-from .play_state import JOIN, SEGMENT_SECONDS, Job, Piece, reason
+from .play_state import JOIN, Job, Piece, reason
 from .play_ts import TsInfo
 from .play_video import Target
 
@@ -26,6 +27,8 @@ SHARE_SECONDS = 5.0
 HUNG_SECONDS = 2.5
 # A quality that does not load is left alone for this long.
 BAD_SECONDS = 300.0
+# When playlists fail that loaded so recently, the line or Twitch is the reason and not this quality.
+WORKED_SECONDS = 10.0
 # At the start a segment has to be there after this time.
 START_SECONDS = 4.0
 # Without any way to keep the format the stream starts again after this long without content.
@@ -46,6 +49,7 @@ class Quality:
         self.measuring = False
         self.heading = False
         self.errors = 0
+        self.worked = -1e9  # when a playlist of the playing quality arrived last
         self.bad: dict[str, float] = {}  # quality -> not again before
         self.sharing = False
         self.share_at = engine.now
@@ -158,6 +162,14 @@ class Quality:
             fps = info.fps
         self.target, self.codec = Target(picture, fps, info.audio_rate, info.channels), info.video_codec
 
+    def _complete(self, info: TsInfo) -> None:
+        """A stream may begin before its picture or its sound does."""
+        if self.target.picture is None and info.picture is not None:
+            self.target = replace(self.target, picture=info.picture, fps=info.fps or self.target.fps)
+            self.codec = info.video_codec
+        if not self.target.channels and info.channels:
+            self.target = replace(self.target, audio_rate=info.audio_rate, channels=info.channels)
+
     def fits(self, info: TsInfo) -> bool:
         if self.target.picture is None or info.picture is None:
             return True
@@ -173,6 +185,7 @@ class Quality:
             busy = busy or piece.state == "loading" and piece.nearly_there
             if piece.state != "loaded" or self.target is None and not self.format_from(piece):
                 continue
+            self._complete(piece.info)
             if self.fits(piece.info):
                 piece.state = "ready"
             elif not self.cpu.usable(engine.now):
@@ -201,7 +214,7 @@ class Quality:
             piece.state = "loaded" if piece.tries < 2 else "failed"
         note = self.cpu.note(self.engine.now, share)
         if note:
-            self.engine.log(f"stream: {note}")
+            self.engine.log(f"stream: {note}{f' ({reason(job.error)})' if job.error else ''}")
 
     # --- follow the line -----------------------------------------------------------------------------
 
@@ -235,7 +248,7 @@ class Quality:
         engine, adapter = self.engine, self.adapter
         engine.log(f"stream quality {adapter.playing.name} -> {step.variant.name}: {step.reason}")
         adapter.apply(step, engine.now)
-        self.errors = 0
+        self.errors, self.worked = 0, -1e9
         self.share_at = engine.now
         engine.again()  # the playlist of the new quality is needed now
         for piece in list(engine.live.pieces.values()):
@@ -246,14 +259,14 @@ class Quality:
     def loads(self, quality: Variant) -> None:
         """A playlist of this quality has arrived."""
         if quality is self.wanted():
-            self.errors = 0
+            self.errors, self.worked = 0, self.engine.now
 
     def failed(self, quality: Variant) -> None:
-        """A smaller quality whose playlist does not load is left again."""
+        """A smaller quality whose playlist does not load is left again. One that worked just now is not to blame."""
         if not self.adapter or quality is not self.adapter.playing or quality is self.top:
             return
         self.errors += 1
-        if self.errors >= 3:
+        if self.errors >= 3 and self.engine.now >= self.worked + WORKED_SECONDS:
             self.bad[quality.name] = self.engine.now + BAD_SECONDS
             above = self.adapter.ladder[self.adapter.ladder.index(quality) - 1]
             self._change(Step(above, f"{quality.name} does not load", up=True))
@@ -294,7 +307,9 @@ class Quality:
         if piece.num is None:
             before = engine.recording.before(piece)
         else:
-            before = SEGMENT_SECONDS * max(0, piece.num - (engine.live.num or piece.num - 1) - 1)
+            # Only what is really listed: the numbers that an ad has replaced never come.
+            lengths = engine.sessions.durations()
+            before = sum(lengths[number] for number in engine.sessions.listed(engine.live.num) if number < piece.num)
         if not engine.played:
             return engine.began + START_SECONDS + before
         return engine.reserve.dry + before - JOIN

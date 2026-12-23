@@ -668,10 +668,11 @@ class TsWriter:
         self._last_dts: int | None = None
         self._audio_end: int | None = None
         self._audio_lag = 0  # where the audio would end by its number of samples, minus _audio_end
-        self._silent = b""  # an AAC frame with nothing in it, like the ones of the stream
+        # An AAC frame with nothing in it, like the ones of the stream; 48 kHz stereo until the first sound comes.
+        self._silent = _silent_frame(b"\xff\xf1\x4c\x80", 2)
         self._silent_length = 1920
         self._counters = {VIDEO: 0, AUDIO: 0}
-        self._tracks: tuple[str, bool] | None = None
+        self._codec: str | None = None  # of the video
         self._version = 0
         self._written = 0
 
@@ -708,14 +709,13 @@ class TsWriter:
         return moved / CLOCK
 
     def _program(self, info: TsInfo) -> bytes:
-        """Tables in front of every piece. They only change when a track is new."""
-        codec, audio = self._tracks or ("", False)
-        tracks = (info.video_codec or codec, audio or info.audio_pid is not None)
-        if tracks != self._tracks:
-            self._version += self._tracks is not None
-            self._tracks = tracks
-        tables = bytearray(_tables(VIDEO_PID if tracks[0] else None, tracks[0], AUDIO_PID if tracks[1] else None,
-                                   self._version))
+        """Tables in front of every piece. There is always sound in them: the muxer behind this knows only the
+        tracks from the start, and the sound of some streams begins after the picture."""
+        codec = info.video_codec or self._codec or ""
+        if codec != self._codec:
+            self._version += self._codec is not None
+            self._codec = codec
+        tables = bytearray(_tables(VIDEO_PID if codec else None, codec, AUDIO_PID, self._version))
         for packet in (0, PACKET):
             tables[packet + 3] |= self._written % 16
         self._written += 1
@@ -742,6 +742,8 @@ class TsWriter:
             else:  # a broken time stamp; no player gets past it
                 for packet in packets.unit(AUDIO, number)[0]:
                     marks[packet] = 0
+        if self._audio_end is None and (not times or times[min(times)] > base + CLOCK // 2):
+            self._audio_end = base  # the stream begins before its sound does
         if not times:
             return [], self._fill(base + span)
         numbers = list(times)

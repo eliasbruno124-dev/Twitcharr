@@ -25,6 +25,7 @@ from fractions import Fraction
 from functools import lru_cache
 
 from . import play_ts
+from .play_quality import FAILED_SHARE
 from .play_ts import Picture, TsInfo
 
 # Polite towards the rest of the server, but a scaled segment or a card is
@@ -113,6 +114,7 @@ class Encoder:
     def __init__(self, ffmpeg: str, *, run=subprocess.run, clock=time.monotonic):
         self.ffmpeg = ffmpeg
         self.speed: dict[str, float] = {}
+        self.trouble = "unusable input"  # why a job failed last
         self._start = run
         self._clock = clock
         # Not preexec_fn: it can hang between fork and exec in a process with threads.
@@ -123,11 +125,17 @@ class Encoder:
     def _run(self, arguments: list[str], data: bytes | None, limit: float) -> bytes | None:
         source = {"input": data} if data is not None else {"stdin": subprocess.DEVNULL}
         try:
-            done = self._start([*self._command, *arguments], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            done = self._start([*self._command, *arguments], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                timeout=max(0.1, limit), **source)
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            self.trouble = f"ffmpeg: {type(exc).__name__}"
             return None
-        return done.stdout if done.returncode == 0 and done.stdout else None
+        if done.returncode == 0 and done.stdout:
+            return done.stdout
+        lines = (done.stderr or b"").decode("utf-8", "replace").split("\n")
+        said = next((line.strip()[-160:] for line in lines if line.strip()), f"code {done.returncode}")
+        self.trouble = f"ffmpeg: {said}"
+        return None
 
     # -- fMP4 ---------------------------------------------------------------
 
@@ -147,7 +155,10 @@ class Encoder:
     def _finished(self, out: bytes | None, target: Target, seconds: float) -> tuple[bytes, TsInfo] | None:
         """Only what really carries the stream's format may go on; small pieces are filled up."""
         info = play_ts.inspect(out) if out else None
-        if not info or not info.frames or not info.keyframes or info.picture != target.picture:
+        if not info:
+            return None
+        if not info.frames or not info.keyframes or info.picture != target.picture:
+            self.trouble = "the result does not fit the stream"
             return None
         return play_ts.fill(out, info, int(seconds * BYTES_PER_SECOND)), info
 
@@ -168,21 +179,30 @@ class Encoder:
         audio, tracks = self._audio_for(info, target)
         rate = max(500, round(mbps * 1000))
         fps = float(info.fps or target.fps) / steps
+        # The recording hands over to the live stream at a key frame, so they stay where they were as well.
+        keys = ",".join(f"{BASE + key - info.start - 0.01:.3f}" for _, key in info.keyframes[1:])
         arguments = [
             "-copyts", "-correct_ts_overflow", "0", "-f", "mpegts", "-i", "pipe:0", *tracks,
             "-vf", ",".join(filters), "-fps_mode", "passthrough", "-enc_time_base", "1:90000",
-            *_x264(target, round(fps * 2)), "-crf", "21", "-maxrate", f"{rate}k", "-bufsize", f"{rate // 2}k",
+            *_x264(target, round(fps * 2)), *(["-force_key_frames", keys] if keys else []),
+            "-crf", "21", "-maxrate", f"{rate}k", "-bufsize", f"{rate // 2}k",
             *audio, *_TS]
         away = BASE - info.start
         started = self._clock()
         out = self._run(arguments, play_ts.shift(data, info, away), limit)
-        self._remember(target, half_rate, (self._clock() - started) / seconds)
+        took = self._clock() - started
         finished = self._finished(out, target, seconds)
+        self._remember(target, half_rate, took / seconds if finished or took >= limit else None)
         return play_ts.shift(*finished, -away) if finished else None
 
-    def _remember(self, target: Target, half_rate: bool, share: float) -> None:
+    def _remember(self, target: Target, half_rate: bool, share: float | None) -> None:
+        """`share` = None: it did not work. That is not fast, and the next stream should know it from the start."""
         key = f"{target.picture.width}x{target.picture.height}@{round(target.fps)}{'/2' if half_rate else ''}"
-        self.speed[key] = 0.6 * self.speed.get(key, share) + 0.4 * share
+        before = self.speed.get(key, FAILED_SHARE)
+        if share is None:
+            self.speed[key] = before  # what worked before says more than a single broken segment
+        else:
+            self.speed[key] = share if before >= FAILED_SHARE else 0.6 * before + 0.4 * share
 
     @staticmethod
     def _audio_for(info: TsInfo, target: Target) -> tuple[list[str], list[str]]:

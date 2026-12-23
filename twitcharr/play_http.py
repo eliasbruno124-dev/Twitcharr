@@ -386,7 +386,7 @@ class Http:
                     raise HttpStatus(response.status, explanation)
                 if size > limit:
                     raise HttpError("the answer is too large")
-                if have and size != total:
+                if have and (size != total or response.status == 206 and _range_start(response) != len(have)):
                     have, skip = bytearray(), 0  # another file: from the start
                     if response.status == 206:
                         continue
@@ -394,7 +394,7 @@ class Http:
                 if self._read(limits, response, have, skip, limit, first):
                     keep = _finished(response)
                     return bytes(have[:first or None])
-            except HttpTimeout:
+            except (HttpTimeout, HttpCancelled):
                 self._names.rate(*link.peer, good=False)  # perhaps another server of the network does better
                 raise
             except HttpError:
@@ -492,6 +492,8 @@ class Http:
             try:
                 return link, link.ask(limits, method, target, headers, body, kept)
             except HttpError:
+                if not kept:  # it takes connections but does not answer: another server of the network next time
+                    self._names.rate(*link.peer, good=False)
                 link.close()
                 raise
             except (OSError, ValueError, http.client.HTTPException):
