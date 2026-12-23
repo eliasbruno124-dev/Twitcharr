@@ -234,14 +234,14 @@
     {
       "id": "uninstall",
       "label": "Uninstall",
-      "description": "Removes the managed StreamProfile, OutputProfile, EPG source, channels, streams and unused Twitcharr logos, then refreshes Emby/Jellyfin once if configured. Automatic updates stay paused until the next sync.",
+      "description": "Removes the managed StreamProfile, OutputProfile, EPG source, channels, streams and unused Twitcharr logos, then refreshes Emby/Jellyfin once if configured. A stream that one of your own channels plays stays. Automatic updates stay paused until the next sync.",
       "button_label": "Uninstall",
       "button_variant": "outline",
       "button_color": "red",
       "confirm": {
         "required": true,
         "title": "Remove all managed objects?",
-        "message": "Deletes the Twitch StreamProfile, OutputProfile, EPG source and every channel or stream created by Twitcharr, and ends its running recordings. Dispatcharr's own recordings and recording rules of these channels are deleted with them. The plugin and its settings stay in place, automatic updates are paused until you press Sync now. Emby/Jellyfin Refresh Guide is triggered afterwards if configured."
+        "message": "Deletes the Twitch StreamProfile, OutputProfile, EPG source and every channel and stream created by Twitcharr, except streams that your own channels play, and ends its running recordings. Dispatcharr's own recordings and recording rules of these channels are deleted with them. The plugin and its settings stay in place, automatic updates are paused until you press Sync now. Emby/Jellyfin Refresh Guide is triggered afterwards if configured."
       }
     }
   ]

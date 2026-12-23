@@ -197,7 +197,7 @@ and stops with an error when it finds such a line.
 | Test proxies | Opens a live stream through each HTTP proxy of your own and names the country Twitch sees. Also tests the ttv.lol servers. |
 | Refresh Emby / Jellyfin | Has the media server read the guide now and uploads the channel logos. |
 | Update ttv.lol | Installs the newest stable streamlink-ttvlol release, once its SHA-256 digest matches and the installed Streamlink can load it. Happens once a day by itself. |
-| Uninstall | Deletes everything Twitcharr created in Dispatcharr: channels, streams, profiles, guide source and logos. Recordings Twitcharr started end, their files stay. Your own channels, the channel group and the data folder stay too. Nothing comes back until you press "Sync now". |
+| Uninstall | Deletes everything Twitcharr created in Dispatcharr: channels, streams, profiles, guide source and logos. Recordings Twitcharr started end, their files stay. Your own channels and the streams they play, the channel group and the data folder stay too. Nothing comes back until you press "Sync now". |
 
 ## Playback
 

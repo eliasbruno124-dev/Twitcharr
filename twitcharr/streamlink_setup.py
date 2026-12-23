@@ -673,9 +673,9 @@ def _sync_channels(
     if stale_channels:
         Channel.objects.filter(id__in=[c.id for c in stale_channels]).delete()
     if stale_streams:
-        # A channel that stays may play a streamer who is only hidden right now: one with recordings, or the user's own.
-        hidden = [stream_id for stream_id, login in stale_streams.items() if login not in removed]
-        for stream_id in ChannelStream.objects.filter(stream_id__in=hidden).values_list("stream_id", flat=True):
+        # A channel that stays may play one of them: one with recordings, or one of the user's own.
+        used = ChannelStream.objects.filter(stream_id__in=list(stale_streams)).values_list("stream_id", flat=True)
+        for stream_id in used:
             stale_streams.pop(stream_id, None)
         Stream.objects.filter(id__in=list(stale_streams)).delete()
 
@@ -765,7 +765,7 @@ def _sync_channels(
         rows[login] = (channel.id, number)
 
     # Every stream of a streamer notes the channel, and also when there is none any more. There may be two: when somebody
-    # has changed the address of one, Twitcharr has made another. One of a hidden streamer stays for the user's channel.
+    # has changed the address of one, Twitcharr has made another. One without a channel here stays for the user's channel.
     ours = {login: channel.id for login, channel in managed.items()} | {login: row[0] for login, row in rows.items()}
     for stream in owned_streams:
         login = stream.custom_properties.get("twitch_login")
@@ -918,8 +918,9 @@ def _stop_proxy_sessions(channel_uuids) -> int:
 
 
 def uninstall_managed_objects(data_dir: str, channel_ids: dict[str, int]) -> dict:
-    """Delete everything Twitcharr created. `channel_ids`: see own_channels."""
-    from apps.channels.models import Channel, Logo, Stream
+    """Delete everything Twitcharr created, but no stream that a channel of the user plays. `channel_ids`: see
+    own_channels."""
+    from apps.channels.models import Channel, ChannelStream, Logo, Stream
     from core.models import OutputProfile, StreamProfile
 
     streams = Stream.objects.filter(custom_properties__owner=OWNER_TAG)
@@ -939,6 +940,12 @@ def uninstall_managed_objects(data_dir: str, channel_ids: dict[str, int]) -> dic
     )
     channel_count = channels.count()
     channels.delete()
+    used = ChannelStream.objects.filter(stream__custom_properties__owner=OWNER_TAG).values_list("stream_id", flat=True)
+    kept = list(streams.filter(id__in=list(used)))
+    for stream in kept:
+        stream.custom_properties = {**stream.custom_properties, "channel_id": 0}
+    Stream.objects.bulk_update(kept, ["custom_properties"], batch_size=500)
+    streams = streams.exclude(id__in=[stream.id for stream in kept])
     stream_count = streams.count()
     streams.delete()
 
