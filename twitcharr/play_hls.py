@@ -370,8 +370,10 @@ class AdWatch:
         last = playlist.segments[-1] if playlist.segments else None
         end = self._listed = last.date + last.duration if last is not None and last.date is not None else None
         self.room = 0.0
-        if last is None or last.ad:
-            return (last is not None or bool(self._spots)) and self._over is None
+        if last is None:
+            return bool(self._spots) and self._over is None
+        if last.ad:  # after the end of the break, too: an ad that Twitch has not marked
+            return self._over is None or last.date is not None and last.date >= self._over
         if end is None:
             return False
         starts = [spot.start for spot in playlist.spots.values() if spot.start >= end - START_TOLERANCE]
