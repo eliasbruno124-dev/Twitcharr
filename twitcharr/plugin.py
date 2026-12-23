@@ -1702,11 +1702,17 @@ def _run_test_proxies(settings: dict) -> dict:
     if not _adblock(settings):
         return {"status": "skipped", "message": "The ad blocker is turned off, no proxy is used.", "proxies": []}
     results = diagnostics.test_proxies(",".join(_candidate_proxies(settings)), timeout=5.0)
-    alive = sum(1 for r in results if r.get("status") == "ok")
-    message = f"{alive}/{len(results)} ttv.lol proxies reachable."
     own, public = _http_proxies(settings)[0], _public_proxies(settings)
     tested = diagnostics.test_http_proxies([*own, *public]) if own or public else []
     own_results, public_results = tested[:len(own)], tested[len(own):]
+    # Several servers stand behind one name. The first test asks a single one, the player the next one when it is dead.
+    opened = {f"httpproxy://{r.get('proxy')}": r for r in public_results if r.get("ok")}
+    for r in results:
+        if r.get("status") != "ok" and r["url"] in opened:
+            r.update(status="ok", latency_ms=int(float(opened[r["url"]].get("seconds") or 0) * 1000))
+            r.pop("message", None)
+    alive = sum(1 for r in results if r.get("status") == "ok")
+    message = f"{alive}/{len(results)} ttv.lol proxies reachable."
     for name, group in (("Own HTTP proxy", own_results), ("Proxy for ad breaks", public_results)):
         for r in group:
             # "proxy" is host:port, never the credentials.
