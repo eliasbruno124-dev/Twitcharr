@@ -215,11 +215,11 @@ class _Names:
             if found:
                 name.addresses.update(dict.fromkeys(((item[0], item[4]) for item in found), now))
                 name.until = now + NAME_FRESH
+                for known in (name.addresses, self._worked, self._failed):
+                    for address in [address for address, moment in known.items() if now - moment >= ADDRESS_SECONDS]:
+                        del known[address]
             else:
                 name.failures += 1
-            for known in (name.addresses, self._worked, self._failed):
-                for address in [address for address, moment in known.items() if now - moment >= ADDRESS_SECONDS]:
-                    del known[address]
             self._changed.notify_all()
 
 
