@@ -46,7 +46,15 @@ MAX_LOOKUPS = 3
 # tried beside the first one, and the name is looked up again.
 DIAL_SECONDS = 0.4
 DIAL_TICK = 0.05
-MOST_DIALS = 6
+MOST_DIALS = 6  # at a time
+# When none of them has answered by then, the next ones have their turn, or the same again. The kernel repeats a request
+# for a connection after 1, 3 and 7 s only: a line that was gone for a moment would have been back for a while.
+ROUND_SECONDS = 2.0
+# A server that takes the connection but does not get ready for so long is left when there is another one.
+SET_UP_SECONDS = 3.0
+# An answer that stops in the middle goes on over a new connection after this time. After an outage the server sends the
+# next bytes only as much later as the outage took, and never if the router has forgotten the connection.
+STALL_SECONDS = 3.0
 ADDRESS_SECONDS = 3600.0  # so long an address stays known after it was in an answer
 MOST_KNOWN = 32  # per name, the latest ones
 BAD_SECONDS = 300.0  # so long one that did not work comes last
@@ -93,7 +101,7 @@ class Progress:
 
 
 class _Dead(OSError):
-    """A kept-open connection turned out to be gone."""
+    """Nothing comes over this connection any more. Another one may do better."""
 
 
 class _Limits:
@@ -104,15 +112,19 @@ class _Limits:
         self.deadline = clock() + timeout
         self.progress = progress
         self.closed = closed
+        self.asked = clock()  # when the server that is at work now got its first word
         self.step = "name lookup"
+        self.until: float | None = None  # when this step is given up because there is another way
 
     def left(self) -> float:
         if self.closed.is_set() or self.progress is not None and self.progress.cancelled:
             raise HttpCancelled("cancelled")
-        left = self.deadline - self.clock()
-        if left <= 0:
+        now = self.clock()
+        if now >= self.deadline:
             raise HttpTimeout(f"timed out ({self.step})")
-        return left
+        if self.until is not None and now >= self.until:
+            raise _Dead("no answer")
+        return self.deadline - now
 
     def tick(self) -> float:
         return min(TICK, self.left())
@@ -146,6 +158,7 @@ class _Names:
         self._names: dict[tuple[str, int], _Name] = {}
         self._worked: dict[Address, float] = {}  # when it did last
         self._failed: dict[Address, float] = {}
+        self._useless: set[Address] = set()  # of the failed ones those that took the connection first
         self._avoided: dict[int, float] = {}  # address family -> until when
 
     def find(self, host: str, port: int, limits: _Limits) -> None:
@@ -169,29 +182,44 @@ class _Names:
         """Look the name up once more, unless that was done after `since`. False = no answer is on its way."""
         with self._changed:
             name = self._names[host, port]
-            if not name.running and name.asked < since:
+            late = self._clock() - name.asked >= NAME_AGAIN
+            if name.asked < since if not name.running else late and name.running < MAX_LOOKUPS:
                 self._start(host, port, name)
             return name.running > 0
 
     def next(self, host: str, port: int, tried: list[Address]) -> Address | None:
-        """The address to try now: one that worked comes first. Those that failed a short time ago come last and take
-        turns: after an outage of the line all of them have, and no more than `MOST_DIALS` are tried at a time."""
+        """The address to try now. IPv4 and IPv6 alternate, because one of them may lead nowhere. Of each, one that
+        worked comes first. Those that failed a short time ago come last and take turns: after an outage of the line
+        all of them have."""
         with self._changed:
             now = self._clock()
-            left = {address: (self._avoided.get(address[0], 0.0) > now,
-                              self._failed[address] if self.failed(address) else 0.0,
+            families = [family for family, _ in tried]
+            left = {address: (families.count(address[0]), self._avoided.get(address[0], 0.0) > now,
+                              self._failed[address] if self._bad(address) else 0.0,
                               -self._worked.get(address, 0.0), -seen)
                     for address, seen in self._names[host, port].addresses.items() if address not in tried}
             return min(left, key=lambda address: left[address], default=None)
 
-    def failed(self, address: Address) -> bool:
+    def _bad(self, address: Address) -> bool:
         moment = self._failed.get(address)
         return moment is not None and self._clock() - moment < BAD_SECONDS
 
-    def rate(self, address: Address, good: bool) -> None:
+    def silent(self, address: Address) -> bool:
+        """It did not take a connection lately. If it does now, that is good news."""
+        with self._changed:
+            return self._bad(address) and address not in self._useless
+
+    def useless(self, address: Address) -> bool:
+        """It took a connection lately and then was no help. It would win every race against a good one that is farther
+        away."""
+        with self._changed:
+            return self._bad(address) and address in self._useless
+
+    def rate(self, address: Address, good: bool, connected: bool = False) -> None:
         with self._changed:
             (self._failed if good else self._worked).pop(address, None)
             (self._worked if good else self._failed)[address] = self._clock()
+            (self._useless.add if connected and not good else self._useless.discard)(address)
 
     def avoid(self, families: set[int]) -> None:
         """A container often has IPv6 addresses but no way out: do not find that out again for every server."""
@@ -224,9 +252,133 @@ class _Names:
                 for known in (name.addresses, self._worked, self._failed):
                     for address in [address for address, moment in known.items() if now - moment >= ADDRESS_SECONDS]:
                         del known[address]
+                self._useless &= self._failed.keys()
             else:
                 name.failures += 1
             self._changed.notify_all()
+
+
+@dataclass(eq=False)
+class _Dial:
+    """A connection that is being set up."""
+
+    sock: socket.socket
+    address: Address
+    begun: float
+
+
+class _Dials:
+    """TCP connections to the servers of one name, set up beside each other.
+
+    next() returns the first one that stands. It may turn out to be of no use, so the others go on until close().
+    """
+
+    def __init__(self, names: _Names, limits: _Limits, host: str, port: int):
+        self._names = names
+        self._limits = limits
+        self._name = host, port
+        self._poll = select.poll()
+        self._open: dict[int, _Dial] = {}
+        self._first: _Dial | None = None
+        self._latest = 0.0  # when the last one was begun
+        self._silent = False  # its server did not take connections lately
+        self._begun = self._failed = limits.clock()
+        self._dead: set[int] = set()  # address families nobody answered in
+        self._useless: list[Address] = []
+        # in this round
+        self._tried: list[Address] = []
+        self._count = 0
+
+    @property
+    def others(self) -> bool:
+        """There is something to go on with if the last one is of no use."""
+        return bool(self._open) or self._address() is not None
+
+    def next(self) -> tuple[socket.socket, Address] | None:
+        """The next connection that stands; None if no server takes one."""
+        clock = self._limits.clock
+        try:
+            while True:
+                now, address = clock(), self._address()
+                # Each server gets a moment's start over the next one, but not if it did not answer lately. One that was
+                # of no use waits for all others.
+                waited = not self._open or now - self._latest >= DIAL_SECONDS
+                if address is not None:
+                    if waited or self._silent and not self._names.useless(address):
+                        self._start(address, now)
+                        continue
+                elif self._open and now - self._latest >= ROUND_SECONDS:
+                    self._next_round(now)
+                    continue
+                elif waited or self._silent:
+                    since = (self._begun + now) / 2 if self._open else self._failed  # less and less often
+                    waiting = self._names.again(*self._name, since)
+                    if not self._open and not (waiting and now - self._failed < NAME_PATIENCE):
+                        return None
+                for number, _ in self._poll.poll(min(self._limits.tick(), DIAL_TICK) * 1000):
+                    dial = self._end(number)
+                    if not dial.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                        self._judge()
+                        self._names.avoid(self._dead - {dial.address[0]})
+                        return dial.sock, dial.address
+                    dial.sock.close()
+                    self._missed(dial.address)
+        except HttpError:
+            self._judge()
+            raise
+
+    def drop(self, address: Address) -> None:
+        """The connection that stood was of no use."""
+        self._useless.append(address)
+        self._failed = self._limits.clock()
+
+    def close(self) -> None:
+        for number in list(self._open):
+            self._end(number).sock.close()
+
+    def _address(self) -> Address | None:
+        return self._names.next(*self._name, self._tried) if self._count < MOST_DIALS else None
+
+    def _start(self, address: Address, now: float) -> None:
+        self._tried.append(address)
+        silent = self._names.silent(address)
+        sock = _begin(*address)
+        if sock is None:  # this machine has no way there: that was not even an attempt
+            self._names.rate(address, good=False)
+            self._dead.add(address[0])
+            return
+        dial = _Dial(sock, address, now)
+        self._open[sock.fileno()] = dial
+        self._poll.register(sock, select.POLLOUT)
+        self._first = self._first or dial
+        self._latest, self._silent = now, silent
+        self._count += 1
+
+    def _end(self, number: int) -> _Dial:
+        self._poll.unregister(number)
+        return self._open.pop(number)
+
+    def _next_round(self, now: float) -> None:
+        """Nobody has answered. The very first connection stays: on a slow line it may still come about."""
+        self._judge()
+        for number, dial in list(self._open.items()):
+            if dial is not self._first:
+                self._end(number).sock.close()
+        self._tried, self._count = list(self._useless), 0
+        self._latest, self._silent = now, True
+
+    def _judge(self) -> None:
+        """Those that had their moment and did not answer."""
+        now = self._limits.clock()
+        for dial in self._open.values():
+            if now - dial.begun >= DIAL_SECONDS:
+                self._names.rate(dial.address, good=False)
+                self._dead.add(dial.address[0])
+
+    def _missed(self, address: Address) -> None:
+        self._failed = self._limits.clock()
+        self._names.rate(address, good=False)
+        self._dead.add(address[0])
 
 
 # --- one connection ----------------------------------------------------------------
@@ -272,25 +424,25 @@ class _Socket(io.RawIOBase):
             if link.patience is not None:
                 rest = link.patience - link.limits.clock()
                 if rest <= 0:
-                    raise _Dead("no answer over an open connection")
+                    raise _Dead("nothing more arrives")
                 wait = min(wait, rest)
             link.sock.settimeout(max(0.001, wait))
             try:
                 count = link.sock.recv_into(buffer)
             except TimeoutError:
                 continue
-            link.patience = None
+            link.patience = link.limits.clock() + STALL_SECONDS
             return count
 
 
 class _Link:
     """One connection to a server, direct or through a proxy."""
 
-    def __init__(self, sock: socket.socket, limits: _Limits, address: Address | None = None):
+    def __init__(self, sock: socket.socket, limits: _Limits, address: Address):
         self.sock = sock
         self.limits = limits
         self.address = address
-        self.patience: float | None = None  # until then the first byte has to arrive
+        self.patience: float | None = None  # until then the next byte has to arrive
         self.idle_since = 0.0
         self.reader = _Reader(_Socket(self), CHUNK)
 
@@ -429,14 +581,16 @@ class Http:
                     keep = _finished(response)
                     return bytes(have[:first or None])
             except (HttpTimeout, HttpCancelled):
-                self._names.rate(link.address, good=False)  # perhaps another server of the network does better
+                self._blame(limits, link.address)
                 raise
             except HttpError:
                 raise
             except (OSError, ValueError, zlib.error, http.client.HTTPException):
-                limits.left()  # the connection broke: load the rest, if there is time
+                pass
             finally:
                 self._give_back(route, link, keep)
+            self._blame(limits, link.address)
+            limits.left()  # the connection broke: load the rest, if there is time
             if text or first or _coding(response) != "identity":
                 have = bytearray()  # a playlist may have moved on, and a range counts compressed bytes
         raise HttpError("the answer broke off")
@@ -517,7 +671,7 @@ class Http:
         """Send the request over an open connection, or over a new one if there is none or it is dead."""
         limits.left()
         link = self._take(route)
-        for kept in (True, False):
+        for kept in (True, False, False):
             if link is None:
                 if kept:
                     continue
@@ -526,17 +680,26 @@ class Http:
             try:
                 return link, link.ask(limits, method, target, headers, body, kept)
             except HttpError:
-                if not kept:  # it takes connections but does not answer: another server of the network next time
-                    self._names.rate(link.address, good=False)
                 link.close()
+                if not kept:
+                    self._blame(limits, link.address)
                 raise
             except (OSError, ValueError, http.client.HTTPException):
                 link.close()
-                link = None
                 if kept:
                     self._drop(route)  # most likely the network has lost them all
+                else:
+                    self._blame(limits, link.address)
+                link = None
                 limits.left()
         raise HttpError("the connection broke before the answer")
+
+    def _blame(self, limits: _Limits, address: Address) -> None:
+        """It takes connections but does not answer, or breaks off: another server of the network next time. One whose
+        request was cancelled at once can do nothing for it."""
+        cancelled = limits.progress is not None and limits.progress.cancelled or self._closed.is_set()
+        if not (cancelled and self._clock() - limits.asked < REUSE_PATIENCE):
+            self._names.rate(address, good=False, connected=True)
 
     def _take(self, route: _Route) -> _Link | None:
         with self._lock:
@@ -581,89 +744,71 @@ class Http:
         return stale
 
     def _connect(self, limits: _Limits, route: _Route) -> _Link:
+        """A connection that is ready for a request. A server may take it and still be of no use (a proxy that refuses,
+        a wrong certificate, silence): then the next one has its turn."""
+        proxied = route.proxy is not None
         host, port = route.proxy[:2] if route.proxy else (route.host, route.port)
         limits.step = "name lookup"
-        sock, address = self._dial(limits, host, port, route.proxy is not None)
-        good = False
+        self._names.find(host, port, limits)
+        failed = HttpProxyError("no connection to the proxy") if proxied else HttpError("no connection to the server")
+        dials = _Dials(self._names, limits, host, port)
+        try:
+            while True:
+                limits.step = "connection to the proxy" if proxied else "connection"
+                found = dials.next()
+                if found is None:
+                    raise failed
+                limits.asked = limits.clock()
+                patience = max(SET_UP_SECONDS, limits.left() / 2)
+                limits.until = limits.asked + patience if dials.others else None
+                try:
+                    return self._set_up(limits, route, *found)
+                except (HttpTimeout, HttpCancelled):
+                    raise
+                except HttpError as error:
+                    failed = error
+                    dials.drop(found[1])
+                finally:
+                    limits.until = None
+        finally:
+            dials.close()
+
+    def _set_up(self, limits: _Limits, route: _Route, sock: socket.socket, address: Address) -> _Link:
+        """The proxy and TLS."""
+        link = None
         try:
             if route.proxy is not None and route.secure:
                 limits.step = "proxy"
-                self._tunnel(limits, sock, route)
+                self._tunnel(limits, sock, address, route)
             if route.secure:
                 limits.step = "TLS"
                 sock = self._encrypt(limits, sock, route.host)
-            good = True
-            return _Link(sock, limits, address)
-        except HttpError:
-            raise
-        except ssl.SSLCertVerificationError:
-            raise HttpError("the certificate of the server is not valid") from None
-        except (OSError, ValueError, http.client.HTTPException):
+            link = _Link(sock, limits, address)
+            self._names.rate(address, good=True)
+            return link
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            self._blame(limits, address)
+            if isinstance(error, HttpError):
+                raise
+            if isinstance(error, ssl.SSLCertVerificationError):
+                raise HttpError("the certificate of the server is not valid") from None
+            silent = isinstance(error, _Dead)
             if limits.step == "proxy":
-                raise HttpProxyError("the proxy closed the connection") from None
-            raise HttpError("the connection broke while it was set up") from None
+                raise HttpProxyError("the proxy does not answer" if silent else "the proxy closed the connection"
+                                     ) from None
+            raise HttpError("the server does not answer" if silent else "the connection broke while it was set up"
+                            ) from None
         finally:
-            self._names.rate(address, good)
-            if not good:
+            if link is None:
                 sock.close()
 
-    def _dial(self, limits: _Limits, host: str, port: int, proxied: bool) -> tuple[socket.socket, Address]:
-        """The first TCP connection that stands."""
-        names = self._names
-        names.find(host, port, limits)
-        limits.step = "connection to the proxy" if proxied else "connection"
-        tried: list[Address] = []
-        dials: dict[int, tuple[socket.socket, Address]] = {}
-        poll = select.poll()
-        begun = after = refused = limits.clock()
-        count = 0
-        try:
-            while True:
-                now = limits.clock()
-                if now >= after or not dials:
-                    address = names.next(host, port, tried) if count < MOST_DIALS else None
-                    if address is not None:
-                        after = now if names.failed(address) else now + DIAL_SECONDS
-                        tried.append(address)
-                        sock = _begin(*address)
-                        if sock is None:  # not even an attempt: neither counts, nor calls for another lookup
-                            names.rate(address, good=False)
-                        else:
-                            count += 1
-                            dials[sock.fileno()] = sock, address
-                            poll.register(sock, select.POLLOUT)
-                        continue
-                    waiting = names.again(host, port, (begun + now) / 2 if dials else refused)  # less and less often
-                    if not dials and not (waiting and now - refused < NAME_PATIENCE):
-                        break
-                for number, _ in poll.poll(min(limits.tick(), DIAL_TICK) * 1000):
-                    sock, address = dials.pop(number)
-                    poll.unregister(number)
-                    if not sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
-                        silent = tried[:tried.index(address)]
-                        names.avoid({other[0] for other in silent} - {address[0]})
-                        for other in silent:
-                            names.rate(other, good=False)
-                        return sock, address
-                    sock.close()
-                    refused = now
-                    names.rate(address, good=False)
-        except HttpTimeout:
-            for _, address in dials.values():
-                names.rate(address, good=False)
-            raise
-        finally:
-            for sock, _ in dials.values():
-                sock.close()
-        raise HttpProxyError("no connection to the proxy") if proxied else HttpError("no connection to the server")
-
-    def _tunnel(self, limits: _Limits, sock: socket.socket, route: _Route) -> None:
+    def _tunnel(self, limits: _Limits, sock: socket.socket, address: Address, route: _Route) -> None:
         assert route.proxy is not None
         host = f"[{route.host}]" if ":" in route.host else route.host
         headers = {"Host": f"{host}:{route.port}"}
         if route.proxy[2]:
             headers["Proxy-Authorization"] = route.proxy[2]
-        response = _Link(sock, limits).ask(limits, "CONNECT", f"{host}:{route.port}", headers)
+        response = _Link(sock, limits, address).ask(limits, "CONNECT", f"{host}:{route.port}", headers)
         if response.status == 407:
             raise HttpProxyError(WRONG_LOGIN)
         if not 200 <= response.status < 300:
