@@ -232,6 +232,8 @@ class Feed:
     last: str = ""  # address of the newest segment
     errors: int = 0
     gone: int = 0  # so many times since its last answer Twitch said that there is no such playlist
+    failing: float | None = None  # since when none of its segments loads
+    works: bool = False  # one of them has loaded
     ended: bool = False
     step: float = SEGMENT_SECONDS  # length of its segments, the longest of the last ones
 
@@ -278,6 +280,8 @@ class Feed:
         if fresh or newest is not None and newest.ad and newest.url != self.last or ads and not self.ahead:
             # Ads are listed up to 4 s early. So nothing new comes for up to 8 s when they end, which is no trouble.
             self.fresh = now
+        if ads and not self.ahead:
+            self.failing = None  # what failed before the ads says nothing about what comes now
         self.last = newest.url if newest is not None else ""
         return bool(fresh)
 

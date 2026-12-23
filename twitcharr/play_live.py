@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
 SEGMENT_LIMIT = 12.0
 SEGMENT_TRIES = 4
+GONE_TRIES = 2  # when Twitch says that there is no such segment
 # How often running downloads are looked at: nobody tells when one begins or slows down.
 WATCH_SECONDS = 0.5
 # Another session may repeat content this far back.
@@ -63,26 +64,31 @@ class Downloads:
         load = Load(job.finished, piece.busy, waited, progress.bytes * 8e-6, piece.segment.duration,
                     done=job.error is None)
         if job.error is not None:
-            if isinstance(job.error, TimeoutError):
+            slow = isinstance(job.error, TimeoutError)
+            if slow:
                 self.engine.quality.loaded(piece, load)
-            self.failed(piece, reason(job.error), gone=job.gone)
+            self.failed(piece, reason(job.error), gone=job.gone, served=slow and progress.first is not None)
             return
+        if piece.feed is not None:
+            self.engine.sessions.segment_loaded(piece.feed)
         self.engine.quality.loaded(piece, load)
         data, info = job.result
         if info.start is None or info.end is None or info.end <= info.start:
-            self.failed(piece, "it has no picture")
+            self.failed(piece, "it has no picture", served=True)
             return
         if info.end - info.start > 1.5 * piece.segment.duration + 2.0:
-            self.failed(piece, "its time stamps are broken")  # it would hold up everything behind it
+            self.failed(piece, "its time stamps are broken", served=True)  # it would hold up everything behind it
             return
         piece.data, piece.info, piece.state = data, info, "loaded"
         self.complained = False
 
-    def failed(self, piece: Piece, why: str, gone: bool = False) -> None:
-        """Try again, from another session if there is one, and in the end go on without it."""
+    def failed(self, piece: Piece, why: str, gone: bool = False, served: bool = False) -> None:
+        """Try again, from another session if there is one, and in the end go on without it. `served` = the server has
+        sent it, so the session is not to blame."""
         piece.tries += 1
-        lost = (piece.tries >= 2 and self._hopeless(piece)) if gone else piece.tries >= SEGMENT_TRIES
-        if lost:
+        if piece.feed is not None and not served:
+            self.engine.sessions.segment_failed(piece.feed, piece.job.started)
+        if piece.tries >= (GONE_TRIES if gone else SEGMENT_TRIES) and (served or self._hopeless(piece)):
             piece.state = "failed"
             if not self.complained:
                 self.complained = True
@@ -92,7 +98,7 @@ class Downloads:
         piece.again = self.engine.now + (0.0 if piece.tries < 2 else min(0.5 * piece.tries, 2.0))
 
     def _hopeless(self, piece: Piece) -> bool:
-        """Twitch says that there is no such segment. One of its servers may just not have it yet, so it is asked again
+        """One of Twitch's servers may just not have the segment yet, or refuse it for a moment. So it is asked for again
         as long as there is time."""
         engine = self.engine
         return piece.num is None or not engine.played or (
@@ -158,6 +164,12 @@ class Live:
         if not engine.played or engine.clock.lag is None:
             return True
         return engine.now > engine.release_at(self.guess(number + 1)) - 1.5
+
+    def begin_again(self) -> None:
+        """Nothing that the first session listed could be loaded, and nothing went out yet."""
+        for piece in list(self.pieces.values()):
+            self.drop(piece)
+        self.num = None
 
     def drop(self, piece: Piece) -> None:
         self.engine.downloads.stop(piece)

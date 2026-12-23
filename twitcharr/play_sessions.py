@@ -16,6 +16,10 @@ ANSWER_SECONDS = 4.0
 STALE_SECONDS = 7.0
 # During a break nothing new comes for up to 8 s (recorded December 2026): after this long the session is dead.
 AD_STALE_SECONDS = 20.0
+# Playlists and segments come from different servers. When no segment loads for this long, a playlist that goes on is no
+# help. A viewer who has no picture yet does not wait that long.
+FAILING_SECONDS = 5.0
+FAILING_AT_START_SECONDS = 1.5
 SESSION_LIMIT = 8.0
 STREAMLINK_LIMIT = 16.0
 PLAYLIST_LIMIT = 6.0
@@ -32,6 +36,13 @@ HELPER_SECONDS = 15.0
 # How often a session is asked whether its ad is over: the one in front, the others.
 AD_POLL_SECONDS = 1.5
 AD_POLL_SPARE_SECONDS = 3.0
+# One that was opened against an ad and has ads itself is asked when they should be over, but at least this often: Twitch
+# may announce more of them than come.
+AD_POLL_LONGEST_SECONDS = 10.0
+# When sessions do not open, the next try follows after 1, 2, 4 seconds and so on, at most after this time. Shorter while
+# somebody is watching.
+OPEN_LONGEST_SECONDS = 15.0
+OPEN_LONGEST_WATCHED_SECONDS = 5.0
 # A break that does not end: something else is wrong, look for a new session.
 LONG_BREAK_SECONDS = 180.0
 # Live numbers start again with each broadcast. The dates of two sessions differ by about a second.
@@ -83,6 +94,12 @@ class Sessions:
             return "its playlist does not answer"
         if now - feed.fresh >= stale:
             return "its playlist has nothing new"
+        if feed.failing is not None and not feed.ahead:
+            patience = max(FAILING_SECONDS, 1.5 * feed.step + 2.0)  # one missing segment is no reason
+            moment = feed.failing + (patience if self.engine.played else FAILING_AT_START_SECONDS)
+            if now >= moment:
+                return "its segments do not load"
+            self.engine.later(moment)
         return ""
 
     @staticmethod
@@ -146,7 +163,9 @@ class Sessions:
         self.engine.log(f"the stream continues with {name} ({main.label}: "
                         f"{trouble or ('an ad' if main.ahead else 'no answer yet')})")
         self.spares = [main if other is feed else other for other in self.spares]
-        self.main = feed
+        self.main, self.remember_at = feed, self.engine.now
+        if not self.engine.played and main.failing is not None and not main.works:
+            self.engine.live.begin_again()
         if self.engine.quality.target is None:
             self.engine.quality.adapter = None  # perhaps another broadcast, with other qualities
 
@@ -184,7 +203,7 @@ class Sessions:
         if main.ended:
             return ""
         if self.any_delivers:
-            self.useless, self.offline = 0, []
+            self.offline = []
             return ""
         if main.answered is None:
             return "start"
@@ -235,7 +254,7 @@ class Sessions:
         session = job.result
         if isinstance(session, Session) and session.variants:
             self.offline, self.failures, self.refused = [], 0, 0
-            # When its playlists do not load either, more sessions do not help: wait longer each time.
+            # When its playlists or segments do not load either, more sessions do not help: wait longer each time.
             self.open_at = now + min(2.0 ** self.useless, 15.0)
             self.useless += 1
             feed = Feed(source.label, session, now, via=source.via)
@@ -254,7 +273,8 @@ class Sessions:
                 self.refused += 1  # Streamlink has the same words for a refusal
             else:
                 self.refused = 0
-            self.open_at = now + min(0.5 * 2 ** min(self.failures, 5), 15.0)
+            self.open_at = now + min(0.5 * 2 ** min(self.failures, 5), OPEN_LONGEST_WATCHED_SECONDS
+                                     if self.engine.played else OPEN_LONGEST_SECONDS)
             self.engine.log(f"a new session over {source.label} did not open ({reason(job.error)})")
 
     # --- playlists ---------------------------------------------------------------------------
@@ -332,10 +352,10 @@ class Sessions:
         elif feed.ahead and feed.watch.room <= JOIN:  # otherwise content comes first
             feed.next_poll = now + (AD_POLL_SECONDS if feed is self.main else AD_POLL_SPARE_SECONDS)
             if feed.kind is not None:  # its ads may be over before those of the first session
-                feed.next_poll = max(feed.next_poll, now + feed.watch.left())
+                feed.next_poll = max(feed.next_poll, now + min(feed.watch.left(), AD_POLL_LONGEST_SECONDS))
         else:
             feed.next_poll = now + (0.5 if quiet < 2 * step else 1.0 if quiet < 15.0 else 2.0)
-        if feed is self.main and not feed.ahead and not feed.ended and (
+        if feed is self.main and feed.works and not feed.ahead and not feed.ended and (
                 now >= self.remember_at or engine.quality.pictures != self.remembered):
             self.remember(feed)
 
@@ -346,12 +366,26 @@ class Sessions:
         return self.engine.start("remember", feed.session, self.remembered, mbps, self.engine.recording.delay, limit=5.0,
                                  done=lambda job: None)
 
+    # --- their segments ---------------------------------------------------------------------------
+
+    def segment_loaded(self, feed: Feed) -> None:
+        feed.failing, self.useless = None, 0
+        if not feed.works:
+            feed.works = True
+            if feed is self.main and not feed.ahead and not feed.ended:
+                self.remember(feed)
+
+    def segment_failed(self, feed: Feed, since: float) -> None:
+        if feed.failing is None:
+            feed.failing = since
+
     # --- what they list ---------------------------------------------------------------------------
 
     def suppliers(self) -> list[Feed]:
         """Sessions whose segments may be loaded, best first."""
-        return [feed for feed in [*self.feeds(), *self.engine.bridge.feeds] if feed.answered is not None
-                and (feed is self.main or self.engine.now - feed.answered < 10.0)]
+        feeds = [feed for feed in [*self.feeds(), *self.engine.bridge.feeds] if feed.answered is not None
+                 and (feed is self.main or self.engine.now - feed.answered < 10.0)]
+        return sorted(feeds, key=lambda feed: feed.failing is not None)
 
     def listed(self, after: int | None) -> list[int]:
         """Numbers of the content after `after`."""
