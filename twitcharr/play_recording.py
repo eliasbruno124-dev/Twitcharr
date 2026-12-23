@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from . import play_quality
 from .play_hls import Playlist, Variant
 from .play_sources import Archive, NotAvailable, Offline
-from .play_state import JOIN, SEGMENT_SECONDS, Choice, Job, Piece, near, reason
+from .play_state import JOIN, Choice, Job, Piece, near, reason
 
 if TYPE_CHECKING:
     from .play_engine import Engine
@@ -56,6 +56,8 @@ class Recording:
         self.asked = -1e9  # last request for the index
         self.taken: float | None = None  # last answer
         self.grown: float | None = None  # when the index got its newest part, if somebody looked
+        self.takes = 0.0  # so long after that a part was ready to go out, on this line and machine
+        self.timed: float | None = None  # `grown` of the part that was measured
         self.reading: Job | None = None  # request for the index on its way
         self.parts: dict[int, Piece] = {}
         self.offset: float | None = None  # time stamp minus broadcast time in the part loaded last
@@ -229,7 +231,7 @@ class Recording:
                 self.at = max(0.0, self.total - START_SECONDS - PART_SECONDS)
             return self.at
         if self.at is not None:
-            return self._not_too_old(self.at)
+            return self._not_too_old(self.at, len(self.starts) - 1)
         stamp = engine.live.end_of_content()
         if stamp is None:
             return None
@@ -258,10 +260,10 @@ class Recording:
         """The output is never far from the end of the recording."""
         return self.total - WINDOW_SECONDS < position < self.total + WINDOW_SECONDS / 2
 
-    def _not_too_old(self, position: float) -> float:
-        """After an interruption the oldest content is skipped. The newest part is never too old."""
+    def _not_too_old(self, position: float, newest: int) -> float:
+        """After an interruption the oldest content is skipped. The `newest` part is never too old."""
         late = self.engine.too_late()
-        return max(position, min(position + late, self.starts[-1])) if late else position
+        return max(position, min(position + late, self.starts[newest])) if late else position
 
     # --- load the parts ----------------------------------------------------------------------------------
 
@@ -320,7 +322,7 @@ class Recording:
         if engine.clock.lag is not None and abs(start - engine.pos) < WINDOW_SECONDS:
             # In time means: before a viewer runs dry. The stream keeps that distance to live from the next card on.
             needed = engine.due_at(max(start, engine.pos))  # the first part may begin long before the ad
-            late = engine.now - needed - (engine.reserve.depth - SEGMENT_SECONDS) + 1.0
+            late = engine.now - needed - (engine.reserve.dry - engine.reserve.due) + 1.0
             engine.need = max(engine.need, engine.usual_hold + min(engine.MAX_EXTRA_HOLD, late))
         self._compare()
         if self.at is not None:
@@ -348,7 +350,8 @@ class Recording:
             position = self._locate(engine.pos) if engine.pos is not None else None
             if position is None:
                 return None
-        position = self._not_too_old(position)
+        # Only for something newer that is there: the next part does not come sooner when this one is cut short.
+        position = self._not_too_old(position, max((n for n, part in self.parts.items() if part.ready), default=0))
         number, begin = self._number(position), None
         while begin is None:
             piece = self.parts.get(number)
@@ -361,12 +364,14 @@ class Recording:
         finish = piece.length
         takeover = self._live_in(piece, live) if live is not None else None
         if takeover is not None and takeover > begin + JOIN:
-            finish = piece.key_near(takeover)
+            finish = piece.key_near(takeover, begin)
         moment = engine.now
         if engine.pos is not None:
             first = piece.start(engine.pos) + begin
             same_axis = abs(first - engine.pos) < WINDOW_SECONDS
-            moment = engine.release_at(first + SEGMENT_SECONDS) if same_axis else engine.reserve.due
+            moment = engine.release_at(first + engine.sessions.step) if same_axis else engine.reserve.due
+        if number == len(self.starts) - 1 and self.grown is not None and self.timed != self.grown:
+            self.timed, self.takes = self.grown, engine.now - self.grown
         if engine.card.running and takeover is None:
             moment = max(moment, self._steady_from(position))
         return Choice(piece, begin, finish, moment)
@@ -376,7 +381,8 @@ class Recording:
         than two short ones."""
         if self.grown is None:
             return self.engine.now
-        return self.grown + self.index.segments[-1].duration + NEXT_SECONDS - (self.total - position)
+        return (self.grown + self.index.segments[-1].duration + max(NEXT_SECONDS, self.takes)
+                - (self.total - position))
 
     def wrote(self, choice: Choice) -> None:
         number = next(n for n, part in self.parts.items() if part is choice.piece)

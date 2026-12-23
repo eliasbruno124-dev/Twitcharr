@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 from . import play_quality
 from .play_hls import Segment, Variant
 from .play_sources import NotAvailable, Offline, Session
-from .play_state import SEGMENT_SECONDS, EdgeClock, Feed, Job, Source, reason
+from .play_state import JOIN, SEGMENT_SECONDS, EdgeClock, Feed, Job, Source, reason
 
 if TYPE_CHECKING:
     from .play_engine import Engine
@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 # Without an answer or without new segments for this long a second session is opened next to the first one.
 ANSWER_SECONDS = 4.0
 STALE_SECONDS = 7.0
+# During a break nothing new comes for up to 8 s (recorded December 2026): after this long the session is dead.
+AD_STALE_SECONDS = 20.0
 SESSION_LIMIT = 8.0
 STREAMLINK_LIMIT = 16.0
 PLAYLIST_LIMIT = 6.0
@@ -33,6 +35,8 @@ AD_POLL_SECONDS = 1.5
 AD_POLL_SPARE_SECONDS = 3.0
 # A break that does not end: something else is wrong, look for a new session.
 LONG_BREAK_SECONDS = 180.0
+# Live numbers start again with each broadcast. The dates of two sessions differ by about a second.
+NEW_SECONDS = 10.0
 
 
 class Sessions:
@@ -72,11 +76,18 @@ class Sessions:
         now = self.engine.now
         if feed.errors >= 2:
             return "its playlist does not load"
-        if now - (feed.opened if feed.answered is None else feed.answered) >= ANSWER_SECONDS:
+        answer, stale = self._patience(feed)
+        if now - (feed.opened if feed.answered is None else feed.answered) >= answer:
             return "its playlist does not answer"
-        if not feed.ahead and now - feed.fresh >= STALE_SECONDS:
+        if now - feed.fresh >= stale:
             return "its playlist has nothing new"
         return ""
+
+    @staticmethod
+    def _patience(feed: Feed) -> tuple[float, float]:
+        """Longest time without an answer and without anything new. A channel with long segments is asked less often."""
+        stale = AD_STALE_SECONDS if feed.ahead else STALE_SECONDS
+        return max(ANSWER_SECONDS, feed.step + 2.0), max(stale, 1.5 * feed.step + 3.0)
 
     def delivers(self, feed: Feed) -> bool:
         """It lists content, and no ad comes next."""
@@ -91,19 +102,41 @@ class Sessions:
         """An ad runs or comes next in the session in front."""
         return self.main is not None and self.main.ahead
 
+    @property
+    def step(self) -> float:
+        """Length of the segments of this channel: content is published this long after it has begun."""
+        return self.main.step if self.main is not None else SEGMENT_SECONDS
+
     def _choose_main(self) -> None:
         main = self.main
+        anew = next((feed for feed in self.feeds() if self.delivers(feed) and self._counts_anew(feed)), None)
+        if anew is not None:
+            self.main = anew  # the next start goes on with it
+            self.engine.restart("the channel has begun a new broadcast")
+            return
         if main is None or self.delivers(main):
             return
         played = self.engine.live.num
+        # Dead in the middle of a break: another one is no better as long as the ads run, but it lives to see their end.
+        dead = main.ahead and self.trouble(main)
         for feed in self.spares:
-            if self.delivers(feed) and (played is None or (feed.newest or 0) > played):
-                why = "an ad" if main.ahead else self.trouble(main) or "no answer yet"
+            if self.delivers(feed) and (played is None or (feed.newest or 0) > played) or (
+                    dead and feed.ahead and feed.answered is not None and not self.trouble(feed)):
+                why = dead or ("an ad" if main.ahead else self.trouble(main) or "no answer yet")
                 name = feed.label if feed.label != main.label else "another session"
                 self.engine.log(f"the stream continues with {name} ({main.label}: {why})")
                 self.spares = [main if other is feed else other for other in self.spares]
                 self.main = feed
+                if self.engine.quality.target is None:
+                    self.engine.quality.adapter = None  # perhaps another broadcast, with other qualities
                 return
+
+    def _counts_anew(self, feed: Feed) -> bool:
+        """A later date with a smaller live number: the old broadcast is over, and this is the next one."""
+        last, newest = self.engine.live.dated, feed.newest
+        segment = next((table[newest] for table in feed.known.values() if newest in table), None)
+        return (last is not None and segment is not None and segment.num is not None and segment.date is not None
+                and segment.num <= last[0] and segment.date > last[1] + NEW_SECONDS)
 
     # --- open sessions --------------------------------------------------------------------
 
@@ -133,14 +166,15 @@ class Sessions:
         if main.ended:
             return ""
         if self.any_delivers:
-            self.useless = 0
+            self.useless, self.offline = 0, []
             return ""
         if main.answered is None and not main.errors:
             return "start"
         if self.trouble(main):
             return "trouble"
+        answer, stale = self._patience(main)
+        engine.later(min(main.answered + answer, main.fresh + stale))
         if not main.ahead:
-            engine.later(min(main.answered + ANSWER_SECONDS, main.fresh + STALE_SECONDS))
             return ""
         # Every direct session gets the same mid-roll, and a new one starts with an ad of its own: only a proxy helps,
         # or a second try when a stream begins with an ad.
@@ -250,6 +284,11 @@ class Sessions:
         feed.asked, feed.answered, feed.errors = job.started, now, 0
         engine.quality.loads(quality)
         fresh = feed.take(quality.name, job.result, now, engine.live.dated)
+        if feed.ended and feed is self.main and feed.session is engine.options.known.session and not engine.played \
+                and engine.live.num is None:
+            self.main, self.open_at = None, now  # of a broadcast that is over: perhaps the next one has begun
+            engine.quality.adapter = None
+            return
         step = job.result.segments[-1].duration if job.result.segments else SEGMENT_SECONDS
         quiet = now - feed.fresh
         if fresh:
@@ -261,7 +300,7 @@ class Sessions:
             feed.next_poll = now + (AD_POLL_SECONDS if feed is self.main else AD_POLL_SPARE_SECONDS)
         else:
             feed.next_poll = now + (0.5 if quiet < 2 * step else 1.0 if quiet < 15.0 else 2.0)
-        if feed is self.main and not feed.ahead and (
+        if feed is self.main and not feed.ahead and not feed.ended and (
                 now >= self.remember_at or engine.quality.pictures != self.remembered):
             self.remember(feed)
 
@@ -285,15 +324,19 @@ class Sessions:
         numbers = {number for feed in self.suppliers() for number in feed.known.get(name, {})}
         return sorted(number for number in numbers if after is None or number > after)
 
-    def first_number(self, edge: int | None) -> int | None:
-        """Where a stream begins: `edge` segments before the newest one, after the ads. None = with the oldest."""
+    def first_number(self, behind: float | None) -> int | None:
+        """Where a stream begins: `behind` seconds before the end, but after the ads. None = with the oldest."""
         name = self.engine.quality.wanted().name
         for feed in self.suppliers():
             if feed.after_ads is None:
                 continue
-            numbers = sorted(number for number in feed.known.get(name, {}) if number >= feed.after_ads)
-            if numbers:
-                return numbers[0] if edge is None else numbers[-edge:][0]
+            known = feed.known.get(name, {})
+            seconds = 0.0
+            numbers = sorted((number for number in known if number >= feed.after_ads), reverse=True)
+            for number in numbers:
+                seconds += known[number].duration
+                if number == numbers[-1] or behind is not None and seconds > behind - JOIN:
+                    return number
         return None
 
     def find(self, number: int, without: Feed | None = None) -> tuple[Feed, Segment, Variant] | None:

@@ -12,8 +12,11 @@ from .play_ts import CLOCK, WRAP, Picture, TsInfo
 WRAP_SECONDS = WRAP / CLOCK
 # Pieces this close to each other continue one another.
 JOIN = 0.35
-# Usual length of a live segment.
+# Usual length of a live segment. The broadcaster's key frames decide: 4 or 8 s happen as well, so whatever depends on
+# it asks for the length on the channel (`Feed.step`).
 SEGMENT_SECONDS = 2.0
+# Where they differ, the longest of the last ones counts.
+STEP_SEGMENTS = 15
 # Twitch keeps segments loadable for a while after they left the playlist.
 KEEP_NUMBERS = 30
 
@@ -105,10 +108,10 @@ class Piece:
                 return key
         return None
 
-    def key_near(self, seconds: float) -> float:
-        """The key frame closest to `seconds` after the start; the end counts as one."""
+    def key_near(self, seconds: float, after: float) -> float:
+        """The key frame closest to `seconds` after the start, but later than `after`; the end counts as one."""
         keys = [key - self.info.start for _, key in self.info.keyframes]
-        return min([0.0, self.length, *keys], key=lambda key: abs(key - seconds))
+        return min([self.length, *(key for key in keys if key > after + JOIN)], key=lambda key: abs(key - seconds))
 
 
 @dataclass(frozen=True)
@@ -169,7 +172,7 @@ class Reserve:
         self.total = 0.0
         self.peak: float | None = None
         self.floor = 0.0  # the level at which the first viewer has nothing left
-        self.step = SEGMENT_SECONDS  # length of the last piece: the level swings by this much all the time
+        self.step = SEGMENT_SECONDS  # length of the live segments: the level swings by this much all the time
 
     def wrote(self, now: float, seconds: float, over: float = 0.0, usual: bool = True) -> None:
         """`seconds` went out, the last `over` of them spread over as many seconds from now on.
@@ -183,7 +186,6 @@ class Reserve:
         self.total += seconds
         if usual or first:
             self.peak = max(self.peak, self.total - over - now)
-        self.step = min(seconds, SEGMENT_SECONDS)
 
     @property
     def due(self) -> float:
@@ -222,6 +224,7 @@ class Feed:
     last: str = ""  # address of the newest segment
     errors: int = 0
     ended: bool = False
+    step: float = SEGMENT_SECONDS  # length of its segments, the longest of the last ones
 
     def __post_init__(self) -> None:
         self.fresh = self.opened
@@ -256,6 +259,7 @@ class Feed:
         for table in (known, self.seen, self.times):
             for number in sorted(table)[:-KEEP_NUMBERS]:
                 del table[number]
+        self.step = max((known[number].duration for number in sorted(known)[-STEP_SEGMENTS:]), default=self.step)
         newest = playlist.segments[-1] if playlist.segments else None
         if fresh or newest is not None and newest.ad and newest.url != self.last or ads and not self.ahead:
             # Ads are listed up to 4 s early. So nothing new comes for up to 8 s when they end, which is no trouble.

@@ -110,7 +110,7 @@ class Live:
         if not engine.quality.chosen:
             return
         if self.num is None:
-            first = sessions.first_number(engine.options.edge if engine.pos is None else None)
+            first = sessions.first_number(engine.options.edge * SEGMENT_SECONDS if engine.pos is None else None)
             if first is None:
                 return
             self.num = first - 1
@@ -146,7 +146,7 @@ class Live:
         engine = self.engine
         if not engine.played or engine.clock.lag is None:
             return True
-        return engine.now > engine.release_at(self.guess(number) + SEGMENT_SECONDS) - 1.5
+        return engine.now > engine.release_at(self.guess(number + 1)) - 1.5
 
     def drop(self, piece: Piece) -> None:
         self.engine.downloads.stop(piece)
@@ -158,7 +158,7 @@ class Live:
         if not late or self.anchor is None:
             return
         floor = self.engine.pos + late
-        keep = int((self.engine.hold + self.engine.MAX_LATE) / SEGMENT_SECONDS)
+        keep = max(1, int((self.engine.hold + self.engine.MAX_LATE) / self.engine.sessions.step))
         numbers = self.engine.sessions.listed(self.num)
         for number in numbers[:-keep]:
             if self.guess(number + 1) > floor + JOIN:
@@ -181,7 +181,7 @@ class Live:
         if number <= known:
             return start
         lengths = self.engine.sessions.durations()
-        usual = lengths.get(number, SEGMENT_SECONDS)
+        usual = lengths.get(number, self.engine.sessions.step)
         return start + sum(lengths.get(n, usual) for n in range(known, number))
 
     def end_of_content(self) -> float | None:

@@ -82,7 +82,7 @@ class Options:
     auto: bool = False  # start with what the measured bandwidth carries
     margin: float = MARGIN
     usual_mbps: float | None = None  # what the line usually carries
-    edge: int = 10  # a new stream starts this many segments before the newest one
+    edge: int = 10  # a new stream starts this many segments of the usual length before the newest one
     adblock: bool = True
     proxies: list[str] = field(default_factory=list)  # HTTP proxies
     playlist_proxies: list[str] = field(default_factory=list)  # only for Streamlink
@@ -185,8 +185,9 @@ class Engine:
         self.wake = self.now
 
     def _harvest(self) -> None:
-        finished = [entry for entry in self.jobs if entry[0].finished is not None]
-        self.jobs = [entry for entry in self.jobs if entry[0].finished is None]
+        jobs, self.jobs, finished = self.jobs, [], []
+        for entry in jobs:  # look once at each: it may end in another thread at any moment
+            (self.jobs if entry[0].finished is None else finished).append(entry)
         for job, done in sorted(finished, key=lambda entry: entry[0].finished):
             done(job)
 
@@ -204,7 +205,7 @@ class Engine:
 
     def due_at(self, stamp: float) -> float:
         """When the content from this time stamp on goes out in a stream without any delay."""
-        return stamp + SEGMENT_SECONDS + (self.clock.lag or 0.0) + self.usual_hold
+        return stamp + self.sessions.step + (self.clock.lag or 0.0) + self.usual_hold
 
     def too_late(self) -> float:
         """Seconds of content to skip after an interruption."""
@@ -247,6 +248,16 @@ class Engine:
         self.later(choice.at)
         return True
 
+    def has_next(self) -> bool:
+        return self._next() is not None
+
+    def put_early(self) -> None:
+        """What is at hand goes out before its time, better than a card. The stream stays that much closer to live."""
+        choice = self._next()
+        self.hold = max(self.SHORT_HOLD, self.hold - max(0.0, choice.at - self.now))
+        self._put(choice)
+        self.again()
+
     def _write(self) -> None:
         while self.code is None:
             choice = self._next()
@@ -274,9 +285,10 @@ class Engine:
             self.card.stop()
         over = 0.0
         if recorded:
-            over = min(max(0.0, self.release_at(start + choice.finish) - self.now), max(0.0, seconds - SEGMENT_SECONDS))
+            over = min(max(0.0, self.release_at(start + choice.finish) - self.now), max(0.0, seconds - self.sessions.step))
         self.world.write(piece.data, info, info.start + choice.begin if choice.begin > 0.001 else None,
                          info.start + choice.finish if choice.finish < piece.length - 0.001 else None, over)
+        self.reserve.step = self.sessions.step
         self.reserve.wrote(self.now, seconds, over, usual=self.pause is None or not self.played)
         if not self.played:
             self.played = True

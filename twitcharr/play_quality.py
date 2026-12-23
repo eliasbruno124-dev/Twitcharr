@@ -44,6 +44,8 @@ SETTLE_SECONDS = 10.0
 
 # An encode slower than this share of real time cannot keep up for long.
 CPU_SLOW_SHARE = 0.8
+# Stands for "does not work" among the speeds: half the frame rate would not help either.
+FAILED_SHARE = 2.0
 CPU_RETRY_SECONDS = 600.0
 
 
@@ -285,13 +287,13 @@ class Cpu:
     failures: int = 0
 
     @classmethod
-    def remembered(cls, full: float | None, half: float | None) -> Cpu:
-        """From the speeds of earlier streams (share of real time)."""
+    def remembered(cls, full: float | None, half: float | None, now: float) -> Cpu:
+        """From the speeds of earlier streams (share of real time). `now` is the engine's clock."""
         cpu = cls()
         if full is not None and full > CPU_SLOW_SHARE:
             cpu.half = True
-            if half is not None and half > CPU_SLOW_SHARE:
-                cpu.off_until = CPU_RETRY_SECONDS
+            if full >= FAILED_SHARE or half is not None and half > CPU_SLOW_SHARE:
+                cpu.off_until = now + CPU_RETRY_SECONDS
         return cpu
 
     def usable(self, now: float) -> bool:

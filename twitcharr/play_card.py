@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .play_state import SEGMENT_SECONDS, Job, reason
+from .play_sessions import AD_POLL_SPARE_SECONDS
+from .play_state import Job, reason
 
 if TYPE_CHECKING:
     from .play_engine import Engine
@@ -30,6 +31,7 @@ class Card:
         self.ready: tuple | None = None  # the next piece: (data, info)
         self.last: tuple | None = None
         self.failures = 0
+        self.retry_at = 0.0  # after a failure
 
     def stop(self) -> None:
         self.running = False
@@ -54,11 +56,19 @@ class Card:
                          done=self._still_made)
         if engine.goes_on_until(moment + 0.3):
             return
+        if engine.played and not self.running and engine.has_next():
+            engine.later(moment)  # only held back: it goes out before a card does
+            if engine.now >= moment:
+                engine.put_early()
+            return
         if self.job is None and self.ready is None:
             if engine.now < moment - AHEAD_SECONDS:
                 engine.later(moment - AHEAD_SECONDS)
                 return
-            self._make(moment)
+            if engine.now < self.retry_at:
+                engine.later(self.retry_at)
+            else:
+                self._make(moment)
         if engine.now < moment:
             engine.later(moment)
         elif self.ready is not None:
@@ -66,7 +76,7 @@ class Card:
             self._show(self.last)
         elif self.last is not None and engine.now >= moment + 0.3:
             self._show(self.last)  # the machine is slow: rather the same seconds again than nothing
-        else:
+        elif self.last is not None:
             engine.later(moment + 0.3)
 
     def _moment(self) -> float | None:
@@ -82,7 +92,7 @@ class Card:
             return None
         if engine.recording.helps or not self.running and engine.sessions.any_delivers:
             return engine.reserve.dry - 0.2  # something better is on its way: wait as long as nobody notices
-        return engine.reserve.due + (0.0 if self.running else GRACE_SECONDS)
+        return min(engine.reserve.due + (0.0 if self.running else GRACE_SECONDS), engine.reserve.dry)
 
     def _show(self, piece: tuple) -> None:
         engine = self.engine
@@ -102,7 +112,9 @@ class Card:
     def _make(self, moment: float) -> None:
         engine = self.engine
         back = self._back_at()
-        remaining = None if back is None else max(0.0, back - moment)
+        # A card that began late catches up at once, so it lasts from the moment it was due.
+        begin = engine.reserve.due if engine.played or self.last is not None else moment
+        remaining = None if back is None else max(0.0, back - begin)
         seconds = PIECE_SECONDS
         if remaining is not None and 0.0 < remaining < PIECE_SECONDS + SHORTEST_SECONDS:
             seconds = max(SHORTEST_SECONDS, remaining)  # the last piece ends where the content begins
@@ -116,6 +128,7 @@ class Card:
             self.ready, self.failures = job.result, 0
             return
         self.failures += 1
+        self.retry_at = self.engine.now + min(0.5 * 2 ** self.failures, 15.0)
         if self.failures == 1:
             self.engine.log(f"the ad break card of this stream could not be made ({reason(job.error)})")
 
@@ -124,11 +137,14 @@ class Card:
         engine = self.engine
         if engine.recording.state == "open":
             return None
+        end, lag = engine.sessions.main.watch.end(), engine.sessions.dates.lag
         live = engine.live.next_piece()
         if live is not None and live.seen:
-            return live.seen + engine.need
-        end, lag = engine.sessions.main.watch.end(), engine.sessions.dates.lag
+            segment = live.segment
+            listed = live.seen if segment.date is None or lag is None else segment.date + segment.duration + lag
+            # Nobody asks all the time while an ad runs: it was listed a little before it was seen.
+            return max(live.seen - AD_POLL_SPARE_SECONDS, min(live.seen, listed)) + engine.need
         if end is None or lag is None:
             return None
-        back = end + lag + SEGMENT_SECONDS + engine.need
+        back = end + lag + engine.sessions.step + engine.need
         return back if back > engine.now + 1.0 else None
