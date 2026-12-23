@@ -244,7 +244,8 @@ so that is enough time to get the same content without the ad:
    late once, its next streams stay up to 4 seconds further behind live.
 3. On a channel without a recording, from a session over a
    [public proxy](#public-proxies) that has been running along since before the
-   ad. If that one has the ad as well, up to three more sessions are tried.
+   ad. If that one has the ad as well, up to three more sessions without a proxy
+   and one over another proxy are tried.
 4. If nothing helps, a card covers the break, in the picture format of the stream
    and with silence:
 
@@ -277,17 +278,19 @@ installation reads it once a day, so a change there needs no new version.
 
 #### Public proxies
 
-The ttv.lol project runs HTTP proxies in countries where Twitch shows no ads.
+The ttv.lol project runs HTTP proxies in countries where Twitch shows few ads.
 Twitcharr uses them on channels without a recording: 15 seconds after the start it
 opens a second session of the stream over such a proxy, and that one takes over
-when the first one gets an ad. It has to be there before the ad. Sessions opened
-over a proxy during a break got the same ad in all 62 cases measured on 23
-December 2026.
+when the first one gets an ad. How it is opened matters. On 23 December 2026, 8 of
+9 sessions that were opened as an embedded player had no ad in a break, but none
+of 69 that were opened as the website.
 
-The second session asks for its playlist, a few kilobytes, every 45 seconds, and
-every 2 seconds during a break. The video always comes straight from Twitch. If it
-had the same ads in three breaks in a row, the stream does without it. The list of
-proxies is renewed every day.
+These proxies are often gone for a few minutes. The second session is then read
+over the next one, and if there is none when an ad comes, it is opened during the
+break. It asks for its playlist, a few kilobytes, every 45 seconds, and every 2
+seconds during a break. The video always comes straight from Twitch. If it had the
+same ads in three breaks in a row, the stream does without it. The list of proxies
+is renewed every day.
 
 Volunteers run these proxies, and Twitcharr does not belong to their project. They
 see your address and that it talks to Twitch. The connection to Twitch is encrypted
