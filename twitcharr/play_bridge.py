@@ -14,11 +14,8 @@ from .play_state import JOIN, Feed, Job, Pause, Source, reason
 if TYPE_CHECKING:
     from .play_engine import Engine
 
-# (player type, platform) that a session claims to be, in the order they are tried. The one that helped comes first in
-# the next break.
-KINDS = (("popout", "web"), ("site", "ps4"), ("embed", "web"))
-# One is opened at once, the next ones so long after the ad was announced and only without a recording. A stream that
-# begins with an ad has nothing to show yet: two at once.
+# One of the kinds in `player_types` is opened at once, the next ones so long after the ad was announced and only without
+# a recording. A stream that begins with an ad has nothing to show yet: two at once.
 MOMENTS = (0.0, 10.0, 30.0)
 MOMENTS_AT_START = (0.0, 0.0, 10.0)
 # The recording waits this long for the first answer.
@@ -31,7 +28,6 @@ GIVE_UP_ERRORS = 5
 
 # The session over a public proxy (`Standby`).
 STANDBY = -1  # its `Feed.kind`
-STANDBY_WAY = "embed"
 # A stream has to run this long before one is opened: nobody needs it who only looks into the channel.
 SETTLE_SECONDS = 15.0
 # Its playlist is read this often to keep it, sooner after an error.
@@ -49,7 +45,8 @@ class Bridge:
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
         self.standby = Standby(engine)
-        self.first = 0  # the kind to begin with
+        self.kinds = engine.options.types.against_ads
+        self.first = 0  # the kind to begin with: the one that helped last
         self.opening: list[Job] = []
         # in this ad break
         self.pause: Pause | None = None
@@ -89,6 +86,8 @@ class Bridge:
             return
         self.standby.plan()
         if engine.pause is None:
+            if self.feeds and self.count == len(MOMENTS) and self.feed is None:
+                self.first = (self.first + self.count) % len(self.kinds)  # of a longer list the others next time
             self.feeds = []
             return
         if engine.pause is not self.pause:
@@ -108,8 +107,8 @@ class Bridge:
 
     def _open_next(self) -> bool:
         engine, pause = self.engine, self.pause
-        moments = MOMENTS_AT_START if pause.first else MOMENTS
-        if self.count == len(KINDS) or self.failures == MOST_FAILURES or self.trying and moments[self.count]:
+        moments = (MOMENTS_AT_START if pause.first else MOMENTS)[:len(self.kinds)]
+        if self.count == len(moments) or self.failures == MOST_FAILURES or self.trying and moments[self.count]:
             return False
         if self._first_answer() and not self.count and engine.now < pause.began + ANSWER_SECONDS:
             engine.later(pause.began + ANSWER_SECONDS)
@@ -120,9 +119,9 @@ class Bridge:
         if engine.now < moment:
             engine.later(moment)
             return False
-        kind = (self.first + self.count + self.failures) % len(KINDS)
+        kind = (self.first + self.count + self.failures) % len(self.kinds)
         self.count += 1
-        self.opening.append(engine.start("session", Source("another session", *KINDS[kind]), limit=SESSION_LIMIT,
+        self.opening.append(engine.start("session", Source("another session", *self.kinds[kind]), limit=SESSION_LIMIT,
                                          done=lambda job: self._opened(pause, kind, job)))
         return True
 
@@ -163,7 +162,7 @@ class Standby:
         self.spoiled = False  # it had ads in there
 
     def plan(self) -> None:
-        engine, feed = self.engine, self.feed
+        engine, options, feed = self.engine, self.engine.options, self.feed
         if engine.pause is None and self.joined:
             self._judge()
         elif feed is not None and engine.pause is not None:
@@ -171,8 +170,8 @@ class Standby:
         elif feed is not None:
             self._keep(feed)
         elif self.opening is None and self._wanted():
-            proxies = engine.options.public_proxies
-            source = Source("a ttv.lol proxy", STANDBY_WAY, via=proxies[self.proxy % len(proxies)])
+            proxies = options.public_proxies
+            source = Source("a ttv.lol proxy", *options.types.proxy, via=proxies[self.proxy % len(proxies)])
             self.opening = engine.start("session", source, limit=SESSION_LIMIT, done=lambda job: self._opened(source, job))
 
     def _wanted(self) -> bool:

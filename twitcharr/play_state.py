@@ -215,7 +215,7 @@ class Feed:
     session: Session
     opened: float
     via: str = ""  # proxy for its playlists
-    kind: int | None = None  # of a session against an ad (play_bridge), None = one like any other
+    kind: int | None = None  # number of its kind if it was opened against an ad (play_bridge), None = one like any other
     watch: AdWatch = field(default_factory=AdWatch)
     known: dict[str, dict[int, Segment]] = field(default_factory=dict)  # quality -> live number -> segment
     read: str = ""  # quality of the playlist that was read last

@@ -26,9 +26,6 @@ REMEMBER_SECONDS = 120.0
 # December 2026).
 SPARE_SECONDS = 300.0
 MAX_SPARES = 3
-# How to open one, best first: what the player calls itself, "" = Streamlink does it. The next way is taken when one
-# fails. An embedded player gets fewer ads than the website.
-WAYS = ("embed", "popout", "", "site")
 # During an ad break another one of the own proxies is tried at once. When nothing else helps the next one follows after
 # this time, then after twice as long and so on. The sessions without a proxy are up to `play_bridge`.
 HELPER_SECONDS = 15.0
@@ -55,6 +52,9 @@ class Sessions:
         self.refused = 0  # of these: definite answers
         self.why_refused = ""
         self.count = 0
+        # How to open one, best first. The next way is taken when one fails. None = Streamlink does it.
+        stream = engine.options.types.stream
+        self.ways = [*stream[:2], None, *stream[2:]]
         self.offline: list[float] = []  # when Twitch said that the channel is not live
         self.remember_at = engine.now
         self.remembered: dict = {}  # picture formats
@@ -169,7 +169,7 @@ class Sessions:
             # A proxy may be slow or dead: at the start the direct way begins next to it.
             engine.later(job.started + HUNG_SECONDS)
             if engine.now >= job.started + HUNG_SECONDS:
-                self._open(Source("Twitch directly", WAYS[0]))
+                self._open(Source("Twitch directly", *self.ways[0]))
 
     def _wanted(self) -> str:
         """Why another session is needed: "start", "trouble", "ads", or "" for not at all."""
@@ -203,14 +203,14 @@ class Sessions:
 
     def _source(self) -> Source:
         options = self.engine.options
-        way = WAYS[self.failures % len(WAYS)]
-        if not way:
+        way = self.ways[self.failures % len(self.ways)]
+        if way is None:
             proxies = options.playlist_proxies if options.adblock else []
             return Source("Streamlink", streamlink=True, proxy=proxies[self.count % len(proxies)] if proxies else "")
         if options.adblock and options.proxies and not self.failures:
             which = self.count % len(options.proxies)
-            return Source(f"proxy {which + 1}", way, via=options.proxies[which])
-        return Source("Twitch directly", way)
+            return Source(f"proxy {which + 1}", *way, via=options.proxies[which])
+        return Source("Twitch directly", *way)
 
     def ads_begin(self) -> None:
         self.helpers, self.helper_at = 0, self.engine.now

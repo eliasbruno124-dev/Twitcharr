@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "stream": ["embed", "popout", "site"],
+  "against_ads": ["popout", "site/ps4", "embed"],
+  "proxy": "embed"
+}

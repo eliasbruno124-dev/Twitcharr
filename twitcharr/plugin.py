@@ -2458,6 +2458,7 @@ def _upkeep(settings: dict, check: _Check) -> None:
         return
     try:
         for name, job in (
+            ("player type list", _refresh_player_types),
             ("ttv.lol update", _scheduled_ttvlol_update),
             ("ttv.lol proxy ranking", _scheduled_proxy_ranking),
             ("stream schedule download", _download_schedules),
@@ -2469,6 +2470,14 @@ def _upkeep(settings: dict, check: _Check) -> None:
                 _warn_of_failure(f"Twitcharr {name}", e)
     finally:
         _release_job_lock(lock)
+
+
+def _refresh_player_types(settings: dict, _check: _Check) -> None:
+    """Once a day: which kinds of sessions the player opens at Twitch."""
+    from . import player_types
+
+    if player_types.refresh(_data_dir(settings)):
+        logger.info("Twitcharr has a new list of player types for its streams")
 
 
 def _scheduled_ttvlol_update(settings: dict, _check: _Check) -> None:

@@ -44,6 +44,7 @@ from .play_state import (
     Reserve,
 )
 from .play_ts import TsInfo
+from .player_types import PlayerTypes
 
 OFFLINE_ANSWERS = 2
 OFFLINE_SECONDS = 6.0
@@ -93,6 +94,7 @@ class Options:
     public_proxies: list[str] = field(default_factory=list)  # HTTP proxies of others, only for ad breaks
     playlist_proxies: list[str] = field(default_factory=list)  # only for Streamlink
     behind: float = 6.0  # Dispatcharr lets a new viewer start this far behind the newest data (a setting there)
+    types: PlayerTypes = field(default_factory=PlayerTypes)
     known: Known = field(default_factory=Known)
     cpu: Cpu = field(default_factory=Cpu)
     pid: int = 0
