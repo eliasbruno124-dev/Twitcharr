@@ -353,7 +353,9 @@ class Quality:
                 line = rate * len(engine.downloads.active)
                 adapter.note(Load(engine.now, engine.now - job.started, progress.first - job.started,
                                   progress.bytes * 8e-6, piece.segment.duration, done=False))
-                self._change(Step(adapter.fit(line), f"the download would come too late ({line:.1f} Mbit/s)"))
+                # At the start there is only time for one such change, so the next quality has to load for sure.
+                self._change(Step(adapter.fit(line if engine.played else 0.6 * line),
+                                  f"the download would come too late ({line:.1f} Mbit/s)"))
                 return
 
     def _last_moment(self, piece: Piece) -> float:
