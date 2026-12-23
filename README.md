@@ -237,7 +237,8 @@ so that is enough time to get the same content without the ad:
 1. From a second session of the stream that has been running along over a
    [public proxy](#public-proxies) since before the ad. In the countries these
    proxies are in, Twitch shows few ads. If it has the ad as well or does not
-   answer, up to two new ones are opened over the proxies.
+   answer, up to four new ones are opened over the proxies, one after the other.
+   As long as nothing else helps, more follow after 5, 10, 15 seconds and so on.
 2. From another session without a proxy, which is opened then, too.
 3. From the recording Twitch makes of the running stream. It has the same picture
    and the same time stamps, is a few seconds behind live and has no ads. The
@@ -254,11 +255,11 @@ so that is enough time to get the same content without the ad:
 </p>
 
 With another session or the recording nothing is missing: the stream simply goes
-on, and after the break it returns to its own session. In tests over 161 minutes
-with 19 real ad breaks, 12 were on a channel with a recording. 11 of them passed
-without a missing picture or a jump in the sound, one showed the card for 2
-seconds because the recording was late. With the card, what happened during the ad
-is lost, because nobody gets to see it.
+on, and after the break it returns to its own session. On the evening of 23
+December 2026 the player went through 30 real ad breaks. 27 of them passed without
+a card or a missing picture, two showed the card for 2 and 6 seconds, and once 4
+seconds were missing. With the card, what happened during the ad is lost, because
+nobody gets to see it.
 
 A stream that begins with an ad is treated the same way, only that two more
 sessions are opened at once. When the channel has never been played before, the
@@ -283,16 +284,17 @@ The ttv.lol project runs HTTP proxies in countries where Twitch shows few ads.
 such a proxy, and that one takes over when the first one gets an ad. How it is
 opened matters. On 23 December 2026, 8 of 9 sessions that were opened as an
 embedded player had no ad in a break, but none of 69 that were opened as the
-website.
+website. That was before noon. In the evening 16 of 25 had none, which is why
+several are tried.
 
 Not every server behind these proxies works all the time: on that day one of three
 did not answer. Twitcharr then takes the next one after 0.4 seconds, and it keeps
 a connection that works. If there is no second session when an ad comes, or if it
 stops loading in the middle of the ad, a new one is opened. It asks for its
 playlist, a few kilobytes, every 20 seconds, and every 2 seconds during a break.
-The video always comes straight from Twitch. If it had the same ads in three
-breaks in a row, the stream does without it. The list of proxies is renewed every
-day.
+The video always comes straight from Twitch. If all of these sessions had the ads in
+three breaks in a row, the stream does without them for half an hour. The list of
+proxies is renewed every day.
 
 Volunteers run these proxies, and Twitcharr does not belong to their project. They
 see your address and that it talks to Twitch. The connection to Twitch is encrypted
@@ -345,6 +347,18 @@ four cores. It runs only while it is needed.
 
 The measurement covers the internet line of the server. The way from Emby or
 Jellyfin to the device is the media server's business.
+
+### When the line or a server fails
+
+If Twitch has not answered after 2.5 seconds, the same is asked for once more over
+another connection, and the first answer counts. A server that does not answer or
+reports errors is avoided for 5 minutes, as long as there is another one. A
+session whose video does not load is replaced.
+
+When the internet line is gone, the picture stops as soon as the reserve is used
+up, but the stream stays open. In tests with outages of up to 80 seconds it went
+on 0 to 2 seconds after the line was back. What would come more than 12 seconds
+late is skipped, so the stream does not fall further and further behind live.
 
 ### Unusual streams
 
