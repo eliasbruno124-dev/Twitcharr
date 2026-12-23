@@ -94,13 +94,20 @@ class Sessions:
             return "its playlist does not answer"
         if now - feed.fresh >= stale:
             return "its playlist has nothing new"
-        if feed.failing is not None and not feed.ahead:
-            patience = max(FAILING_SECONDS, 1.5 * feed.step + 2.0)  # one missing segment is no reason
-            moment = feed.failing + (patience if self.engine.played else FAILING_AT_START_SECONDS)
-            if now >= moment:
-                return "its segments do not load"
-            self.engine.later(moment)
+        if not feed.ahead and self._fails(feed):
+            return "its segments do not load"
         return ""
+
+    def _fails(self, feed: Feed) -> bool:
+        """For some time now nothing has come of any of its segments. One missing segment is no reason, nor is a line on
+        which they take long."""
+        if feed.failing is None:
+            return False
+        moment = max(feed.failing, feed.served) + (
+            max(FAILING_SECONDS, 1.5 * feed.step + 2.0) if self.engine.played else FAILING_AT_START_SECONDS)
+        if self.engine.now < moment:
+            self.engine.later(moment)
+        return self.engine.now >= moment
 
     @staticmethod
     def _patience(feed: Feed) -> tuple[float, float]:
@@ -149,7 +156,8 @@ class Sessions:
             return
         if main is None or self.delivers(main):
             return
-        played, trouble = self.engine.live.num, self.trouble(main)
+        # Before the first picture the number only tells what was given up.
+        played, trouble = self.engine.live.num if self.engine.played else None, self.trouble(main)
         better = [feed for feed in self.spares if self.delivers(feed)
                   and (played is None or (feed.newest or 0) > played)]
         if trouble and not main.ended and not self.any_delivers:
@@ -231,7 +239,8 @@ class Sessions:
         if way is None:
             proxies = options.playlist_proxies if options.adblock else []
             return Source("Streamlink", streamlink=True, proxy=proxies[self.count % len(proxies)] if proxies else "")
-        if options.adblock and options.proxies and not self.failures:
+        in_vain = self.engine.pause is None and self.useless >= len(options.proxies)
+        if options.adblock and options.proxies and not self.failures and not in_vain:
             which = self.count % len(options.proxies)
             return Source(f"proxy {which + 1}", *way, via=options.proxies[which])
         return Source("Twitch directly", *way)
@@ -369,7 +378,7 @@ class Sessions:
     # --- their segments ---------------------------------------------------------------------------
 
     def segment_loaded(self, feed: Feed) -> None:
-        feed.failing, self.useless = None, 0
+        feed.failing, feed.served, self.useless = None, self.engine.now, 0
         if not feed.works:
             feed.works = True
             if feed is self.main and not feed.ahead and not feed.ended:
@@ -383,8 +392,8 @@ class Sessions:
 
     def suppliers(self) -> list[Feed]:
         """Sessions whose segments may be loaded, best first."""
-        feeds = [feed for feed in [*self.feeds(), *self.engine.bridge.feeds] if feed.answered is not None
-                 and (feed is self.main or self.engine.now - feed.answered < 10.0)]
+        feeds = [feed for feed in [*self.feeds(), *self.engine.bridge.feeds] if feed.answered is not None and (
+            feed is self.main or self.engine.now - feed.answered < 10.0 and (feed.works or not self._fails(feed)))]
         return sorted(feeds, key=lambda feed: feed.failing is not None)
 
     def listed(self, after: int | None) -> list[int]:

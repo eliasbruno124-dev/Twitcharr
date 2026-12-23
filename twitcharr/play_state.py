@@ -72,7 +72,10 @@ class Piece:
     data: object = None
     info: TsInfo | None = None
     job: Job | None = None
+    # Requests for it before `job` that had no answer when the next one was made, with session and quality of each.
+    earlier: list[tuple[Job, Feed | None, Variant]] = field(default_factory=list)
     tries: int = 0
+    got: int = 0  # bytes that had arrived when it was looked at last
     again: float = 0.0  # next attempt not before
     busy: float = 0.0  # seconds the line was busy with it
 
@@ -233,6 +236,7 @@ class Feed:
     errors: int = 0
     gone: int = 0  # so many times since its last answer Twitch said that there is no such playlist
     failing: float | None = None  # since when none of its segments loads
+    served: float = 0.0  # when data of one of them arrived last
     works: bool = False  # one of them has loaded
     ended: bool = False
     step: float = SEGMENT_SECONDS  # length of its segments, the longest of the last ones

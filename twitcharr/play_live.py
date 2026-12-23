@@ -32,8 +32,12 @@ class Downloads:
 
     def load(self, piece: Piece, limit: float) -> None:
         self._count()
-        piece.state, piece.busy = "loading", 0.0
+        piece.state = "loading"
         self.active.append(piece)
+        self._ask(piece, limit)
+
+    def _ask(self, piece: Piece, limit: float) -> None:
+        piece.busy, piece.got = 0.0, 0
         piece.job = self.engine.start("segment", piece.segment, limit=limit, progress=Progress(),
                                       done=lambda job: self._loaded(piece, job))
         self.engine.later(self.engine.now + WATCH_SECONDS)
@@ -42,7 +46,40 @@ class Downloads:
         if piece in self.active:
             self._count()
             self.active.remove(piece)
-            self.engine.cancel(piece.job)
+            for job in [piece.job, *(request[0] for request in piece.earlier)]:
+                self.engine.cancel(job)
+            piece.earlier = []
+
+    def repeat(self, piece: Piece) -> None:
+        """No answer for a while: it is asked for once more. The first request goes on, for the line may just be slow."""
+        before, tries = (piece.job, piece.feed, piece.variant), piece.tries
+        self._blame(piece)
+        if piece.num is not None and not self.engine.live.find(piece):
+            piece.tries = tries  # no session has it right now
+        elif piece.tries >= SEGMENT_TRIES and self._hopeless(piece):
+            self.stop(piece)
+            self._give_up(piece, "no answer")
+        else:
+            self._count()
+            piece.earlier.append(before)
+            self._ask(piece, piece.job.limit)
+
+    def settle(self, piece: Piece, answered: Job | None = None) -> None:
+        """Of several requests for the same the first one with an answer goes on, and the others are given up."""
+        if not piece.earlier:
+            return
+        requests = [*piece.earlier, (piece.job, piece.feed, piece.variant)]
+        answered = answered or next((job for job, *_ in requests if job.progress.first is not None), None)
+        if answered is None:
+            return
+        self._count()
+        piece.earlier = []
+        for job, feed, variant in requests:
+            if job is answered:
+                piece.job, piece.feed, piece.variant, piece.segment = job, feed, variant, job.args[0]
+                piece.busy, piece.got = self.engine.now - job.started, 0
+            else:
+                self.engine.cancel(job)
 
     def _count(self) -> None:
         """Downloads at the same time share the line: each is charged its part of the time."""
@@ -53,6 +90,10 @@ class Downloads:
 
     def _loaded(self, piece: Piece, job: Job) -> None:
         self._count()
+        if job is not piece.job and job.error is not None:  # the later ones go on
+            piece.earlier = [request for request in piece.earlier if request[0] is not job]
+            return
+        self.settle(piece, job)
         self.active.remove(piece)
         self._take(piece, job)
         if piece.num is None:
@@ -85,17 +126,23 @@ class Downloads:
     def failed(self, piece: Piece, why: str, gone: bool = False, served: bool = False) -> None:
         """Try again, from another session if there is one, and in the end go on without it. `served` = the server has
         sent it, so the session is not to blame."""
-        piece.tries += 1
-        if piece.feed is not None and not served:
-            self.engine.sessions.segment_failed(piece.feed, piece.job.started)
+        self._blame(piece, served)
         if piece.tries >= (GONE_TRIES if gone else SEGMENT_TRIES) and (served or self._hopeless(piece)):
-            piece.state = "failed"
-            if not self.complained:
-                self.complained = True
-                self.engine.log(f"a part of the stream did not load ({why}), playback goes on after it")
+            self._give_up(piece, why)
             return
         piece.state = "new"
         piece.again = self.engine.now + (0.0 if piece.tries < 2 else min(0.5 * piece.tries, 2.0))
+
+    def _blame(self, piece: Piece, served: bool = False) -> None:
+        piece.tries += 1
+        if piece.feed is not None and not served:
+            self.engine.sessions.segment_failed(piece.feed, piece.job.started)
+
+    def _give_up(self, piece: Piece, why: str) -> None:
+        piece.state = "failed"
+        if not self.complained:
+            self.complained = True
+            self.engine.log(f"a part of the stream did not load ({why}), playback goes on after it")
 
     def _hopeless(self, piece: Piece) -> bool:
         """One of Twitch's servers may just not have the segment yet, or refuse it for a moment. So it is asked for again
@@ -136,12 +183,14 @@ class Live:
         for number in numbers:
             if number not in self.pieces:
                 self.pieces[number] = Piece(None, engine.quality.wanted(), number)
-        active = sum(1 for piece in self.pieces.values() if piece.state == "loading")
+        loading = [piece for piece in self.pieces.values() if piece.state == "loading"]
+        active, repeated = len(loading), any(piece.tries for piece in loading)
         for number in numbers:
             piece = self.pieces[number]
             if piece.state != "new":
                 continue
-            if active >= (2 if self._hurry(number) else 1):
+            # Next to one that did not load at first, another one shows whether the session is to blame.
+            if active >= (2 if repeated or self._hurry(number) else 1):
                 break
             if engine.now < piece.again:
                 engine.later(piece.again)
@@ -149,13 +198,19 @@ class Live:
                 active += 1
 
     def _load(self, piece: Piece) -> bool:
+        if not self.find(piece):
+            return False
+        self.engine.downloads.load(piece, SEGMENT_LIMIT)
+        return True
+
+    def find(self, piece: Piece) -> bool:
+        """Where to load it from. False = no session has it."""
         sessions = self.engine.sessions
         found = sessions.find(piece.num, piece.feed if piece.tries >= 2 else None) or sessions.find(piece.num)
         if found is None:
             return False
         piece.feed, piece.segment, piece.variant = found
         piece.seen = piece.feed.seen.get(piece.num, self.engine.now)
-        self.engine.downloads.load(piece, SEGMENT_LIMIT)
         return True
 
     def _hurry(self, number: int) -> bool:

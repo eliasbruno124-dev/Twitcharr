@@ -326,14 +326,16 @@ class Quality:
         """A download that cannot make it in time is given up early and repeated in a smaller quality."""
         engine, adapter = self.engine, self.adapter
         for piece in list(engine.downloads.active):
+            engine.downloads.settle(piece)
             job, progress = piece.job, piece.job.progress
+            if piece.feed is not None and progress.bytes > piece.got:
+                piece.got, piece.feed.served = progress.bytes, engine.now
             if progress.first is None:
                 engine.later(engine.now + WATCH_SECONDS)
                 if engine.now < job.started + HUNG_SECONDS:
                     engine.later(job.started + HUNG_SECONDS)
-                elif piece.tries < 2:
-                    engine.downloads.stop(piece)
-                    engine.downloads.failed(piece, "no answer")
+                else:
+                    engine.downloads.repeat(piece)
                 continue
             waited = engine.now - progress.first
             if waited < 1.0:

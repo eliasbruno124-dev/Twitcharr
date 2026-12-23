@@ -196,11 +196,13 @@ class Engine:
         self.wake = self.now
 
     def _harvest(self) -> None:
-        jobs, self.jobs, finished = self.jobs, [], []
-        for entry in jobs:  # look once at each: it may end in another thread at any moment
-            (self.jobs if entry[0].finished is None else finished).append(entry)
-        for job, done in sorted(finished, key=lambda entry: entry[0].finished):
-            done(job)
+        # Look once at each: it may end in another thread at any moment.
+        finished = [entry for entry in self.jobs if entry[0].finished is not None]
+        for entry in sorted(finished, key=lambda entry: entry[0].finished):
+            if entry in self.jobs:  # the one before may have cancelled it
+                self.jobs.remove(entry)
+                job, done = entry
+                done(job)
 
     # --- when ----------------------------------------------------------------------------------------
 
