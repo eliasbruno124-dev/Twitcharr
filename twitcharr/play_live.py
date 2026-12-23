@@ -124,6 +124,8 @@ class Live:
             self.num = first - 1
         self._skip_old()
         numbers = sessions.listed(self.num)
+        for number in [n for n, piece in self.pieces.items() if piece.state == "new" and n not in numbers]:
+            del self.pieces[number]  # no session lists it any more
         for number in numbers:
             if number not in self.pieces:
                 self.pieces[number] = Piece(None, engine.quality.wanted(), number)
@@ -231,7 +233,8 @@ class Live:
     def on_its_way(self) -> bool:
         """More content comes before an ad does: it loads, or Twitch publishes it in a moment."""
         sessions, piece = self.engine.sessions, self.next_piece()
-        return sessions.any_delivers or sessions.main.watch.room > JOIN or piece is not None and not piece.ready
+        return (sessions.any_delivers or self.engine.bridge.feed is not None or sessions.main.watch.room > JOIN
+                or piece is not None and not piece.ready)
 
     def _follows(self, piece: Piece) -> bool:
         """The number alone tells that this is the next segment, whatever its time stamps are."""
@@ -270,7 +273,8 @@ class Live:
         if (self.anchor is not None and before is not None and abs(start - before) > AXIS_SECONDS
                 and abs(start - near(self.guess(piece.num), start)) > AXIS_SECONDS):
             engine.clock.reset()  # the encoder was restarted
-        engine.clock.note(piece.seen, start + piece.length)
+        if not piece.feed.bridge or engine.clock.lag is None:  # nobody asks often enough there to tell
+            engine.clock.note(piece.seen, start + piece.length)
         self.anchor = (piece.num, start)
         if piece.segment.date is not None:
             self.dated = (piece.num, piece.segment.date, piece.segment.duration)

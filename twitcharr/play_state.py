@@ -215,6 +215,7 @@ class Feed:
     session: Session
     opened: float
     via: str = ""  # proxy for its playlists
+    bridge: bool = False  # only for ad breaks (play_bridge)
     watch: AdWatch = field(default_factory=AdWatch)
     known: dict[str, dict[int, Segment]] = field(default_factory=dict)  # quality -> live number -> segment
     read: str = ""  # quality of the playlist that was read last
@@ -312,6 +313,7 @@ class Pause:
     began: float
     first: bool  # before any content: a pre-roll
     recorded: float = 0.0
+    bridged: float = 0.0
     card: float = 0.0
     missing: float = 0.0  # content that nothing could replace, with or without a card in its place
     length: float = 0.0  # as logged

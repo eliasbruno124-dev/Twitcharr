@@ -282,8 +282,9 @@ def play_channel(login: str, chain: str, *, config: str, ffmpeg: str, streamlink
         options = engine.Options(
             login=login, chain=limit, auto=auto is not None, usual_mbps=usual, edge=settings["live_edge"],
             margin=1 + auto["safety_margin_pct"] / 100 if auto else quality.MARGIN,
-            adblock=settings["adblock"], proxies=settings["http_proxies"], behind=settings["behind"],
-            playlist_proxies=settings["playlist_proxies"], known=notes.load(), pid=os.getpid(),
+            adblock=settings["adblock"], proxies=settings["http_proxies"], public_proxies=settings["public_proxies"],
+            playlist_proxies=settings["playlist_proxies"], behind=settings["behind"], known=notes.load(),
+            pid=os.getpid(),
             cpu=quality.Cpu.remembered(*notes.known_speed(quality.cap_from_chain(limit).lines), time.monotonic()))
         encoder = _player("play_video").Encoder(ffmpeg)
         try:

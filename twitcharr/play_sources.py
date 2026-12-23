@@ -355,23 +355,8 @@ def _plugin_dirs(config_path: str) -> list[str]:
     return _config_values(config_path, "plugin-dir") + _config_values(config_path, "plugin-dirs")
 
 
-def player_settings(data_dir: str, config_path: str) -> dict:
-    """What the player has to know from the plugin's settings. Never raises; unusable entries are left out.
-
-    adblock           bridge ads with another source (default True)
-    http_proxies      own HTTP proxies, "http://[user:password@]host:port"
-    playlist_proxies  entries of twitch-proxy-playlist, for open_with_streamlink()
-    live_edge         segments behind live at the start (hls-live-edge)
-    behind            seconds behind the newest data at which Dispatcharr lets a new viewer start
-    """
-    try:
-        with open(os.path.join(data_dir, SETTINGS_FILE), encoding="utf-8") as file:
-            stored = json.loads(file.read(100_000))
-    except (OSError, ValueError, RecursionError):
-        stored = None
-    if not isinstance(stored, dict):
-        stored = {}
-    entries = stored.get("http_proxies")
+def _addresses(entries: object) -> list[str]:
+    """The usable ones of a list of HTTP proxies."""
     proxies: list[str] = []
     for entry in entries if isinstance(entries, list) else []:
         address = entry.strip() if isinstance(entry, str) else ""
@@ -383,11 +368,32 @@ def player_settings(data_dir: str, config_path: str) -> dict:
         address = address.rstrip("/")
         if address not in proxies:
             proxies.append(address)
+    return proxies
+
+
+def player_settings(data_dir: str, config_path: str) -> dict:
+    """What the player has to know from the plugin's settings. Never raises; unusable entries are left out.
+
+    adblock           bridge ads with another source (default True)
+    http_proxies      own HTTP proxies, "http://[user:password@]host:port"
+    public_proxies    HTTP proxies of ttv.lol for ad breaks, written the same way
+    playlist_proxies  entries of twitch-proxy-playlist, for open_with_streamlink()
+    live_edge         segments behind live at the start (hls-live-edge)
+    behind            seconds behind the newest data at which Dispatcharr lets a new viewer start
+    """
+    try:
+        with open(os.path.join(data_dir, SETTINGS_FILE), encoding="utf-8") as file:
+            stored = json.loads(file.read(100_000))
+    except (OSError, ValueError, RecursionError):
+        stored = None
+    if not isinstance(stored, dict):
+        stored = {}
     edge = LIVE_EDGE
     for value in _config_values(config_path, "hls-live-edge")[-1:]:
         if value.isdecimal() and 1 <= int(value[:4]) <= 100:
             edge = int(value[:4])
     behind = stored.get("behind")
-    return {"adblock": stored.get("adblock") is not False, "http_proxies": proxies,
+    return {"adblock": stored.get("adblock") is not False, "http_proxies": _addresses(stored.get("http_proxies")),
+            "public_proxies": _addresses(stored.get("public_proxies")),
             "playlist_proxies": _config_values(config_path, "twitch-proxy-playlist"), "live_edge": edge,
             "behind": float(behind) if isinstance(behind, int | float) and 0 <= behind <= 600 else BEHIND}

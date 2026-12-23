@@ -13,7 +13,8 @@ time.
   (`Reserve`), not before.
 
 The parts: `play_sessions` (sessions and playlists), `play_live` (live segments), `play_recording` (the same content
-without ads, a little later), `play_format` (quality and picture format), `play_card` (the card).
+without ads, a little later), `play_bridge` (the same content over a proxy), `play_format` (quality and picture format),
+`play_card` (the card).
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from .play_bridge import Bridge
 from .play_card import Card
 from .play_format import Quality
 from .play_http import Progress
@@ -88,6 +90,7 @@ class Options:
     edge: int = 10  # a new stream starts this many segments of the usual length before the newest one
     adblock: bool = True
     proxies: list[str] = field(default_factory=list)  # HTTP proxies
+    public_proxies: list[str] = field(default_factory=list)  # HTTP proxies of others, only for ad breaks
     playlist_proxies: list[str] = field(default_factory=list)  # only for Streamlink
     behind: float = 6.0  # Dispatcharr lets a new viewer start this far behind the newest data (a setting there)
     known: Known = field(default_factory=Known)
@@ -102,7 +105,7 @@ class Engine:
     HOLD = 8.0
     # The recordings of some channels take longer, mostly because their parts are 12 s long: so much more at most.
     MAX_DELAY_HOLD = 4.0
-    # For a stream that had to wait for the end of an ad with nothing to show.
+    # For a stream that had to wait for the end of an ad with nothing to show, unless there is older content by then.
     SHORT_HOLD = 4.0
     # What a late recording costs once is kept as distance to live, so the next ad break needs no card.
     MAX_EXTRA_HOLD = 12.0
@@ -133,6 +136,7 @@ class Engine:
         # parts
         self.downloads = Downloads(self)
         self.sessions = Sessions(self)
+        self.bridge = Bridge(self)
         self.quality = Quality(self)
         self.live = Live(self)
         self.recording = Recording(self)
@@ -158,6 +162,7 @@ class Engine:
             self.live.plan()
             self._watch_ads()
             self.recording.plan()
+            self.bridge.plan()
             self.quality.convert()
             self._write()
             self.card.plan()
@@ -225,7 +230,7 @@ class Engine:
             return self.recording.choice(live)
         if self.pos is None:
             if self.pause is not None and not self.recording.helps:
-                self.hold = self.need = min(self.usual_hold, self.SHORT_HOLD)
+                self.hold = self.need = min(self.usual_hold, max(self.SHORT_HOLD, self.now - live.seen))
             self.clock.note(live.seen, live.start(None) + live.length)
         entry = self.live.entry(live)
         if entry is None:
@@ -324,6 +329,9 @@ class Engine:
         else:
             if self.pause is not None and before is not None and JOIN < start + choice.begin - before < AXIS_SECONDS:
                 self.pause.missing += start + choice.begin - before
+            if piece.feed.bridge and self.pause is not None:
+                self.bridge.used = True
+                self.pause.bridged += seconds
             self.live.wrote(piece, before)
             self.recording.reset()
             self._pause_passed(piece)
@@ -350,7 +358,8 @@ class Engine:
         pause = self.pause
         if pause is None:
             return
-        if self.sessions.ahead or piece.feed.ahead or piece.feed.after_ads is None or self.live.gap_ahead:
+        if self.sessions.ahead or not self.sessions.back or piece.feed.ahead or piece.feed.after_ads is None or (
+                self.live.gap_ahead):
             pause.quiet = None
             return
         pause.quiet = pause.quiet or self.now
@@ -360,7 +369,8 @@ class Engine:
         self.sessions.remember_at = self.now  # with what the recording has shown
         self.card.clear()
         parts = [f"{seconds:.0f} s {name}" for seconds, name in
-                 ((pause.recorded, "from the recording"), (pause.card, "of the card")) if seconds >= 0.5]
+                 ((pause.recorded, "from the recording"), (pause.bridged, "over a ttv.lol proxy"),
+                  (pause.card, "of the card")) if seconds >= 0.5]
         if not parts:
             parts = [f"{pause.missing:.0f} s are missing" if pause.missing >= 0.5 else "nothing is missing"]
         self.log(f"ad break over, the live stream goes on ({' and '.join(parts)})")

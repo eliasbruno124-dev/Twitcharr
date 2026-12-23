@@ -19,6 +19,8 @@ AHEAD_SECONDS = 2.5
 GRACE_SECONDS = 0.5
 # A stream that begins with an ad waits this long for the recording or another session before the card shows.
 START_SECONDS = 3.0
+# A proxy takes longer.
+BRIDGE_SECONDS = 4.5
 
 
 class Card:
@@ -84,14 +86,14 @@ class Card:
         engine = self.engine
         if not engine.played and not self.running:
             hope = engine.recording.helps or engine.sessions.trying or engine.live.on_its_way()
-            begin = engine.pause.began + (START_SECONDS if hope else 0.0)
+            begin = engine.pause.began + (BRIDGE_SECONDS if engine.bridge.trying else START_SECONDS if hope else 0.0)
             if engine.now < begin:
                 engine.later(begin)
                 return None
             return engine.now if engine.quality.format_for_card() else None
         if engine.quality.target is None:
             return None
-        if engine.recording.helps or not self.running and engine.live.on_its_way():
+        if engine.recording.helps or engine.bridge.trying or not self.running and engine.live.on_its_way():
             return engine.reserve.last_call  # something better is on its way: wait as long as nobody notices
         return min(self._due() if self.running else engine.reserve.due + GRACE_SECONDS, engine.reserve.dry)
 

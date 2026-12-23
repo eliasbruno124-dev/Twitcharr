@@ -107,6 +107,8 @@ class Recording:
                 self.state = "opening"
                 engine.start("archive", limit=ARCHIVE_LIMIT, done=self._opened)
         elif self.state == "open":
+            if engine.bridge.feed is not None and not engine.live.gap_ahead:
+                return  # that one has what comes next
             self._follow_quality()
             if self.taken is None or self.taken < engine.pause.began - 1.0:
                 self._load_index()  # the one from the last ad break says nothing about now

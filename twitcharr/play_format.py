@@ -147,16 +147,19 @@ class Quality:
         if (self.adapter.playing is top and engine.pause is None or top.name in self.pictures
                 or self.heading or self.heads >= HEAD_TRIES):
             return
-        known = main.known.get(top.name)
+        feed = main if main.newest is not None else engine.bridge.feed
+        if feed is None:
+            return  # while only ads are listed there is nothing to look at
+        known = feed.known.get(top.name)
         if known:
             self.heading, self.heads = True, self.heads + 1
             engine.start("head", known[max(known)], limit=HEAD_LIMIT, done=self._head_loaded)
-        elif main.newest is not None and not main.polls:  # while only ads are listed there is nothing to look at
+        elif not feed.polls:
             if engine.now < self.look_at:
                 engine.later(self.look_at)
                 return
             self.look_at = engine.now + 1.0
-            engine.sessions.read_playlist(main, top)
+            engine.sessions.read_playlist(feed, top)
 
     def _head_loaded(self, job: Job) -> None:
         self.heading = False

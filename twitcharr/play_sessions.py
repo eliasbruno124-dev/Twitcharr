@@ -33,6 +33,8 @@ HELPERS_AT_START = 2
 # How often a session is asked whether its ad is over: the one in front, the others.
 AD_POLL_SECONDS = 1.5
 AD_POLL_SPARE_SECONDS = 3.0
+# A playlist over a public proxy takes about a second, and the segment one more.
+BRIDGE_SECONDS = 4.0
 # A break that does not end: something else is wrong, look for a new session.
 LONG_BREAK_SECONDS = 180.0
 # Live numbers start again with each broadcast. The dates of two sessions differ by about a second.
@@ -83,11 +85,17 @@ class Sessions:
             return "its playlist has nothing new"
         return ""
 
-    @staticmethod
-    def _patience(feed: Feed) -> tuple[float, float]:
+    def _patience(self, feed: Feed) -> tuple[float, float]:
         """Longest time without an answer and without anything new. A channel with long segments is asked less often."""
         stale = AD_STALE_SECONDS if feed.ahead else STALE_SECONDS
-        return max(ANSWER_SECONDS, feed.step + 2.0), max(stale, 1.5 * feed.step + 3.0)
+        return max(ANSWER_SECONDS, 2.0 + max(feed.step, self._interval(feed, feed.step))), max(
+            stale, 1.5 * feed.step + 3.0)
+
+    def _interval(self, feed: Feed, step: float) -> float:
+        """From a new segment in its playlist to the next request, on a channel with segments of `step` seconds."""
+        usual = max(1.0, 0.95 * step)
+        # Over a public proxy every second segment is early enough, if there is time to load it.
+        return max(usual, min(2 * usual, self.engine.hold - BRIDGE_SECONDS)) if feed.bridge else usual
 
     def delivers(self, feed: Feed) -> bool:
         """It lists content, and no ad comes next."""
@@ -96,6 +104,11 @@ class Sessions:
     @property
     def any_delivers(self) -> bool:
         return any(self.delivers(feed) for feed in self.feeds())
+
+    @property
+    def back(self) -> bool:
+        """One of them lists content after the ads, not just their end."""
+        return any(self.delivers(feed) and feed.after_ads is not None for feed in self.feeds())
 
     @property
     def trying(self) -> bool:
@@ -114,9 +127,11 @@ class Sessions:
 
     def _choose_main(self) -> None:
         main = self.main
-        anew = next((feed for feed in self.feeds() if self.delivers(feed) and self._counts_anew(feed)), None)
+        anew = next((feed for feed in [*self.feeds(), *self.engine.bridge.feeds]
+                     if self.delivers(feed) and self._counts_anew(feed)), None)
         if anew is not None:
-            self.main = anew  # the next start goes on with it
+            if not anew.bridge:
+                self.main = anew  # the next start goes on with it
             self.engine.restart("the channel has begun a new broadcast")
             return
         if main is None or self.delivers(main):
@@ -186,7 +201,7 @@ class Sessions:
         pause = engine.pause
         useful = pause is not None and (
             engine.options.adblock and bool(engine.options.proxies)
-            or pause.first and engine.recording.state == "none"
+            or pause.first and engine.recording.state == "none" and engine.bridge.feed is None
             or engine.now - pause.began > LONG_BREAK_SECONDS)
         if not useful:
             return ""
@@ -257,18 +272,21 @@ class Sessions:
             return
         needed = engine.pause is not None or not self.delivers(self.main)
         for feed in self.feeds():
-            if feed.ended or feed is not self.main and not needed:
-                continue
-            if feed.polls:
-                stuck = feed.polls[0].started + HUNG_SECONDS
-                if len(feed.polls) > 1 or engine.now < stuck:
-                    engine.later(stuck if len(feed.polls) == 1 else None)
-                    continue
-            elif engine.now < feed.next_poll and (
-                    quality.name == feed.read or feed.answered is None or feed.errors > 2):
-                engine.later(feed.next_poll)  # but the playlist of a newly chosen quality is read at once
-                continue
-            self.read_playlist(feed, quality)
+            if not feed.ended and (feed is self.main or needed):
+                self.ask(feed, quality)
+
+    def ask(self, feed: Feed, quality: Variant) -> None:
+        """Read its playlist if it is time to."""
+        engine = self.engine
+        if feed.polls:
+            stuck = feed.polls[0].started + HUNG_SECONDS
+            if len(feed.polls) > 1 or engine.now < stuck:
+                engine.later(stuck if len(feed.polls) == 1 else None)
+                return
+        elif engine.now < feed.next_poll and (quality.name == feed.read or feed.answered is None or feed.errors > 2):
+            engine.later(feed.next_poll)  # but the playlist of a newly chosen quality is read at once
+            return
+        self.read_playlist(feed, quality)
 
     def read_playlist(self, feed: Feed, quality: Variant) -> None:
         variant = play_quality.match(feed.session.variants, quality)
@@ -283,7 +301,8 @@ class Sessions:
         if job.error is not None:
             feed.errors += 2 if job.gone else 1
             feed.next_poll = now + min(0.5 * feed.errors, 3.0)
-            engine.quality.failed(quality)
+            if not feed.bridge:
+                engine.quality.failed(quality)
             return
         if job.started < feed.asked:
             return  # an older request that was overtaken
@@ -300,8 +319,8 @@ class Sessions:
         # None = this quality is listed a little later than the one before.
         segment = feed.known[quality.name].get(feed.newest) if fresh else None
         if segment is not None:
-            feed.next_poll = now + max(1.0, 0.95 * step)
-            if segment.date is not None:
+            feed.next_poll = (job.started if feed.bridge else now) + self._interval(feed, step)
+            if segment.date is not None and not feed.bridge:
                 self.dates.note(feed.seen[feed.newest], segment.date + segment.duration)
         elif feed.ahead and feed.watch.room <= JOIN:  # otherwise content comes first
             feed.next_poll = now + (AD_POLL_SECONDS if feed is self.main else AD_POLL_SPARE_SECONDS)
@@ -322,7 +341,7 @@ class Sessions:
 
     def suppliers(self) -> list[Feed]:
         """Sessions whose segments may be loaded, best first."""
-        return [feed for feed in self.feeds() if feed.answered is not None
+        return [feed for feed in [*self.feeds(), *self.engine.bridge.feeds] if feed.answered is not None
                 and (feed is self.main or self.engine.now - feed.answered < 10.0)]
 
     def listed(self, after: int | None) -> list[int]:

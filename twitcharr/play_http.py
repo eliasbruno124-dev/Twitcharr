@@ -594,7 +594,7 @@ class Http:
     def _tunnel(self, limits: _Limits, sock: socket.socket, route: _Route) -> None:
         assert route.proxy is not None
         host = f"[{route.host}]" if ":" in route.host else route.host
-        headers = {"Host": f"{host}:{route.port}", "User-Agent": USER_AGENT}
+        headers = {"Host": f"{host}:{route.port}"}
         if route.proxy[2]:
             headers["Proxy-Authorization"] = route.proxy[2]
         response = _Link(sock, limits).ask(limits, "CONNECT", f"{host}:{route.port}", headers)
