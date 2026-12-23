@@ -246,7 +246,9 @@ class Quality:
         """The pieces at hand as they go out: what is left from before an ad, the recording, the content after it."""
         live = self.engine.live
         numbers = sorted(live.pieces)
-        joined = sum(number == (live.num or 0) + place for place, number in enumerate(numbers, 1))
+        # While the output comes from the recording, its next part goes out first, also at the start of a stream.
+        joined = 0 if self.engine.recording.at is not None else sum(
+            number == (live.num or 0) + place for place, number in enumerate(numbers, 1))
         return [*(live.pieces[number] for number in numbers[:joined]), *self.engine.recording.parts.values(),
                 *(live.pieces[number] for number in numbers[joined:])]
 
@@ -336,8 +338,8 @@ class Quality:
                 piece.got, piece.feed.served = progress.bytes, engine.now
             if progress.first is None:
                 engine.later(engine.now + WATCH_SECONDS)
-                if engine.now < job.started + HUNG_SECONDS:
-                    engine.later(job.started + HUNG_SECONDS)
+                if engine.now < max(job.started + HUNG_SECONDS, piece.again):
+                    engine.later(max(job.started + HUNG_SECONDS, piece.again))
                 else:
                     engine.downloads.repeat(piece)
                 continue

@@ -111,6 +111,8 @@ class Engine:
     SHORT_HOLD = 4.0
     # What a late recording costs once is kept as distance to live, so the next ad break needs no card.
     MAX_EXTRA_HOLD = 12.0
+    # So much longer when the part of the recording that is missing loads already.
+    ARRIVING_SECONDS = 4.0
     # After an interruption older content is skipped: nobody wants to be further behind live than this.
     MAX_LATE = 12.0
 
@@ -247,6 +249,8 @@ class Engine:
                 patience = self.due_at(self.pos) + self.MAX_EXTRA_HOLD
                 if not self.card.running:
                     patience = max(patience, self.reserve.dry)
+                if self.recording.arriving:
+                    patience += self.ARRIVING_SECONDS
                 if self.now < patience:
                     self.later(patience)
                     return None
@@ -371,7 +375,7 @@ class Engine:
         if pause is None:
             return
         if self.sessions.ahead or not self.sessions.back or piece.feed.ahead or piece.feed.after_ads is None or (
-                self.live.gap_ahead):
+                self.live.gap_ahead or self.live.borrowed):
             pause.quiet = None
             return
         pause.quiet = pause.quiet or self.now

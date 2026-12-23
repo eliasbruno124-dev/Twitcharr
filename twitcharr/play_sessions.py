@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 from . import play_quality
 from .play_hls import Segment, Variant
+from .play_http import Progress
 from .play_sources import NotAvailable, Offline, Session
 from .play_state import JOIN, SEGMENT_SECONDS, EdgeClock, Feed, Job, Source, reason
 
@@ -20,6 +21,8 @@ AD_STALE_SECONDS = 20.0
 # help. A viewer who has no picture yet does not wait that long.
 FAILING_SECONDS = 5.0
 FAILING_AT_START_SECONDS = 1.5
+# One that has brought nothing at all is asked for a single segment this often: a server that was out comes back.
+PROBE_SECONDS = 2.0
 SESSION_LIMIT = 8.0
 STREAMLINK_LIMIT = 16.0
 PLAYLIST_LIMIT = 6.0
@@ -78,6 +81,7 @@ class Sessions:
         self._choose_main()
         self._open_if_needed()
         self._read_playlists()
+        self._probe()
 
     # --- which session is in front ----------------------------------------------------
 
@@ -94,11 +98,11 @@ class Sessions:
             return "its playlist does not answer"
         if now - feed.fresh >= stale:
             return "its playlist has nothing new"
-        if not feed.ahead and self._fails(feed):
+        if not feed.ahead and self.fails(feed):
             return "its segments do not load"
         return ""
 
-    def _fails(self, feed: Feed) -> bool:
+    def fails(self, feed: Feed) -> bool:
         """For some time now nothing has come of any of its segments. One missing segment is no reason, nor is a line on
         which they take long."""
         if feed.failing is None:
@@ -388,12 +392,37 @@ class Sessions:
         if feed.failing is None:
             feed.failing = since
 
+    def _probe(self) -> None:
+        """Nothing is loaded from a session that has brought nothing so far (suppliers), and nobody waits for what it
+        lists. It may have been the server, and that comes back: now and then a single segment is tried."""
+        engine = self.engine
+        if not engine.quality.chosen:
+            return
+        name = engine.quality.wanted().name
+        for feed in [*self.feeds(), *engine.bridge.feeds]:
+            if (feed is self.main or feed.works or feed.probe is not None or feed.answered is None or feed.after_ads is None
+                    or engine.now - feed.answered >= 10.0 or not self.fails(feed)):
+                continue
+            numbers = [number for number in feed.known.get(name, {}) if number >= feed.after_ads]
+            if not numbers:
+                continue
+            if engine.now < feed.probe_at:
+                engine.later(feed.probe_at)
+                continue
+            feed.probe = engine.start("segment", feed.known[name][max(numbers)], limit=HUNG_SECONDS, progress=Progress(),
+                                      done=lambda job, feed=feed: self._probed(feed, job))
+
+    def _probed(self, feed: Feed, job: Job) -> None:
+        feed.probe, feed.probe_at = None, self.engine.now + PROBE_SECONDS
+        if job.error is None:
+            self.segment_loaded(feed)
+
     # --- what they list ---------------------------------------------------------------------------
 
     def suppliers(self) -> list[Feed]:
         """Sessions whose segments may be loaded, best first."""
         feeds = [feed for feed in [*self.feeds(), *self.engine.bridge.feeds] if feed.answered is not None and (
-            feed is self.main or self.engine.now - feed.answered < 10.0 and (feed.works or not self._fails(feed)))]
+            feed is self.main or self.engine.now - feed.answered < 10.0 and (feed.works or not self.fails(feed)))]
         return sorted(feeds, key=lambda feed: feed.failing is not None)
 
     def listed(self, after: int | None) -> list[int]:

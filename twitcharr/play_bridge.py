@@ -89,8 +89,10 @@ class Bridge:
     @property
     def holds(self) -> bool:
         """There is no need to load the same from the recording: a session has it, or may have it in a moment."""
-        if self.feed is not None and self.feed.after_ads is not None:  # not only the end of its ads
-            return True
+        feed = self.feed
+        if feed is not None and feed.after_ads is not None:  # not only the end of its ads
+            # When nothing loads from one of them, that may be the servers' fault. The recording has others.
+            return feed.works or not any(self.engine.sessions.fails(other) for other in self.feeds)
         until = self.engine.pause.began + ANSWER_SECONDS
         if not self.trying or any(feed.ahead for feed in self.feeds) or self.engine.now >= until:
             return False
@@ -114,7 +116,7 @@ class Bridge:
         if engine.pause is not self.pause:
             self.pause, self.count, self.failures, self.open_at = engine.pause, 0, 0, 0.0
             self.feeds = self.standby.join(self.pause)
-        if engine.sessions.back and not engine.live.gap_ahead:
+        if engine.sessions.back and not engine.live.gap_ahead and not engine.live.borrowed:
             return  # the break is over
         feed, enough = self.feed, self.enough
         for other in self.feeds:

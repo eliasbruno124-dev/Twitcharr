@@ -9,6 +9,7 @@ from .play_state import JOIN, SEGMENT_SECONDS, Feed, Job, Piece, near, reason
 
 if TYPE_CHECKING:
     from .play_engine import Engine
+    from .play_hls import Variant
 
 SEGMENT_LIMIT = 12.0
 SEGMENT_TRIES = 4
@@ -69,17 +70,21 @@ class Downloads:
         if not piece.earlier:
             return
         requests = [*piece.earlier, (piece.job, piece.feed, piece.variant)]
-        answered = answered or next((job for job, *_ in requests if job.progress.first is not None), None)
+        answered = answered or min((job for job, *_ in requests if job.progress.first is not None),
+                                   key=lambda job: job.progress.first, default=None)
         if answered is None:
             return
         self._count()
         piece.earlier = []
-        for job, feed, variant in requests:
-            if job is answered:
-                piece.job, piece.feed, piece.variant, piece.segment = job, feed, variant, job.args[0]
-                piece.busy, piece.got = self.engine.now - job.started, 0
+        for request in requests:
+            if request[0] is answered:
+                self._go_on_with(piece, *request)
             else:
-                self.engine.cancel(job)
+                self.engine.cancel(request[0])
+
+    def _go_on_with(self, piece: Piece, job: Job, feed: Feed | None, variant: Variant) -> None:
+        piece.job, piece.feed, piece.variant, piece.segment = job, feed, variant, job.args[0]
+        piece.busy, piece.got = self.engine.now - job.started, 0
 
     def _count(self) -> None:
         """Downloads at the same time share the line: each is charged its part of the time."""
@@ -90,8 +95,13 @@ class Downloads:
 
     def _loaded(self, piece: Piece, job: Job) -> None:
         self._count()
-        if job is not piece.job and job.error is not None:  # the later ones go on
-            piece.earlier = [request for request in piece.earlier if request[0] is not job]
+        if piece.earlier and job.error is not None:  # the others go on
+            if job is piece.job:
+                self._blame(piece)
+                piece.again = self.engine.now + min(0.5 * piece.tries, 2.0)
+                self._go_on_with(piece, *piece.earlier.pop())
+            else:
+                piece.earlier = [request for request in piece.earlier if request[0] is not job]
             return
         self.settle(piece, job)
         self.active.remove(piece)
@@ -270,10 +280,15 @@ class Live:
         end, last = engine.pos, self.num
         for number in engine.sessions.listed(self.num):
             piece = self.pieces.get(number)
-            if number != last + 1 or piece is not None and piece.state == "failed":
+            if number != last + 1 or piece is not None and self._lost(piece):
                 return end
             end, last = self.guess(number + 1), number
         return end if engine.sessions.ahead or last == self.num else None
+
+    def _lost(self, piece: Piece) -> bool:
+        """It did not load, or does not while nothing else of its session does."""
+        return piece.state == "failed" or piece.state in ("new", "loading") and piece.feed is not None and (
+            self.engine.sessions.fails(piece.feed))
 
     @property
     def goes_on(self) -> bool:
@@ -292,6 +307,15 @@ class Live:
             return None
         numbers = self.engine.sessions.listed(self.num)
         return next((wanted for wanted, number in enumerate(numbers, self.num + 1) if number != wanted), None)
+
+    @property
+    def borrowed(self) -> bool:
+        """A part before the end of the content at hand still has to be loaded, and only a session that was opened
+        against the ads lists it."""
+        name = self.engine.quality.wanted().name
+        own = {number for feed in self.engine.sessions.feeds() for number in feed.known.get(name, {})}
+        return any(piece.state in ("new", "loading") and number not in own and number < max(own, default=0)
+                   for number, piece in self.pieces.items())
 
     def next_loaded(self) -> Piece | None:
         """The first segment whose time stamps are known."""

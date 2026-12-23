@@ -238,6 +238,8 @@ class Feed:
     failing: float | None = None  # since when none of its segments loads
     served: float = 0.0  # when data of one of them arrived last
     works: bool = False  # one of them has loaded
+    probe: Job | None = None  # a single segment that is tried after all of them failed
+    probe_at: float = 0.0
     ended: bool = False
     step: float = SEGMENT_SECONDS  # length of its segments, the longest of the last ones
 

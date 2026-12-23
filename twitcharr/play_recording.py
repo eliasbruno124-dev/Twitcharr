@@ -77,6 +77,12 @@ class Recording:
                 and self.state in ("closed", "opening", "open"))
 
     @property
+    def arriving(self) -> bool:
+        """The part where the output goes on is on its way."""
+        piece = self.parts.get(self._number(self.at)) if self.at is not None else None
+        return piece is not None and piece.state in ("loading", "loaded", "scaling")
+
+    @property
     def busy(self) -> bool:
         """One request at a time: they share the line."""
         return self.reading is not None or any(piece.state == "loading" for piece in self.parts.values())
@@ -372,7 +378,7 @@ class Recording:
     def choice(self, live: Piece | None) -> Choice | None:
         """What goes out next from here, up to the start of the live content if that is known."""
         engine = self.engine
-        if self.state != "open" or not self.starts:
+        if self.state != "open" or not self.starts or engine.pause is None:  # the last piece may just have ended the break
             return None
         position = self.at
         if position is None:
