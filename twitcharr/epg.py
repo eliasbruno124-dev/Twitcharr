@@ -1036,14 +1036,13 @@ def _link_channels(epg_rows: dict) -> int:
     """Point Twitcharr's channels at their guide rows (`tvg_id` -> EPGData)."""
     from apps.channels.models import Channel
 
-    from .streamlink_setup import managed_channels
+    from .streamlink_setup import own_channels
 
     linked = 0
-    for channel_id, tvg, epg_id in managed_channels().filter(tvg_id__in=list(epg_rows)).values_list(
-        "id", "tvg_id", "epg_data_id"
-    ):
-        if epg_id != epg_rows[tvg].id:
-            linked += Channel.objects.filter(id=channel_id).update(epg_data=epg_rows[tvg])
+    for channel in own_channels():
+        row = epg_rows.get(channel_tvg_id(channel.login))
+        if row is not None and channel.epg_data_id != row.id:
+            linked += Channel.objects.filter(id=channel.id).update(epg_data=row)
     return linked
 
 

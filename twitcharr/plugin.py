@@ -817,16 +817,17 @@ def _gather_entries(settings: dict, *, fresh_schedules: bool = False) -> _Check:
     named = {item["value"] for item in items if item["type"] == "login"}
     now = time.time()
     memory = _lineup_memory(settings, rules)
-    recorded = streamlink_setup.recorded_logins(lineup.channel_ids(memory))
-    kept, waiting = lineup.kept_by_rules(
+    recorded = {c.login for c in streamlink_setup.own_channels(lineup.channel_ids(memory)) if c.recorded}
+    kept, waiting = lineup.kept_channels(
         memory,
         rules=rules,
         found=client.rule_logins,
         failed_rules=client.failed_rules,
         named=named,
+        recorded=recorded,
         now=now,
         in_use=lambda: _logins_in_use(settings, recorded),
-        mistyped=lambda: _maybe_mistyped(client, problems, lineup.newcomers(memory, named)),
+        mistyped=lambda: _maybe_mistyped(client, problems, lineup.newcomers(memory, named), [*logins, *memory]),
     )
     logins += kept
     problems += _not_recordable(settings, logins)
@@ -870,16 +871,20 @@ def _gather_entries(settings: dict, *, fresh_schedules: bool = False) -> _Check:
     return _Check(settled, logins, entries, memory, sorted(client.failed_rules), problems, sorted(waiting))
 
 
-def _maybe_mistyped(client, problems: list[str], new: list[str]) -> bool:
+def _maybe_mistyped(client, problems: list[str], new: list[str], everybody: list[str]) -> bool:
     """Whether an entry of the channels field finds nothing, so that a name missing there may be a typo.
 
-    `new`: names in the field that Twitcharr has not seen before.
+    `new`: names in the field that Twitcharr has not seen before. `everybody`: all names this check asks for, so that
+    it takes one request and not two.
     """
     from . import twitch_api as tw
 
     if client.missing_rules or any(isinstance(problem, tw.Ignored) for problem in problems):
         return True
+    if not new:
+        return False
     try:
+        client.get_users(everybody)
         return len(client.get_users(new)) < len(new)
     except RuntimeError:
         return True  # nobody knows yet
@@ -895,14 +900,9 @@ def _lineup_memory(settings: dict, rules: list[str]) -> dict[str, dict]:
 
 def _known_channels() -> dict[str, tuple[int, float | None]]:
     """login -> (id, number) of the channels Twitcharr has in Dispatcharr."""
-    from . import epg, streamlink_setup
+    from . import streamlink_setup
 
-    return {
-        tvg_id[len(epg.TVG_ID_PREFIX):]: (channel_id, number)
-        for channel_id, tvg_id, number in streamlink_setup.managed_channels()
-        .order_by("-id")
-        .values_list("id", "tvg_id", "channel_number")
-    }
+    return {c.login: (c.id, c.channel_number) for c in reversed(streamlink_setup.own_channels())}
 
 
 def _logins_in_use(settings: dict, recorded: set[str]) -> set[str] | None:
@@ -1016,7 +1016,7 @@ def _write_epg(settings: dict, entries: list[dict], *, keep: set[str] | frozense
     try:
         channels, programmes = epg.write_xmltv(entries, epg.xmltv_path(data_dir), now=now)
     except OSError as exc:  # full disk: channels and guide in the database can still follow Twitch
-        logger.error("Twitcharr could not write its guide file: %s", exc)
+        _warn_of_failure("Writing Twitcharr's guide file", exc)
         channels, programmes = len(entries), 0
     db_result = epg.upsert_db(entries, data_dir, keep=keep, now=now)
     return {
@@ -1412,8 +1412,7 @@ MEDIA_LOGO_RECHECK_SECONDS = 30 * 60
 def _current_channel_logos() -> dict[str, str]:
     from . import streamlink_setup
 
-    channels = streamlink_setup.managed_channels().select_related("logo")
-    return {c.name: c.logo.url for c in channels if c.logo_id and c.logo and c.logo.url}
+    return {c.name: c.logo.url for c in streamlink_setup.own_channels() if c.logo and c.logo.url}
 
 
 def _sync_media_logos(settings: dict, *, force: bool = False) -> dict:
@@ -2150,6 +2149,9 @@ def _guide_semantic_fingerprint(entries: list[dict]) -> str:
             "upcoming": [(entry.get("upcoming") or {}).get("start") or "", entry.get("upcoming_phase") or ""],
             # Switching offline programmes on or off adds or removes guide rows.
             "offline_programmes": bool(entry.get("offline_programmes", True)),
+            # A recorded programme begins with the stream (epg._programme_window). The media server has to know that
+            # before it can record: also when the channel was already live when recording was switched on.
+            "recorded_from": str(entry.get("started_at") or "") if entry.get("live") and entry.get("record") else "",
         })
     payload = json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -2286,6 +2288,16 @@ def _run_scheduled_tick() -> None:
     _upkeep(settings, check)
 
 
+def _warn_of_failure(what: str, error: Exception) -> None:
+    """Log what fails with every check once per hour: a full disk or an outage would fill the log with tracebacks."""
+    from django.db import InterfaceError, OperationalError
+
+    from .twitch_api import warn_rarely
+
+    outage = isinstance(error, (OSError, RuntimeError, OperationalError, InterfaceError))
+    warn_rarely(f"{what}:{type(error).__name__}", 3600, "%s failed: %s", what, error, exc_info=not outage)
+
+
 def _live_check(settings: dict) -> _Check | None:
     """Ask Twitch and bring Dispatcharr in line; None when this process has nothing to follow up on."""
     from . import epg, lineup
@@ -2334,7 +2346,7 @@ def _live_check(settings: dict) -> _Check | None:
                 state["media_refresh_owed"] = True
         return check
     except Exception as e:
-        logger.exception("Scheduled Twitcharr refresh failed")
+        _warn_of_failure("Twitcharr check", e)
         with contextlib.suppress(OSError), _schedule_state(settings) as state:  # full disk: nothing to note it in
             state.update({
                 "last_epg_status": "error",
@@ -2396,12 +2408,12 @@ def _serve_media_server(settings: dict, check: _Check) -> None:
             return  # switched off meanwhile: a recording started now would never be ended
         try:
             _sync_recordings(settings, check, new_guide=progress == "done")
-        except Exception:
-            logger.exception("Twitcharr DVR recording update failed")
+        except Exception as e:
+            _warn_of_failure("Twitcharr recording update", e)
         # Channel items get recreated by a guide refresh, so check them all then.
         _sync_media_logos(settings, force=progress == "done")
-    except Exception:
-        logger.exception("Twitcharr media-server update failed")
+    except Exception as e:
+        _warn_of_failure("Twitcharr media-server update", e)
     finally:
         _release_job_lock(lock)
 
@@ -2420,8 +2432,8 @@ def _upkeep(settings: dict, check: _Check) -> None:
         ):
             try:
                 job(settings, check)
-            except Exception:
-                logger.exception("Scheduled %s failed", name)
+            except Exception as e:
+                _warn_of_failure(f"Twitcharr {name}", e)
     finally:
         _release_job_lock(lock)
 
@@ -2540,8 +2552,8 @@ def _scheduler_loop() -> None:
         except ImportError as exc:
             logger.info("Twitcharr scheduler exiting after plugin reload: %s", exc)
             return
-        except Exception:
-            logger.exception("Twitcharr scheduler tick failed")
+        except Exception as e:
+            _warn_of_failure("Twitcharr scheduler tick", e)
         finally:
             try:
                 from django.db import close_old_connections

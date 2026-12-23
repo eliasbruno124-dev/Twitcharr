@@ -340,7 +340,7 @@ class TwitchClient:
                 started_at=_text(stream.get("createdAt")),
                 viewer_count=viewers if isinstance(viewers, int) else 0,
             )
-            if game_id:
+            if game_id and game_name:
                 lost.discard("game")
         if lost:
             self.gaps[login] = {name for detail in lost for name in _DETAILS[detail]}
@@ -422,13 +422,29 @@ def _without_detail_errors(item: Any) -> tuple[Any, set[str]]:
         return item, set()
     errors, lost = [], set()
     for error in item["errors"]:
-        path = error.get("path") if isinstance(error, dict) else None
-        details = {str(step) for step in path} & _DETAILS.keys() if isinstance(path, list) else set()
-        if details and path[0] == "user":
-            lost |= details
+        detail = _lost_detail(error, item.get("data"))
+        if detail:
+            lost.add(detail)
         else:
             errors.append(error)
     return {**item, "errors": errors}, lost
+
+
+def _lost_detail(error: Any, data: Any) -> str:
+    """The detail that is missing because of this error. "" = there is more missing.
+
+    GraphQL may leave out everything around a field it could not look up: then "stream" is null, but not offline.
+    """
+    path = error.get("path") if isinstance(error, dict) else None
+    if not isinstance(path, list) or path[:1] != ["user"]:
+        return ""
+    for step in map(str, path):
+        if not isinstance(data, dict):
+            return ""
+        if step in _DETAILS:
+            return step
+        data = data.get(step)
+    return ""
 
 
 def _answer_data(item: Any) -> dict:
@@ -451,7 +467,7 @@ def _text(value: Any, limit: int = 0) -> str:
 _warned: dict[str, float] = {}
 
 
-def warn_rarely(key: str, every: float, text: str, *args: Any) -> None:
+def warn_rarely(key: str, every: float, text: str, *args: Any, exc_info: bool = False) -> None:
     """Log once per `every` seconds: the same wrong name comes back with every check, 2880 times a day."""
     now = time.time()
     if 0 <= now - _warned.get(key, 0) < every:
@@ -459,7 +475,7 @@ def warn_rarely(key: str, every: float, text: str, *args: Any) -> None:
     if len(_warned) > 2000:
         _warned.clear()
     _warned[key] = now
-    logger.warning(text, *args)
+    logger.warning(text, *args, exc_info=exc_info)
 
 
 # ---------------------------------------------------------------------------
