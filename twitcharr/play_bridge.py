@@ -123,9 +123,10 @@ class Bridge:
         if engine.sessions.back and not engine.live.gap_ahead and not engine.live.borrowed:
             return  # the break is over
         feed, enough = self.feed, self.enough
-        only_its_ads = feed is not None and feed.after_ads is None  # they are over, but nothing follows yet
+        # The ads of this one are over, but nothing follows.
+        stuck = feed is not None and feed.after_ads is None and engine.now - feed.fresh > feed.step + 1.0
         for other in self.feeds:
-            helps = other is feed or feed is None or only_its_ads or not enough and other.answered is None
+            helps = other is feed or feed is None or stuck or not enough and other.answered is None
             if helps and self._worth_asking(other):
                 engine.sessions.ask(other, engine.quality.wanted())
         while not enough and self._open_next():
