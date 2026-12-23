@@ -103,15 +103,19 @@ class Twitch:
 
     # live ----------------------------------------------------------------------------
 
-    def open(self, login: str, *, player_type: str = "site", via: str = "", timeout: float = 8.0) -> Session:
-        """A new live session. `via` is an HTTP proxy for the playlist; the token is always fetched directly."""
+    def open(self, login: str, *, player_type: str = "site", platform: str = "web", via: str = "",
+             timeout: float = 8.0) -> Session:
+        """A new live session. `player_type` and `platform` say what is asking, Twitch decides about the ads by that.
+        `via` is an HTTP proxy: Twitch notes in the token which address has asked for it."""
         login = _checked(login or self._login)
         deadline = time.monotonic() + timeout
-        value, signature = self._token(deadline, player_type, login=login)
-        master = self._usher(f"/api/v2/channel/hls/{login}.m3u8",
-                             {"sig": signature, "token": value, "fast_bread": "true"}, deadline, via, live=True)
-        label = f"{player_type} via proxy" if via else player_type
-        return Session(label, login, master.variants, via, time.time(), master.country)
+        value, signature = self._token(deadline, player_type, platform, login=login, via=via)
+        access = {"sig": signature, "token": value, "fast_bread": "true"}
+        if platform != "web":
+            access["player_type"] = player_type
+        master = self._usher(f"/api/v2/channel/hls/{login}.m3u8", access, deadline, via, live=True)
+        label = player_type if platform == "web" else f"{player_type} on {platform}"
+        return Session(f"{label} via proxy" if via else label, login, master.variants, via, time.time(), master.country)
 
     # recording -------------------------------------------------------------------------
 
@@ -136,12 +140,12 @@ class Twitch:
 
     # Twitch's answers --------------------------------------------------------------------
 
-    def _ask(self, name: str, query: str, variables: dict, wanted: str, deadline: float) -> dict | None:
+    def _ask(self, name: str, query: str, variables: dict, wanted: str, deadline: float, via: str = "") -> dict | None:
         """One object of a GraphQL answer; None if Twitch knows nothing by that name."""
         try:
             answer = self._http.post_json(
                 GQL_URL, {"operationName": name, "query": query, "variables": variables}, timeout=_left(deadline),
-                headers={"Client-ID": CLIENT_ID, **WEB_PLAYER})
+                headers={"Client-ID": CLIENT_ID, **WEB_PLAYER}, via=via)
         except HttpStatus as exc:
             raise Temporary(f"Twitch's API answers HTTP {exc.status}") from None
         data = answer.get("data") if isinstance(answer, dict) else None
@@ -153,11 +157,12 @@ class Twitch:
             raise Temporary("Twitch's API gave no usable answer")
         return None
 
-    def _token(self, deadline: float, player_type: str, *, login: str = "", video: str = "") -> tuple[str, str]:
+    def _token(self, deadline: float, player_type: str, platform: str = "web", *, login: str = "", video: str = "",
+               via: str = "") -> tuple[str, str]:
         token = self._ask("PlaybackAccessToken_Template", TOKEN_QUERY, {
             "isLive": bool(login), "login": login, "isVod": bool(video), "vodID": video,
-            "playerType": player_type, "platform": "web",
-        }, "streamPlaybackAccessToken" if login else "videoPlaybackAccessToken", deadline)
+            "playerType": player_type, "platform": platform,
+        }, "streamPlaybackAccessToken" if login else "videoPlaybackAccessToken", deadline, via)
         if token is None:
             if login:
                 raise Offline("there is no such channel")
@@ -376,7 +381,6 @@ def player_settings(data_dir: str, config_path: str) -> dict:
 
     adblock           bridge ads with another source (default True)
     http_proxies      own HTTP proxies, "http://[user:password@]host:port"
-    public_proxies    HTTP proxies of ttv.lol for ad breaks, written the same way
     playlist_proxies  entries of twitch-proxy-playlist, for open_with_streamlink()
     live_edge         segments behind live at the start (hls-live-edge)
     behind            seconds behind the newest data at which Dispatcharr lets a new viewer start
@@ -394,6 +398,5 @@ def player_settings(data_dir: str, config_path: str) -> dict:
             edge = int(value[:4])
     behind = stored.get("behind")
     return {"adblock": stored.get("adblock") is not False, "http_proxies": _addresses(stored.get("http_proxies")),
-            "public_proxies": _addresses(stored.get("public_proxies")),
             "playlist_proxies": _config_values(config_path, "twitch-proxy-playlist"), "live_edge": edge,
             "behind": float(behind) if isinstance(behind, int | float) and 0 <= behind <= 600 else BEHIND}

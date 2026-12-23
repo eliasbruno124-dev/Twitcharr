@@ -135,7 +135,8 @@ class World:
     def _session(self, job: Job, source: Source) -> Session:
         if source.streamlink:
             return self.twitch.open_with_streamlink(self.login, proxy=source.proxy, timeout=job.limit)
-        return self.twitch.open(self.login, player_type=source.player_type, via=source.via, timeout=job.limit)
+        return self.twitch.open(self.login, player_type=source.player_type, platform=source.platform, via=source.via,
+                                timeout=job.limit)
 
     def _playlist(self, job: Job, session: Session, variant: Variant, via: str) -> Playlist:
         return self._read(variant.url, job.limit, via)
@@ -344,7 +345,7 @@ class Notes:
                 session = Session("the last stream", str(stored["login"]), variants, "", float(stored["opened"]))
             mbps = stored.get("mbps") if 0 <= age < RESTART_SECONDS else None
             known = Known(session if session and session.variants else None, pictures, float(mbps) if mbps else None,
-                          float(stored.get("delay") or 0.0))
+                          float(stored.get("delay") or 0.0), stored.get("proxied") is True)
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
             pass  # written by another version
         return known
@@ -354,7 +355,7 @@ class Notes:
             return
         self._write(self.path, {
             "version": 1, "saved": time.time(), "login": session.login, "opened": session.opened, "mbps": mbps,
-            "variants": [asdict(variant) for variant in session.variants],
+            "variants": [asdict(variant) for variant in session.variants], "proxied": bool(session.via),
             "pictures": {name: asdict(picture) for name, picture in pictures.items()}, "delay": round(delay, 1),
         })
 

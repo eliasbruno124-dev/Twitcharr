@@ -208,6 +208,11 @@ class Live:
         return end if engine.sessions.ahead or last == self.num else None
 
     @property
+    def goes_on(self) -> bool:
+        """As far as is known the live content continues what went out. After a start with the recording nobody knows."""
+        return not self.gap_ahead and (self.engine.pos is None or self.anchor is not None)
+
+    @property
     def gap_ahead(self) -> bool:
         """The content at hand has a hole that is still to come."""
         numbers = self.engine.sessions.listed(self.num)
@@ -273,8 +278,7 @@ class Live:
         if (self.anchor is not None and before is not None and abs(start - before) > AXIS_SECONDS
                 and abs(start - near(self.guess(piece.num), start)) > AXIS_SECONDS):
             engine.clock.reset()  # the encoder was restarted
-        if not piece.feed.bridge or engine.clock.lag is None:  # nobody asks often enough there to tell
-            engine.clock.note(piece.seen, start + piece.length)
+        engine.clock.note(piece.seen, start + piece.length)
         self.anchor = (piece.num, start)
         if piece.segment.date is not None:
             self.dated = (piece.num, piece.segment.date, piece.segment.duration)

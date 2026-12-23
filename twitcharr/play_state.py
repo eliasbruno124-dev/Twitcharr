@@ -215,7 +215,7 @@ class Feed:
     session: Session
     opened: float
     via: str = ""  # proxy for its playlists
-    bridge: bool = False  # only for ad breaks (play_bridge)
+    kind: int | None = None  # of a session against an ad (play_bridge), None = one like any other
     watch: AdWatch = field(default_factory=AdWatch)
     known: dict[str, dict[int, Segment]] = field(default_factory=dict)  # quality -> live number -> segment
     read: str = ""  # quality of the playlist that was read last
@@ -326,6 +326,7 @@ class Source:
 
     label: str
     player_type: str = "site"
+    platform: str = "web"
     via: str = ""  # HTTP proxy
     streamlink: bool = False
     proxy: str = ""  # playlist proxy, only together with Streamlink
@@ -339,3 +340,4 @@ class Known:
     pictures: dict[str, Picture] = field(default_factory=dict)  # quality -> picture
     mbps: float | None = None  # what the line carried when a stream had to start again just now
     delay: float = 0.0  # so much longer than usual the parts of the recording took
+    proxied: bool = False  # the session was opened over an own proxy

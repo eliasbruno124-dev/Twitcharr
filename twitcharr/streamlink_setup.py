@@ -148,18 +148,15 @@ def new_viewers_behind() -> float:
         return 6.0
 
 
-def write_player_settings(data_dir: str, *, adblock: bool, http_proxies: list[str], public_proxies: list[str],
-                          behind: float) -> bool:
+def write_player_settings(data_dir: str, *, adblock: bool, http_proxies: list[str], behind: float) -> bool:
     """Settings the player reads at every stream start; True when the file changed.
 
-    `public_proxies`: HTTP proxies of ttv.lol for ad breaks.
     `behind`: Dispatcharr lets a new viewer start so many seconds behind the newest data.
     """
     return write_if_changed(
         os.path.join(data_dir, PLAYER_SETTINGS_FILENAME),
-        json.dumps({"version": 1, "adblock": bool(adblock), "http_proxies": list(http_proxies),
-                    "public_proxies": list(public_proxies), "behind": behind}),
-        secret="@" in "".join([*http_proxies, *public_proxies]),
+        json.dumps({"version": 1, "adblock": bool(adblock), "http_proxies": list(http_proxies), "behind": behind}),
+        secret="@" in "".join(http_proxies),
     )
 
 

@@ -26,15 +26,15 @@ REMEMBER_SECONDS = 120.0
 # December 2026).
 SPARE_SECONDS = 300.0
 MAX_SPARES = 3
-# During an ad break another session is tried at once, the next one after this time, then after twice as long and so on,
-# and only where that can help. A stream that begins with an ad tries so many at once: often one of them has none.
+# How to open one, best first: what the player calls itself, "" = Streamlink does it. The next way is taken when one
+# fails. An embedded player gets fewer ads than the website.
+WAYS = ("embed", "popout", "", "site")
+# During an ad break another one of the own proxies is tried at once. When nothing else helps the next one follows after
+# this time, then after twice as long and so on. The sessions without a proxy are up to `play_bridge`.
 HELPER_SECONDS = 15.0
-HELPERS_AT_START = 2
 # How often a session is asked whether its ad is over: the one in front, the others.
 AD_POLL_SECONDS = 1.5
 AD_POLL_SPARE_SECONDS = 3.0
-# A playlist over a public proxy takes about a second, and the segment one more.
-BRIDGE_SECONDS = 4.0
 # A break that does not end: something else is wrong, look for a new session.
 LONG_BREAK_SECONDS = 180.0
 # Live numbers start again with each broadcast. The dates of two sessions differ by about a second.
@@ -85,17 +85,11 @@ class Sessions:
             return "its playlist has nothing new"
         return ""
 
-    def _patience(self, feed: Feed) -> tuple[float, float]:
+    @staticmethod
+    def _patience(feed: Feed) -> tuple[float, float]:
         """Longest time without an answer and without anything new. A channel with long segments is asked less often."""
         stale = AD_STALE_SECONDS if feed.ahead else STALE_SECONDS
-        return max(ANSWER_SECONDS, 2.0 + max(feed.step, self._interval(feed, feed.step))), max(
-            stale, 1.5 * feed.step + 3.0)
-
-    def _interval(self, feed: Feed, step: float) -> float:
-        """From a new segment in its playlist to the next request, on a channel with segments of `step` seconds."""
-        usual = max(1.0, 0.95 * step)
-        # Over a public proxy every second segment is early enough, if there is time to load it.
-        return max(usual, min(2 * usual, self.engine.hold - BRIDGE_SECONDS)) if feed.bridge else usual
+        return max(ANSWER_SECONDS, feed.step + 2.0), max(stale, 1.5 * feed.step + 3.0)
 
     def delivers(self, feed: Feed) -> bool:
         """It lists content, and no ad comes next."""
@@ -130,7 +124,7 @@ class Sessions:
         anew = next((feed for feed in [*self.feeds(), *self.engine.bridge.feeds]
                      if self.delivers(feed) and self._counts_anew(feed)), None)
         if anew is not None:
-            if not anew.bridge:
+            if anew.kind is None:
                 self.main = anew  # the next start goes on with it
             self.engine.restart("the channel has begun a new broadcast")
             return
@@ -169,14 +163,13 @@ class Sessions:
             if engine.now < self.open_at and (why != "ads" or self.failures):
                 engine.later(self.open_at)
                 return
-            for _ in range(HELPERS_AT_START if why == "ads" and not engine.played else 1):
-                self._open(self._source(why))
+            self._open(self._source())
         job, source = self.opening[0]
         if len(self.opening) == 1 and source.via and all(feed.answered is None for feed in self.feeds()):
             # A proxy may be slow or dead: at the start the direct way begins next to it.
             engine.later(job.started + HUNG_SECONDS)
             if engine.now >= job.started + HUNG_SECONDS:
-                self._open(Source("Twitch directly"))
+                self._open(Source("Twitch directly", WAYS[0]))
 
     def _wanted(self) -> str:
         """Why another session is needed: "start", "trouble", "ads", or "" for not at all."""
@@ -196,31 +189,28 @@ class Sessions:
         engine.later(min(main.answered + answer, main.fresh + stale))
         if not main.ahead:
             return ""
-        # Every direct session gets the same mid-roll, and a new one starts with an ad of its own: only a proxy helps,
-        # or a second try when a stream begins with an ad.
-        pause = engine.pause
-        useful = pause is not None and (
-            engine.options.adblock and bool(engine.options.proxies)
-            or pause.first and engine.recording.state == "none" and engine.bridge.feed is None
-            or engine.now - pause.began > LONG_BREAK_SECONDS)
-        if not useful:
+        pause, options = engine.pause, engine.options
+        if pause is None:
+            return ""
+        helped = engine.recording.helps or engine.bridge.feed is not None
+        others = options.adblock and options.proxies and not (self.helpers and helped)
+        if not others and engine.now - pause.began <= LONG_BREAK_SECONDS:
             return ""
         if engine.now < self.helper_at:
             engine.later(self.helper_at)
             return ""
         return "ads"
 
-    def _source(self, why: str) -> Source:
+    def _source(self) -> Source:
         options = self.engine.options
-        if self.failures % 3 == 2:
+        way = WAYS[self.failures % len(WAYS)]
+        if not way:
             proxies = options.playlist_proxies if options.adblock else []
             return Source("Streamlink", streamlink=True, proxy=proxies[self.count % len(proxies)] if proxies else "")
-        second_at_start = why == "ads" and not self.engine.played and self.helpers % 2
-        if options.adblock and options.proxies and not self.failures and not second_at_start:
+        if options.adblock and options.proxies and not self.failures:
             which = self.count % len(options.proxies)
-            return Source(f"proxy {which + 1}", via=options.proxies[which])
-        kinds = ("site", "popout", "embed")
-        return Source("Twitch directly", player_type=kinds[self.count % len(kinds)] if why == "ads" else "site")
+            return Source(f"proxy {which + 1}", way, via=options.proxies[which])
+        return Source("Twitch directly", way)
 
     def ads_begin(self) -> None:
         self.helpers, self.helper_at = 0, self.engine.now
@@ -301,7 +291,7 @@ class Sessions:
         if job.error is not None:
             feed.errors += 2 if job.gone else 1
             feed.next_poll = now + min(0.5 * feed.errors, 3.0)
-            if not feed.bridge:
+            if feed.kind is None:
                 engine.quality.failed(quality)
             return
         if job.started < feed.asked:
@@ -319,8 +309,8 @@ class Sessions:
         # None = this quality is listed a little later than the one before.
         segment = feed.known[quality.name].get(feed.newest) if fresh else None
         if segment is not None:
-            feed.next_poll = (job.started if feed.bridge else now) + self._interval(feed, step)
-            if segment.date is not None and not feed.bridge:
+            feed.next_poll = now + max(1.0, 0.95 * step)
+            if segment.date is not None:
                 self.dates.note(feed.seen[feed.newest], segment.date + segment.duration)
         elif feed.ahead and feed.watch.room <= JOIN:  # otherwise content comes first
             feed.next_poll = now + (AD_POLL_SECONDS if feed is self.main else AD_POLL_SPARE_SECONDS)

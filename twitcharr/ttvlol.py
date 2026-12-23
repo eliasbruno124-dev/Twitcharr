@@ -89,15 +89,6 @@ def parse_proxy_list(text: str) -> list[str]:
     return proxies
 
 
-def listed_proxies(data_dir: str) -> list[str]:
-    """What the list named when it was downloaded last."""
-    try:
-        with open(os.path.join(data_dir, PROXY_LIST_FILENAME), encoding="utf-8", errors="replace") as f:
-            return parse_proxy_list(f.read(MAX_PROXY_LIST_BYTES))
-    except OSError:
-        return []
-
-
 def project_proxies(data_dir: str, *, now: float | None = None) -> list[str]:
     """The streamlink-ttvlol project's public proxy list, refreshed daily.
 
@@ -122,7 +113,11 @@ def project_proxies(data_dir: str, *, now: float | None = None) -> list[str]:
         except (requests.RequestException, OSError, ValueError) as exc:
             logger.info("Could not download the ttv.lol proxy list: %s", exc)
             _remember(data_dir, proxy_list_retry_at=int(now) + RETRY_SECONDS)
-    return listed_proxies(data_dir)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return parse_proxy_list(f.read(MAX_PROXY_LIST_BYTES))
+    except OSError:
+        return []
 
 
 def plugin_dir(data_dir: str) -> str:

@@ -12,8 +12,8 @@ time.
 - The "Ad break" card appears when an ad is the reason that nothing continues and the viewers would run dry
   (`Reserve`), not before.
 
-The parts: `play_sessions` (sessions and playlists), `play_live` (live segments), `play_recording` (the same content
-without ads, a little later), `play_bridge` (the same content over a proxy), `play_format` (quality and picture format),
+The parts: `play_sessions` (sessions and playlists), `play_live` (live segments), `play_bridge` (more sessions during an
+ad break), `play_recording` (the same content without ads, a little later), `play_format` (quality and picture format),
 `play_card` (the card).
 """
 from __future__ import annotations
@@ -90,7 +90,6 @@ class Options:
     edge: int = 10  # a new stream starts this many segments of the usual length before the newest one
     adblock: bool = True
     proxies: list[str] = field(default_factory=list)  # HTTP proxies
-    public_proxies: list[str] = field(default_factory=list)  # HTTP proxies of others, only for ad breaks
     playlist_proxies: list[str] = field(default_factory=list)  # only for Streamlink
     behind: float = 6.0  # Dispatcharr lets a new viewer start this far behind the newest data (a setting there)
     known: Known = field(default_factory=Known)
@@ -147,11 +146,12 @@ class Engine:
     def run(self) -> int:
         """Play until the broadcast ends. 0 = it ended, 1 = nothing could be played."""
         self.quality.begin()
-        known = self.options.known.session
-        if known is not None:
-            # The session of a few minutes ago still works, and it has its first ad behind it.
-            proxies = self.options.proxies if self.options.adblock else []
-            self.sessions.main = Feed("the session of the last stream", known, self.now, via=proxies[0] if proxies else "")
+        known, proxies = self.options.known, self.options.proxies if self.options.adblock else []
+        if known.session is not None and (known.proxied or not proxies):
+            # The session of a few minutes ago still works, and it has its first ad behind it. With an own proxy that
+            # only goes for one opened over it: the others get the ads of this address.
+            self.sessions.main = Feed("the session of the last stream", known.session, self.now,
+                                      via=proxies[0] if proxies else "")
             self.sessions.open_at = self.now + 0.5
         while self.code is None:
             self.now = self.world.now()
@@ -161,13 +161,13 @@ class Engine:
             self.quality.plan()
             self.live.plan()
             self._watch_ads()
-            self.recording.plan()
             self.bridge.plan()
+            self.recording.plan()
             self.quality.convert()
             self._write()
-            self.card.plan()
             self._check_end()
             if self.code is None:
+                self.card.plan()
                 self.world.wait(max(0.0, self.wake - self.world.now()))
         for job, _ in self.jobs:
             self.world.cancel(job)
@@ -314,7 +314,10 @@ class Engine:
         self.world.write(piece.data, info, info.start + choice.begin if choice.begin > 0.001 else None,
                          info.start + choice.finish if choice.finish < piece.length - 0.001 else None, over)
         self.reserve.step = self.sessions.step
-        self.reserve.wrote(self.now, seconds, over, usual=usual and (self.pause is None or not self.played))
+        pause = self.pause
+        # A stream that begins with an ad, but has another session at once, runs like any other.
+        normal = pause is None or not self.played or pause.first and not recorded and not pause.card
+        self.reserve.wrote(self.now, seconds, over, usual=usual and normal)
         if not self.played:
             self.played = True
             self.log(f"stream runs after {self.now - self.began:.1f} s with {piece.variant.name} from "
@@ -329,8 +332,7 @@ class Engine:
         else:
             if self.pause is not None and before is not None and JOIN < start + choice.begin - before < AXIS_SECONDS:
                 self.pause.missing += start + choice.begin - before
-            if piece.feed.bridge and self.pause is not None:
-                self.bridge.used = True
+            if self.pause is not None and piece.feed.kind is not None and piece.num not in self.sessions.main.seen:
                 self.pause.bridged += seconds
             self.live.wrote(piece, before)
             self.recording.reset()
@@ -369,11 +371,9 @@ class Engine:
         self.sessions.remember_at = self.now  # with what the recording has shown
         self.card.clear()
         parts = [f"{seconds:.0f} s {name}" for seconds, name in
-                 ((pause.recorded, "from the recording"), (pause.bridged, "over a ttv.lol proxy"),
-                  (pause.card, "of the card")) if seconds >= 0.5]
-        if not parts:
-            parts = [f"{pause.missing:.0f} s are missing" if pause.missing >= 0.5 else "nothing is missing"]
-        self.log(f"ad break over, the live stream goes on ({' and '.join(parts)})")
+                 ((pause.bridged, "from another session"), (pause.recorded, "from the recording"),
+                  (pause.card, "of the card"), (0.0 if pause.card else pause.missing, "are missing")) if seconds >= 0.5]
+        self.log(f"ad break over, the live stream goes on ({' and '.join(parts) or 'nothing is missing'})")
 
     # --- the end ---------------------------------------------------------------------------------------------
 
@@ -386,13 +386,16 @@ class Engine:
 
     def _check_end(self) -> None:
         main = self.sessions.main
-        waiting = any(piece.state != "failed" for piece in self.live.pieces.values())
-        if main is not None and main.ended and not waiting:
+        # A session plays its ads to the end, also when the broadcast has ended: look at the one that the content comes
+        # from as well.
+        front = main if main is None or not main.ahead else self.live.source or main
+        waiting = any(piece.state != "failed" for piece in self.live.pieces.values()) or self.has_next()
+        if front is not None and (front.ended or main.ended) and not waiting:
             self.log("the broadcast is over, the stream ends")
             self.code = 0 if self.played else 1
         elif len(self.sessions.offline) >= OFFLINE_ANSWERS and not waiting and (
-                main is None or self.sessions.trouble(main)):
-            quiet_until = main.fresh + OFFLINE_SECONDS if main is not None and self.played else self.now
+                front is None or self.sessions.trouble(front)):
+            quiet_until = front.fresh + OFFLINE_SECONDS if front is not None and self.played else self.now
             if self.now >= quiet_until:
                 self.log("the channel is offline, the stream ends")
                 self.code = 0 if self.played else 1

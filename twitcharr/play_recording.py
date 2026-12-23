@@ -107,8 +107,8 @@ class Recording:
                 self.state = "opening"
                 engine.start("archive", limit=ARCHIVE_LIMIT, done=self._opened)
         elif self.state == "open":
-            if engine.bridge.feed is not None and not engine.live.gap_ahead:
-                return  # that one has what comes next
+            if engine.live.goes_on and (engine.sessions.back or engine.bridge.holds):
+                return
             self._follow_quality()
             if self.taken is None or self.taken < engine.pause.began - 1.0:
                 self._load_index()  # the one from the last ad break says nothing about now
@@ -231,7 +231,7 @@ class Recording:
             piece = self.parts[number]
             if piece.info is not None:
                 inside = stamp - piece.start(stamp)
-                if -JOIN <= inside <= piece.length + JOIN:
+                if -JOIN <= inside <= piece.length + JOIN and not self._elsewhere(self.starts[number] + inside, expected):
                     return self.starts[number] + inside
         return None
 
@@ -260,6 +260,8 @@ class Recording:
             return self.starts[self.hint]
         expected = self._expected(stamp)
         by_parts = None if self.offset is None else stamp - near(self.offset, stamp - self.total)
+        if by_parts is not None and self._elsewhere(by_parts, expected):
+            by_parts = None
         for position in (by_parts, expected) if self.lead is None else (expected, by_parts):
             if position is not None and self._plausible(position):
                 # The first part loaded tells exactly where things lie, so better a wrong one now than waiting for the
@@ -267,6 +269,10 @@ class Recording:
                 return position if self.offset is not None else min(position, self.starts[-1])
         published = stamp + (self.engine.clock.lag or 0.0)
         return min(self.total + PART_SECONDS, max(0.0, self.total + published - self.taken + BEHIND_SECONDS))
+
+    def _elsewhere(self, position: float, expected: float | None) -> bool:
+        """The same time stamps from before the encoder was started again."""
+        return expected is not None and self._plausible(expected) and abs(position - expected) > LEAD_SECONDS
 
     def _plausible(self, position: float) -> bool:
         """The output is never far from the end of the recording."""
