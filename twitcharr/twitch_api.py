@@ -489,11 +489,11 @@ _CHANNEL_PAGES = frozenset((
     "video", "videos",
 ))
 
-# The languages Twitch sorts streams by. An unknown one makes Twitch reject the whole question.
+# The languages Twitch sorts streams by (each asked in December 2026). An unknown one makes Twitch reject the whole
+# question, also pt-br, en-gb, es-mx and zh-tw: such streams are listed under pt, en, es and zh.
 _LANGUAGES = frozenset((
-    "ar", "asl", "bg", "ca", "cs", "da", "de", "el", "en", "en-gb", "es", "es-mx", "fi", "fr", "hi", "hu", "id", "it",
-    "ja", "ko", "ms", "nl", "no", "other", "pl", "pt", "pt-br", "ro", "ru", "sk", "sv", "th", "tl", "tr", "uk", "vi",
-    "zh", "zh-hk", "zh-tw",
+    "ar", "asl", "bg", "ca", "cs", "da", "de", "el", "en", "es", "fi", "fr", "hi", "hu", "id", "it", "ja", "ko", "ms",
+    "nl", "no", "other", "pl", "pt", "ro", "ru", "sk", "sv", "th", "tl", "tr", "uk", "vi", "zh", "zh-hk",
 ))
 _LANGUAGE_NAMES = {
     "br": "pt", "chinese": "zh", "cn": "zh", "cz": "cs", "deutsch": "de", "dk": "da", "dutch": "nl", "english": "en",
@@ -531,7 +531,7 @@ def _rule_request(item: dict) -> dict:
     if item["type"] == "search":
         return {"operationName": "TwitcharrSearchChannels", "query": SEARCH_CHANNELS_QUERY,
                 "variables": {"query": item["value"], "limit": limit}}
-    # Twitch writes pt-br as PT_BR.
+    # Twitch writes zh-hk as ZH_HK.
     languages = [code.replace("-", "_").upper() for code in item.get("languages") or ()]
     return {"operationName": "TwitcharrTopStreams", "query": TOP_STREAMS_QUERY,
             "variables": {"limit": limit, "languages": languages or None}}
@@ -721,9 +721,10 @@ def _parse_title_rule(text: str, report: Callable[[str], None]) -> list[dict]:
 
 
 def _language(code: str) -> str:
-    """Twitch's own code for `code` ("pt_BR" -> "pt-br", "german" -> "de"), "" if it has none."""
+    """Twitch's own code for `code` ("pt-BR" -> "pt", "german" -> "de"), "" if it has none."""
     code = code.lower().replace("_", "-")
-    return code if code in _LANGUAGES else _LANGUAGE_NAMES.get(code, "")
+    known = (code, _LANGUAGE_NAMES.get(code, ""), code.split("-")[0])
+    return next((language for language in known if language in _LANGUAGES), "")
 
 
 def _parse_top_rule(text: str, report: Callable[[str], None]) -> list[dict] | None:

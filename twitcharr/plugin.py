@@ -609,16 +609,21 @@ _stable_dir_ready = ""
 
 def _data_dir(settings: dict) -> str:
     raw = (settings.get("data_dir") or "").strip()
-    if raw and os.path.normpath(raw) != LEGACY_DATA_DIR:
-        return raw  # chosen by the user
-    return _stable_data_dir()
+    if not raw or os.path.normpath(raw) == LEGACY_DATA_DIR:
+        return _stable_data_dir(LEGACY_DATA_DIR)
+    plugin_dir = os.path.dirname(os.path.abspath(__file__))
+    if os.path.commonpath((plugin_dir, os.path.abspath(raw))) == plugin_dir:
+        # An update of the plugin replaces its folder, and everything Twitcharr knew was gone.
+        return _stable_data_dir(raw)
+    return raw  # chosen by the user
 
 
-def _stable_data_dir() -> str:
+def _stable_data_dir(old: str) -> str:
     """`_data/<plugin>` next to the plugin folders: survives container and plugin updates.
 
     The same folder as context["data_dir"] on Dispatcharr >= 0.34. Built here
-    because the scheduler gets no context and older versions pass none.
+    because the scheduler gets no context and older versions pass none. What an
+    earlier version left in the folder `old` is taken over once.
     """
     global _stable_dir_ready
     plugin_dir = os.path.dirname(os.path.abspath(__file__))
@@ -632,10 +637,12 @@ def _stable_data_dir() -> str:
     try:
         with contextlib.suppress(OSError):  # some network file systems have no locks
             fcntl.flock(fd, fcntl.LOCK_EX)
-        if os.path.isdir(LEGACY_DATA_DIR) and not os.path.exists(os.path.join(target, STATE_FILENAME)):
-            _copy_legacy_data(LEGACY_DATA_DIR, target)
+        if os.path.exists(os.path.join(old, STATE_FILENAME)) and not os.path.exists(
+            os.path.join(target, STATE_FILENAME)
+        ):
+            _copy_legacy_data(old, target)
     except OSError:
-        logger.warning("Twitcharr could not take over its data from %s", LEGACY_DATA_DIR, exc_info=True)
+        logger.warning("Twitcharr could not take over its data from %s", old, exc_info=True)
     finally:
         os.close(fd)
     _stable_dir_ready = target
@@ -1215,7 +1222,8 @@ def _run_sync_channels(settings: dict, progress: Callable[[int, str], None] = _n
     progress(60, f"Updating {len(check.entries)} channels and their guide")
     result = _write_lineup(settings, check)
     _remember_sync(settings, check, result)
-    progress(90, "Telling the media server")
+    if _media_server_configured(settings):
+        progress(90, "Telling the media server")
     return _finish_action(settings, check, result)
 
 
