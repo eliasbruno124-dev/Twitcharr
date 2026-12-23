@@ -11,6 +11,7 @@ Only the standard library. No exception text names an address, a proxy or its pa
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import http.client
 import io
@@ -506,6 +507,7 @@ class _Link:
         self.address = address
         self.patience: float | None = None  # until then the next byte has to arrive
         self.idle_since = 0.0
+        self.used = False  # it has carried a request
         self.reader = _Reader(_Socket(self), CHUNK)
 
     def makefile(self, *_args) -> _Reader:
@@ -524,10 +526,21 @@ class _Link:
         return response
 
     def usable(self) -> bool:
-        """Nothing may arrive on an idle connection; if something does, it is the server closing it."""
+        """Nothing may arrive on an idle connection; if something does, it is the server closing it. Only TLS itself may
+        have something to say, above all right after the connection was set up (session tickets)."""
         poll = select.poll()
         poll.register(self.sock, select.POLLIN)
-        return not poll.poll(0)
+        if not poll.poll(0):
+            return True
+        if isinstance(self.sock, ssl.SSLSocket):
+            self.sock.settimeout(0)
+            try:
+                self.sock.recv(1)
+            except ssl.SSLWantReadError:
+                return True
+            except OSError:
+                pass
+        return False
 
     def close(self) -> None:
         try:
@@ -580,6 +593,24 @@ class Http:
             return json.loads(answer)
         except (ValueError, RecursionError):
             raise HttpError("the answer is not JSON") from None
+
+    def prepare(self, url: str, *, timeout: float, via: str = "") -> Callable[[float], None]:
+        """Set up a connection for a request that follows, while another one still runs. Returns what waits for it, so
+        many seconds at most. If it does not come about, the request makes its own."""
+        limits = _Limits(self._clock, timeout, None, self._closed)
+
+        def connect() -> None:
+            with contextlib.suppress(HttpError):
+                route = self._route(url, via)[0]
+                if not self._idle.get(route):
+                    self._give_back(route, self._connect(limits, route), True)
+
+        thread = threading.Thread(target=connect, name="twitcharr-connect", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:  # no more threads
+            return lambda seconds: None
+        return thread.join
 
     def close(self) -> None:
         """Close all connections; running requests end within a moment."""
@@ -736,11 +767,12 @@ class Http:
         """Send the request over an open connection, or over a new one if there is none or it is dead."""
         limits.left()
         link = self._take(route)
-        for kept in (True, False, False):
+        for new in (False, True, True):
             if link is None:
-                if kept:
+                if not new:
                     continue
                 link = self._connect(limits, route)
+            kept = link.used  # not one from prepare()
             limits.step = "answer"
             if kept:
                 limits.asked = self._clock()
@@ -748,6 +780,7 @@ class Http:
                 limits.doubt = partial(self._names.doubt, *route.server, link.address)
             try:
                 response = link.ask(limits, method, target, headers, body, kept)
+                link.used = True
                 if not kept:
                     self._names.rate(link.address, good=True)  # not before: some take connections and are silent
                 return link, response

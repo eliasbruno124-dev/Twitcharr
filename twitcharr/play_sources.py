@@ -109,10 +109,12 @@ class Twitch:
         `via` is an HTTP proxy: Twitch notes in the token which address has asked for it."""
         login = _checked(login or self._login)
         deadline = time.monotonic() + timeout
+        connected = self._http.prepare(USHER_URL, timeout=timeout, via=via)  # over a proxy this saves about a second
         value, signature = self._token(deadline, player_type, platform, login=login, via=via)
         access = {"sig": signature, "token": value, "fast_bread": "true"}
         if platform != "web":
             access["player_type"] = player_type
+        connected(_left(deadline))
         master = self._usher(f"/api/v2/channel/hls/{login}.m3u8", access, deadline, via, live=True)
         label = player_type if platform == "web" else f"{player_type} on {platform}"
         return Session(f"{label} via proxy" if via else label, login, master.variants, via, time.time(), master.country)
