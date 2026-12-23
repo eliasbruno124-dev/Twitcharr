@@ -1005,11 +1005,16 @@ def upsert_db(
 
     linked_channels = _link_channels({tvg: epg_rows[tvg] for tvg in by_tvg})
 
-    # Drop guide rows for channels that are no longer in the list.
+    # Drop guide rows for channels that are no longer in the list. One that a channel of the user is linked to stays,
+    # without programmes: the link would not come back with the streamer.
     kept_tvg_ids = {channel_tvg_id(login) for login in keep}
-    stale = [row.id for tvg, row in epg_rows.items() if tvg not in by_tvg and tvg not in kept_tvg_ids]
+    stale = {row.id for tvg, row in epg_rows.items() if tvg not in by_tvg and tvg not in kept_tvg_ids}
     if stale:
+        linked = _linked_by_the_user(stale)
+        stale -= linked
         EPGData.objects.filter(id__in=stale).delete()
+        if linked & stored.keys():
+            ProgramData.objects.filter(epg_id__in=linked).delete()
 
     # update() instead of save(): the status line must not wake the signal
     # that re-schedules the source.
@@ -1030,6 +1035,17 @@ def upsert_db(
         "linked_channels": linked_channels,
         "removed_stale": len(stale),
     }
+
+
+def _linked_by_the_user(epg_ids: set[int]) -> set[int]:
+    """Those of the guide rows that a channel shows which is not Twitcharr's."""
+    from apps.channels.models import Channel
+
+    from .streamlink_setup import own_channels
+
+    links = Channel.objects.filter(epg_data_id__in=epg_ids).values_list("id", "epg_data_id")
+    own = {channel.id for channel in own_channels()} if links else set()
+    return {epg_id for channel_id, epg_id in links if channel_id not in own}
 
 
 def _link_channels(epg_rows: dict) -> int:

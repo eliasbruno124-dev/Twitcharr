@@ -133,7 +133,7 @@ def _write_streamlink_config(
         proxy_servers=proxy_servers,
         player_type=player_type,
     )
-    write_if_changed(path, "\n".join(lines) + "\n")
+    write_if_changed(path, "\n".join(lines) + "\n", secret="@" in proxy_servers)
     return path
 
 
@@ -156,6 +156,7 @@ def write_player_settings(data_dir: str, *, adblock: bool, http_proxies: list[st
     return write_if_changed(
         os.path.join(data_dir, PLAYER_SETTINGS_FILENAME),
         json.dumps({"version": 1, "adblock": bool(adblock), "http_proxies": list(http_proxies), "behind": behind}),
+        secret="@" in "".join(http_proxies),
     )
 
 
@@ -298,35 +299,41 @@ def media_server_integration_info(output_profile_id: int | str) -> dict:
 # Channels & streams
 # ---------------------------------------------------------------------------
 
-def own_channels(channel_ids: dict[str, int] | None = None) -> list:
+def own_channels(channel_ids: dict[str, int] | None = None, *, first_run: bool = False) -> list:
     """The channels Twitcharr created, in the order of their ids, with two more attributes:
 
     `login`, and `recorded`: it has a recording or a recording rule in Dispatcharr's own DVR. Dispatcharr deletes both
     together with the channel, and with them the file of a recording that is running.
 
-    Every stream of Twitcharr notes the id of the channel it was created with. Both are written in one transaction and
-    are part of the same backup, so the note is true after a crash and after a restore as well. A channel somebody
-    made of the same stream is not Twitcharr's, whatever tvg_id and StreamProfile it has. Those two only decide for a
-    stream from before version 1.5.0, which has no note yet.
+    Every stream of Twitcharr notes the id of the channel it was created with (0 = there is none). Both are written in
+    one transaction and are part of the same backup, so the note is true after a crash and after a restore as well. A
+    channel somebody made of the same stream is not Twitcharr's, whatever tvg_id and StreamProfile it has. Those two
+    only decide for a streamer whose streams have no note, because they are from before version 1.5.0: then the oldest
+    such channel is Twitcharr's.
 
     `channel_ids`: login -> id from the lineup memory, for a channel whose stream was deleted by hand.
+    `first_run`: there is no such memory. Right after the update from 1.4, when no stream has a note, channels without
+    a stream count as well.
     """
     from apps.channels.models import Channel, Recording, RecurringRecordingRule, Stream
 
-    noted: dict[str, int | None] = {}
-    for tag in Stream.objects.filter(custom_properties__owner=OWNER_TAG).values_list("custom_properties", flat=True):
-        if tag.get("twitch_login"):
-            noted[tag["twitch_login"]] = tag.get("channel_id") or noted.get(tag["twitch_login"])
-    without_stream = {
-        channel_id: login for login, channel_id in (channel_ids or {}).items() if login not in noted
+    tags = [tag for tag in Stream.objects.filter(custom_properties__owner=OWNER_TAG).values_list(
+        "custom_properties", flat=True) if tag.get("twitch_login")]
+    with_stream = {tag["twitch_login"] for tag in tags}
+    with_note = {tag["twitch_login"] for tag in tags if "channel_id" in tag}
+    noted = {tag["channel_id"]: tag["twitch_login"] for tag in tags if tag.get("channel_id")}
+    remembered = {
+        channel_id: login for login, channel_id in (channel_ids or {}).items() if login not in with_stream
     }
-    logins = {channel_id: login for login, channel_id in noted.items() if channel_id}
-    before_1_5 = [channel_tvg_id(login) for login, channel_id in noted.items() if not channel_id]
-    channels = list(
+    if first_run and tags and not with_note:
+        before_1_5 = Q(tvg_id__startswith=TVG_ID_PREFIX)
+    else:
+        before_1_5 = Q(tvg_id__in=[channel_tvg_id(login) for login in with_stream - with_note])
+    found = (
         Channel.objects.filter(
-            Q(id__in=logins)
-            | Q(id__in=without_stream, tvg_id__startswith=TVG_ID_PREFIX)
-            | Q(tvg_id__in=before_1_5, stream_profile__name=PROFILE_NAME)
+            Q(id__in=noted)
+            | Q(id__in=remembered, tvg_id__startswith=TVG_ID_PREFIX)
+            | before_1_5 & Q(stream_profile__name=PROFILE_NAME)
         )
         .annotate(
             recorded=Exists(Recording.objects.filter(channel=OuterRef("pk")))
@@ -335,9 +342,17 @@ def own_channels(channel_ids: dict[str, int] | None = None) -> list:
         .select_related("logo")
         .order_by("id")
     )
-    logins = without_stream | logins
-    for channel in channels:
-        channel.login = logins.get(channel.id) or channel.tvg_id.removeprefix(TVG_ID_PREFIX)
+    channels: list = []
+    logins: set[str] = set()
+    for channel in found:
+        login = noted.get(channel.id)
+        if login is None:
+            login = channel.tvg_id.removeprefix(TVG_ID_PREFIX)
+            if login in logins or remembered.get(channel.id, login) != login:
+                continue
+        logins.add(login)
+        channel.login = login
+        channels.append(channel)
     return channels
 
 
@@ -749,6 +764,15 @@ def _sync_channels(
             ChannelStream.objects.get_or_create(channel=channel, stream=stream, defaults={"order": 0})
         rows[login] = (channel.id, number)
 
+    # Every stream of a streamer notes the channel, and also when there is none any more. There may be two: when somebody
+    # has changed the address of one, Twitcharr has made another. One of a hidden streamer stays for the user's channel.
+    ours = {login: channel.id for login, channel in managed.items()} | {login: row[0] for login, row in rows.items()}
+    for stream in owned_streams:
+        login = stream.custom_properties.get("twitch_login")
+        note = ours.get(login, stream.custom_properties.get("channel_id", 0))
+        if login and stream.id not in stale_streams and stream.custom_properties.get("channel_id") != note:
+            stream.custom_properties = {**stream.custom_properties, "channel_id": note}
+            recounted_streams.append(stream)
     if recounted_streams:
         Stream.objects.bulk_update(recounted_streams, ["custom_properties"], batch_size=500)
     memberships_added, unknown_profiles = _add_profile_memberships(entries, profile_names, rows)

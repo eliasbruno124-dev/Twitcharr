@@ -144,9 +144,9 @@ separated by spaces. Everything after `#` is a comment. If the name of a categor
 contains a comma, put it in quotes: `game:"Papers, Please":5`.
 
 Twitcharr says what it could not use: names nobody has on Twitch, unknown
-categories, entries it does not understand. As long as one of them may be a typo,
-the channels that are no longer in the list stay. An empty field removes nothing
-either.
+categories, searches without a result, entries it does not understand. As long as
+one of them may be a typo, the channels that are no longer in the list stay. An
+empty field removes nothing either.
 
 Channels found by a rule stay for 30 minutes after the rule stopped listing them,
 and as long as somebody watches or records them. Otherwise two streamers who keep
@@ -197,7 +197,7 @@ and stops with an error when it finds such a line.
 | Test proxies | Opens a live stream through each HTTP proxy of your own and names the country Twitch sees. Also tests the ttv.lol servers. |
 | Refresh Emby / Jellyfin | Has the media server read the guide now and uploads the channel logos. |
 | Update ttv.lol | Installs the newest stable streamlink-ttvlol release, once its SHA-256 digest matches and the installed Streamlink can load it. Happens once a day by itself. |
-| Uninstall | Deletes everything Twitcharr created in Dispatcharr: channels, streams, profiles, guide source and logos. Recordings Twitcharr started end, their files stay. Your own channels stay. Nothing comes back until you press "Sync now". |
+| Uninstall | Deletes everything Twitcharr created in Dispatcharr: channels, streams, profiles, guide source and logos. Recordings Twitcharr started end, their files stay. Your own channels, the channel group and the data folder stay too. Nothing comes back until you press "Sync now". |
 
 ## Playback
 
@@ -231,9 +231,10 @@ is enough time to get the same content without the ad:
 
 1. From the recording Twitch makes of the running stream. It has the same picture
    and the same time stamps, is a few seconds behind live and has no ads. The
-   channel must have its recordings switched on and open to everyone. In a test
-   with 13 German channels, 11 had one. If the recording of a channel was late
-   once, its next streams stay up to 4 seconds further behind live.
+   channel must have its recordings switched on and open to everyone. On 23
+   December 2026, 37 of 64 live channels had one: 18 of 20 English and 14 of 30
+   German ones, and 5 of 14 with few viewers. If the recording of a channel was
+   late once, its next streams stay up to 4 seconds further behind live.
 2. From another session without the ad, if you entered an
    [HTTP proxy of your own](#an-http-proxy-of-your-own).
 3. If neither is there, a card covers the break, in the picture format of the
@@ -252,7 +253,11 @@ nobody gets to see it.
 
 A stream that begins with an ad is treated the same way. If the channel has no
 recording, Twitcharr opens two more sessions at once, because one of them often
-has no ad.
+has no ad. When the channel has never been played before, the format of its
+picture is not known yet. The card then comes after 5 to 7 seconds, in the format
+most channels have. If this channel names another aspect ratio or colour range (13
+of 64 did), the format changes once when its stream begins, which can end the
+playback in Emby and Jellyfin.
 
 "Ad blocker" off means: no recording, no other sessions, no proxy, only the card.
 The ads themselves are never handed on. Their picture has another format than the
@@ -407,7 +412,7 @@ Dispatcharr's `/data` volume.
 |---|---|
 | `twitch.xmltv` | The guide. |
 | `lineup.json` | What is known about each channel, so an outage at Twitch changes nothing. |
-| `player.json`, `twitcharr.streamlinkrc` | Settings for the player. `player.json` holds the address of your own proxy with its password. |
+| `player.json`, `twitcharr.streamlinkrc` | Settings for the player. `player.json` holds the address of your own proxy. If there is a password in it, only the user the streams run as can read the file. |
 | `auto_quality.json` | The last bandwidth measurements. |
 | `player/` | Per channel: the last session and picture format, for a faster start. |
 | `running/` | One small file per running stream. |

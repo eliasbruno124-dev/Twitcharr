@@ -377,8 +377,7 @@ class TwitchClient:
 
     def _read_rule(self, item: dict, data: dict) -> list[str]:
         if item["type"] == "game" and "game" in data and data["game"] is None:
-            self.missing_rules.add(rule_key(item))
-            warn_rarely(f"missing:{rule_key(item)}", 24 * 3600, "Twitch category not found: %s", item["value"])
+            self._note_missing(item, "category")
             return []
         found: Any = data
         path = {"game": ("game", "streams"), "top": ("streams",), "search": ("searchFor", "channels")}
@@ -397,7 +396,14 @@ class TwitchClient:
                 logins.append(login)
         if edges and not logins:
             raise _NoAnswer("no channel in the answer")
+        if item["type"] == "search" and not logins:
+            self._note_missing(item, "channel")
         return logins
+
+    def _note_missing(self, item: dict, what: str) -> None:
+        """Twitch knows nothing by this name, so it is probably mistyped."""
+        self.missing_rules.add(rule_key(item))
+        warn_rarely(f"missing:{rule_key(item)}", 24 * 3600, "Twitch %s not found: %s", what, item["value"])
 
     def top_streams(self, limit: int) -> list[str]:
         """The channels with the most viewers on Twitch."""

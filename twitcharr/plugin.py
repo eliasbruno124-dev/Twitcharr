@@ -813,7 +813,8 @@ def _gather_entries(settings: dict, *, fresh_schedules: bool = False) -> _Check:
     client = _twitch_client(settings)
     logins, profiles_by_login = tw.resolve_logins(client, items) if items else ([], {})
     rules = [tw.rule_key(item) for item in items if item["type"] != "login"]
-    problems += [f"Twitch has no category for {rule}." for rule in sorted(client.missing_rules)]
+    problems += [f"Twitch has no {'category' if rule.startswith('game:') else 'channel'} for {rule}."
+                 for rule in sorted(client.missing_rules)]
     named = {item["value"] for item in items if item["type"] == "login"}
     now = time.time()
     memory = _lineup_memory(settings, rules)
@@ -902,7 +903,7 @@ def _known_channels() -> dict[str, tuple[int, float | None]]:
     """login -> (id, number) of the channels Twitcharr has in Dispatcharr."""
     from . import streamlink_setup
 
-    return {c.login: (c.id, c.channel_number) for c in reversed(streamlink_setup.own_channels())}
+    return {c.login: (c.id, c.channel_number) for c in reversed(streamlink_setup.own_channels(first_run=True))}
 
 
 def _logins_in_use(settings: dict, recorded: set[str]) -> set[str] | None:
