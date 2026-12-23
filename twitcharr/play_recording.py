@@ -27,6 +27,8 @@ START_SECONDS = 6.0
 BEHIND_SECONDS = 4.0
 # The output is never further than this from the end of the recording.
 WINDOW_SECONDS = 100.0
+# The index is asked this often for the next part, from shortly before it is due.
+INDEX_SECONDS = 0.5
 # A new part is noticed and loaded this long after it turned up in the index.
 NEXT_SECONDS = 2.0
 # So much is loaded ahead when it is there.
@@ -48,6 +50,7 @@ class Recording:
         self.quality: Variant | None = None  # of the live stream
         self.variant: Variant | None = None  # the same here
         self.index: Playlist | None = None
+        self.part = engine.options.known.part  # length of its parts
         self.starts: list[float] = []  # broadcast time at the start of each part
         self.total = 0.0  # and at the end of the last one
         self.asked = -1e9  # last request for the index
@@ -163,7 +166,7 @@ class Recording:
         engine = self.engine
         if self.busy:
             return
-        moment = self.asked + 1.0
+        moment = self.asked + INDEX_SECONDS
         if self.grown is not None and self.index is not None and self.index.segments:
             moment = max(moment, self.grown + self.index.segments[-1].duration - 1.5)
         if engine.now < moment:
@@ -185,6 +188,7 @@ class Recording:
         self.failures = 0
         before = len(self.starts)
         self.index = job.result
+        self.part = max(segment.duration for segment in self.index.segments[-5:])
         self.starts, self.total = [], 0.0
         for segment in self.index.segments:
             self.starts.append(self.total)
@@ -315,7 +319,8 @@ class Recording:
             return
         if engine.clock.lag is not None and abs(start - engine.pos) < WINDOW_SECONDS:
             # In time means: before a viewer runs dry. The stream keeps that distance to live from the next card on.
-            late = engine.now - engine.due_at(start) - (engine.reserve.behind - SEGMENT_SECONDS) + 1.0
+            needed = engine.due_at(max(start, engine.pos))  # the first part may begin long before the ad
+            late = engine.now - needed - (engine.reserve.depth - SEGMENT_SECONDS) + 1.0
             engine.need = max(engine.need, engine.usual_hold + min(engine.MAX_EXTRA_HOLD, late))
         self._compare()
         if self.at is not None:

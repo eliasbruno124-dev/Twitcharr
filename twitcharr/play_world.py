@@ -210,8 +210,9 @@ class World:
         self.share.publish(variant.name, variant.mbps, slow, can_up)
         return self.share.others(), self.share.capacity_mbps()
 
-    def _remember(self, job: Job, session: Session, pictures: dict[str, Picture], mbps: float | None) -> None:
-        self.notes.save(session, pictures, mbps)
+    def _remember(self, job: Job, session: Session, pictures: dict[str, Picture], mbps: float | None,
+                  part: float) -> None:
+        self.notes.save(session, pictures, mbps, part)
 
 
 def one_axis(data: bytes, info: TsInfo) -> tuple[bytes, TsInfo]:
@@ -337,18 +338,19 @@ class Notes:
                 variants = [Variant(**value) for value in stored["variants"]]
                 session = Session("the last stream", str(stored["login"]), variants, "", float(stored["opened"]))
             mbps = stored.get("mbps") if 0 <= age < RESTART_SECONDS else None
-            known = Known(session if session and session.variants else None, pictures, float(mbps) if mbps else None)
+            known = Known(session if session and session.variants else None, pictures, float(mbps) if mbps else None,
+                          float(stored.get("part") or 0.0))
         except (KeyError, TypeError, ValueError, AttributeError):
             pass  # written by another version
         return known
 
-    def save(self, session: Session, pictures: dict[str, Picture], mbps: float | None) -> None:
+    def save(self, session: Session, pictures: dict[str, Picture], mbps: float | None, part: float = 0.0) -> None:
         if not self.path:
             return
         self._write(self.path, {
             "version": 1, "saved": time.time(), "login": session.login, "opened": session.opened, "mbps": mbps,
             "variants": [asdict(variant) for variant in session.variants],
-            "pictures": {name: asdict(picture) for name, picture in pictures.items()},
+            "pictures": {name: asdict(picture) for name, picture in pictures.items()}, "part": part,
         })
 
     def speed(self, speeds: dict[str, float]) -> None:

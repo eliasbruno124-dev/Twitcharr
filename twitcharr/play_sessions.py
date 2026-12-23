@@ -24,9 +24,10 @@ REMEMBER_SECONDS = 120.0
 # December 2026).
 SPARE_SECONDS = 300.0
 MAX_SPARES = 3
-# During an ad break a new session is tried after this time, then after twice as long and so on, and only where that
-# can help.
+# During an ad break another session is tried at once, the next one after this time, then after twice as long and so on,
+# and only where that can help. A stream that begins with an ad tries so many at once: often one of them has none.
 HELPER_SECONDS = 15.0
+HELPERS_AT_START = 2
 # How often a session is asked whether its ad is over: the one in front, the others.
 AD_POLL_SECONDS = 1.5
 AD_POLL_SPARE_SECONDS = 3.0
@@ -41,7 +42,7 @@ class Sessions:
         self.spares: list[Feed] = []
         self.opening: list[tuple[Job, Source]] = []
         self.open_at = engine.now
-        self.helper_at = engine.now
+        self.helper_at = 0.0
         self.helpers = 0  # tried in this ad break
         self.failures = 0  # sessions in a row that did not open
         self.useless = 0  # that did, but brought nothing
@@ -98,7 +99,8 @@ class Sessions:
         for feed in self.spares:
             if self.delivers(feed) and (played is None or (feed.newest or 0) > played):
                 why = "an ad" if main.ahead else self.trouble(main) or "no answer yet"
-                self.engine.log(f"the stream continues with {feed.label} ({why} in {main.label})")
+                name = feed.label if feed.label != main.label else "another session"
+                self.engine.log(f"the stream continues with {name} ({main.label}: {why})")
                 self.spares = [main if other is feed else other for other in self.spares]
                 self.main = feed
                 return
@@ -110,15 +112,14 @@ class Sessions:
         why = self._wanted()
         if not why:
             return
-        if engine.pause is None:
-            self.helpers = 0
-        if not self.opening:
-            if engine.now < self.open_at:
+        if why == "ads" or not self.opening:
+            if engine.now < self.open_at and (why != "ads" or self.failures):
                 engine.later(self.open_at)
                 return
-            self._open(self._source(why))
+            for _ in range(HELPERS_AT_START if why == "ads" and not engine.played else 1):
+                self._open(self._source(why))
         job, source = self.opening[0]
-        if len(self.opening) == 1 and source.via and not self.feeds():
+        if len(self.opening) == 1 and source.via and all(feed.answered is None for feed in self.feeds()):
             # A proxy may be slow or dead: at the start the direct way begins next to it.
             engine.later(job.started + HUNG_SECONDS)
             if engine.now >= job.started + HUNG_SECONDS:
@@ -160,16 +161,21 @@ class Sessions:
         if self.failures % 3 == 2:
             proxies = options.playlist_proxies if options.adblock else []
             return Source("Streamlink", streamlink=True, proxy=proxies[self.count % len(proxies)] if proxies else "")
-        if options.adblock and options.proxies and not self.failures:
+        second_at_start = why == "ads" and not self.engine.played and self.helpers % 2
+        if options.adblock and options.proxies and not self.failures and not second_at_start:
             which = self.count % len(options.proxies)
             return Source(f"proxy {which + 1}", via=options.proxies[which])
         kinds = ("site", "popout", "embed")
         return Source("Twitch directly", player_type=kinds[self.count % len(kinds)] if why == "ads" else "site")
 
+    def ads_begin(self) -> None:
+        self.helpers, self.helper_at = 0, self.engine.now
+
     def _open(self, source: Source) -> None:
         self.count += 1
-        self.helper_at = self.engine.now + HELPER_SECONDS * 2 ** self.helpers
-        self.helpers += self.engine.pause is not None
+        if self.engine.pause is not None:
+            self.helper_at = self.engine.now + HELPER_SECONDS * 2 ** self.helpers
+            self.helpers += 1
         job = self.engine.start("session", source, limit=STREAMLINK_LIMIT if source.streamlink else SESSION_LIMIT,
                                 done=lambda job: self._opened(source, job))
         self.opening.append((job, source))
@@ -188,13 +194,15 @@ class Sessions:
                 self.main = feed
             else:
                 self.spares.append(feed)
-        elif isinstance(job.error, Offline):
+        elif isinstance(job.error, Offline) and not (source.streamlink and self.refused):
             self.offline.append(now)
             self.open_at = now + 3.0
         else:
             self.failures += 1
             if isinstance(job.error, NotAvailable):
                 self.refused, self.why_refused = self.refused + 1, reason(job.error)
+            elif isinstance(job.error, Offline):
+                self.refused += 1  # Streamlink has the same words for a refusal
             else:
                 self.refused = 0
             self.open_at = now + min(0.5 * 2 ** min(self.failures, 5), 15.0)
@@ -261,7 +269,8 @@ class Sessions:
         """For the next stream of this channel: it starts faster, and without another ad."""
         self.remember_at = self.engine.now + REMEMBER_SECONDS
         self.remembered = dict(self.engine.quality.pictures)
-        return self.engine.start("remember", feed.session, self.remembered, mbps, limit=5.0, done=lambda job: None)
+        return self.engine.start("remember", feed.session, self.remembered, mbps, self.engine.recording.part, limit=5.0,
+                                 done=lambda job: None)
 
     # --- what they list ---------------------------------------------------------------------------
 

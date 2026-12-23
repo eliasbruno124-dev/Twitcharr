@@ -303,15 +303,15 @@ class Http:
         self._environment = getproxies_environment()
 
     def get(self, url: str, *, timeout: float, via: str = "", headers: dict | None = None, limit: int = 64_000_000,
-            progress: Progress | None = None) -> bytes:
-        """The whole answer, or an exception: never a part of it.
+            progress: Progress | None = None, first: int = 0) -> bytes:
+        """The whole answer, or an exception: never a part of it, unless only the `first` bytes are wanted.
 
         `via` is an HTTP proxy, "http://[user:password@]host:port"; without it the proxies of the environment
         (HTTPS_PROXY, NO_PROXY) apply. More than `limit` bytes are refused.
         """
         limits = _Limits(self._clock, timeout, progress, self._closed)
         for _ in range(MAX_REDIRECTS + 1):
-            answer = self._load(limits, "GET", url, via, headers or {}, b"", limit)
+            answer = self._load(limits, "GET", url, via, headers or {}, b"", limit, first)
             if isinstance(answer, bytes):
                 return answer
             target = urljoin(url, answer.location)
@@ -345,7 +345,7 @@ class Http:
     # one request ---------------------------------------------------------------------
 
     def _load(self, limits: _Limits, method: str, url: str, via: str, headers: dict, body: bytes,
-              limit: int) -> bytes | _Redirect:
+              limit: int, first: int = 0) -> bytes | _Redirect:
         route, target, path = self._route(url, via)
         text = method == "POST" or path.endswith((".m3u8", ".json"))
         headers = {"Host": route.authority, "User-Agent": USER_AGENT, "Accept": "*/*",
@@ -362,6 +362,8 @@ class Http:
             headers.pop("Range", None)
             if have:
                 headers["Range"] = f"bytes={len(have)}-"
+            elif first:
+                headers["Range"] = f"bytes=0-{first - 1}"
             link, response = self._send(limits, route, method, target, headers, body)
             limits.step = "download"
             keep = False
@@ -378,7 +380,7 @@ class Http:
                     size += len(have)
                 elif response.status == 200:
                     skip = len(have)  # the server ignored the range and starts again
-                if response.status not in (200, 206) or response.status == 206 and not have:
+                if response.status not in (200, 206) or response.status == 206 and not have and not first:
                     explanation = self._explanation(response)
                     keep = _finished(response)
                     raise HttpStatus(response.status, explanation)
@@ -389,9 +391,9 @@ class Http:
                     if response.status == 206:
                         continue
                 total = size
-                if self._read(limits, response, have, skip, limit):
-                    keep = not response.will_close
-                    return bytes(have)
+                if self._read(limits, response, have, skip, limit, first):
+                    keep = _finished(response)
+                    return bytes(have[:first or None])
             except HttpTimeout:
                 self._names.rate(*link.peer, good=False)  # perhaps another server of the network does better
                 raise
@@ -401,13 +403,13 @@ class Http:
                 limits.left()  # the connection broke: load the rest, if there is time
             finally:
                 self._give_back(route, link, keep)
-            if text or _coding(response) != "identity":
+            if text or first or _coding(response) != "identity":
                 have = bytearray()  # a playlist may have moved on, and a range counts compressed bytes
         raise HttpError("the answer broke off")
 
     def _read(self, limits: _Limits, response: http.client.HTTPResponse, have: bytearray, skip: int,
-              limit: int) -> bool:
-        """Append the body to `have`; False if the connection ended before the body did."""
+              limit: int, first: int) -> bool:
+        """Append the body, or its `first` bytes, to `have`; False if the connection ended before that."""
         progress = limits.progress
         coding = _coding(response)
         if coding not in ("identity", "gzip", "x-gzip"):
@@ -434,6 +436,8 @@ class Http:
                 raise HttpError("the answer is too large")
             if progress is not None:
                 progress.bytes = len(have)
+            if first and len(have) >= first:
+                return True  # some servers send the whole file anyway
         return (expected is None or received == expected) and (unpack is None or unpack.eof)
 
     @staticmethod

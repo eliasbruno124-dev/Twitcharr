@@ -12,6 +12,8 @@ if TYPE_CHECKING:
 
 SEGMENT_LIMIT = 12.0
 SEGMENT_TRIES = 4
+# How often running downloads are looked at: nobody tells when one begins or slows down.
+WATCH_SECONDS = 0.5
 # Another session may repeat content this far back.
 REPEAT_SECONDS = 45.0
 # Time stamps that jump by more than this belong to a new start of the encoder.
@@ -33,6 +35,7 @@ class Downloads:
         self.active.append(piece)
         piece.job = self.engine.start("segment", piece.segment, limit=limit, progress=Progress(),
                                       done=lambda job: self._loaded(piece, job))
+        self.engine.later(self.engine.now + WATCH_SECONDS)
 
     def stop(self, piece: Piece) -> None:
         if piece in self.active:
@@ -238,16 +241,14 @@ class Live:
         ahead = position - piece.start(position)
         return piece.key_from(ahead) if -JOIN <= ahead < REPEAT_SECONDS else None
 
-    def moment(self, piece: Piece) -> float:
-        """When the segment goes out."""
-        engine = self.engine
-        moment = piece.seen + engine.hold
-        lag = engine.clock.lag
+    def published(self, piece: Piece) -> float:
+        """When Twitch published the segment. That may be earlier than it was seen: nobody looks all the time."""
+        lag = self.engine.clock.lag
         if lag is not None:
-            released = engine.release_at(piece.start(engine.pos) + piece.length)
-            if abs(released - moment) < 60.0:  # otherwise the encoder was restarted: another time axis
-                moment = min(moment, released)
-        return moment
+            moment = piece.start(self.engine.pos) + piece.length + lag
+            if abs(moment - piece.seen) < 60.0:  # otherwise the encoder was restarted: another time axis
+                return min(moment, piece.seen)
+        return piece.seen
 
     def wrote(self, piece: Piece, before: float | None) -> None:
         """`piece` went out; `before` = where the output was until then."""

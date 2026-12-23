@@ -27,7 +27,7 @@ from .play_format import Quality
 from .play_http import Progress
 from .play_live import Downloads, Live
 from .play_quality import MARGIN, Cpu
-from .play_recording import Recording
+from .play_recording import PART_SECONDS, Recording
 from .play_sessions import Sessions
 from .play_state import (
     SEGMENT_SECONDS,
@@ -63,7 +63,7 @@ class World(Protocol):
     scale(data, info, target, mbps, half_rate) -> (data, TsInfo) · still(data, info, target) -> background
     card(target, name, seconds, remaining, total, background) -> (data, TsInfo)
     measure() -> Mbit/s · share(variant, slow, can_up) -> (others, capacity)
-    remember(session, pictures, mbps) -> None
+    remember(session, pictures, mbps, part) -> None
     """
 
     def now(self) -> float: ...
@@ -86,7 +86,7 @@ class Options:
     adblock: bool = True
     proxies: list[str] = field(default_factory=list)  # HTTP proxies
     playlist_proxies: list[str] = field(default_factory=list)  # only for Streamlink
-    behind: float = 6.0  # Dispatcharr lets a new viewer start this far behind the newest data
+    behind: float = 6.0  # Dispatcharr lets a new viewer start this far behind the newest data (a setting there)
     known: Known = field(default_factory=Known)
     cpu: Cpu = field(default_factory=Cpu)
     pid: int = 0
@@ -97,6 +97,8 @@ class Engine:
     # Twitch gives of an ad; eight let the recording arrive in time as well (its parts are 10 s long). The first viewer
     # does not feel it: a stream starts 20 s behind live anyway, this only moves reserve from his buffer to here.
     HOLD = 8.0
+    # Some recordings come in longer parts, 12 s mostly: so much more at most.
+    MAX_PART_HOLD = 4.0
     # For a stream that had to wait for the end of an ad with nothing to show.
     SHORT_HOLD = 4.0
     # What a late recording costs once is kept as distance to live, so the next ad break needs no card.
@@ -116,7 +118,8 @@ class Engine:
         self.pos: float | None = None
         self.clock = EdgeClock()  # time stamps -> clock
         # A stream that is meant to start close to live has less time in hand.
-        self.usual_hold = min(self.HOLD, max(1, options.edge - 1) * SEGMENT_SECONDS)
+        longer = min(max(0.0, options.known.part - PART_SECONDS), self.MAX_PART_HOLD)
+        self.usual_hold = min(self.HOLD + longer, max(1, options.edge - 1) * SEGMENT_SECONDS)
         self.hold = self.usual_hold
         self.need = self.usual_hold  # what the recording of this channel needs to be in time
         self.reserve = Reserve(options.behind)
@@ -140,7 +143,8 @@ class Engine:
         known = self.options.known.session
         if known is not None:
             # The session of a few minutes ago still works, and it has its first ad behind it.
-            self.sessions.main = Feed("the session of the last stream", known, self.now)
+            proxies = self.options.proxies if self.options.adblock else []
+            self.sessions.main = Feed("the session of the last stream", known, self.now, via=proxies[0] if proxies else "")
             self.sessions.open_at = self.now + 0.5
         while self.code is None:
             self.now = self.world.now()
@@ -177,7 +181,7 @@ class Engine:
             self.wake = min(self.wake, max(moment, self.now + 0.01))
 
     def again(self) -> None:
-        """Look again at once: something went out."""
+        """Look again at once: something has changed that parts which had their turn should know."""
         self.wake = self.now
 
     def _harvest(self) -> None:
@@ -188,10 +192,15 @@ class Engine:
 
     # --- when ----------------------------------------------------------------------------------------
 
+    @property
+    def distance(self) -> float:
+        """Content goes out this long after Twitch published it. After a card the stream takes the distance that the
+        recording of this channel needs."""
+        return self.need if self.card.running else self.hold
+
     def release_at(self, end: float) -> float:
-        """When content that ends at this time stamp goes out. After a card the stream takes the distance to live that
-        the recording of this channel needs."""
-        return end + (self.clock.lag or 0.0) + (self.need if self.card.running else self.hold)
+        """When content that ends at this time stamp goes out."""
+        return end + (self.clock.lag or 0.0) + self.distance
 
     def due_at(self, stamp: float) -> float:
         """When the content from this time stamp on goes out in a stream without any delay."""
@@ -211,7 +220,7 @@ class Engine:
         if live is None or not live.ready:
             return self.recording.choice(live)
         if self.pos is None:
-            if self.pause is not None and self.recording.state == "none":
+            if self.pause is not None and not self.recording.helps:
                 self.hold = self.need = min(self.usual_hold, self.SHORT_HOLD)
             self.clock.note(live.seen, live.start(None) + live.length)
         entry = self.live.entry(live)
@@ -228,7 +237,7 @@ class Engine:
                     self.later(patience)
                     return None
             entry = 0.0
-        return Choice(live, entry, live.length, self.live.moment(live))
+        return Choice(live, entry, live.length, self.live.published(live) + self.distance)
 
     def goes_on_until(self, moment: float) -> bool:
         """Something real goes out before this moment."""
@@ -259,7 +268,8 @@ class Engine:
             self.live.new_axis(before - start - choice.begin)
         if self.card.running:
             # What the card made late stays late: the stream now has more in hand for the next ad.
-            late = self.now - self.due_at(start + choice.begin)
+            late = self.now - (self.due_at(start + choice.begin) if recorded else
+                               self.live.published(piece) + choice.begin + self.usual_hold)
             self.hold = max(self.need, self.usual_hold + min(self.MAX_EXTRA_HOLD, late))
             self.card.stop()
         over = 0.0
@@ -294,6 +304,7 @@ class Engine:
             if not main.ahead:
                 return
             self.pause = Pause(self.now, not self.played)
+            self.sessions.ads_begin()
         length = main.watch.length()
         if length > self.pause.length + 1.0:
             self.pause.length = length

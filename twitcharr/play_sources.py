@@ -30,6 +30,7 @@ CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"  # the public one of twitch.tv, as 
 WEB_PLAYER = {"Origin": "https://player.twitch.tv", "Referer": "https://player.twitch.tv/"}
 SETTINGS_FILE = "player.json"
 LIVE_EDGE = 10  # segments behind live at the start, unless the Streamlink config says otherwise
+BEHIND = 6.0  # Dispatcharr's default
 
 # The full text instead of its hash: Twitch replaces the hashes of its own player from time to time.
 TOKEN_QUERY = """
@@ -361,6 +362,7 @@ def player_settings(data_dir: str, config_path: str) -> dict:
     http_proxies      own HTTP proxies, "http://[user:password@]host:port"
     playlist_proxies  entries of twitch-proxy-playlist, for open_with_streamlink()
     live_edge         segments behind live at the start (hls-live-edge)
+    behind            seconds behind the newest data at which Dispatcharr lets a new viewer start
     """
     try:
         with open(os.path.join(data_dir, SETTINGS_FILE), encoding="utf-8") as file:
@@ -385,5 +387,7 @@ def player_settings(data_dir: str, config_path: str) -> dict:
     for value in _config_values(config_path, "hls-live-edge")[-1:]:
         if value.isdecimal() and 1 <= int(value[:4]) <= 100:
             edge = int(value[:4])
+    behind = stored.get("behind")
     return {"adblock": stored.get("adblock") is not False, "http_proxies": proxies,
-            "playlist_proxies": _config_values(config_path, "twitch-proxy-playlist"), "live_edge": edge}
+            "playlist_proxies": _config_values(config_path, "twitch-proxy-playlist"), "live_edge": edge,
+            "behind": float(behind) if isinstance(behind, int | float) and 0 <= behind <= 600 else BEHIND}

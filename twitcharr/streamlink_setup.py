@@ -166,11 +166,25 @@ def _write_streamlink_config(
     return path
 
 
-def write_player_settings(data_dir: str, *, adblock: bool, http_proxies: list[str]) -> bool:
-    """Settings the player reads at every stream start; True when the file changed."""
+def new_viewers_behind() -> float:
+    """Dispatcharr's setting for how many seconds behind the newest data a new viewer starts."""
+    try:
+        from core.models import CoreSettings
+
+        return float(CoreSettings.get_proxy_settings().get("new_client_behind_seconds", 6))
+    except Exception as exc:
+        logger.debug("Twitcharr could not read Dispatcharr's proxy settings: %s", exc)
+        return 6.0
+
+
+def write_player_settings(data_dir: str, *, adblock: bool, http_proxies: list[str], behind: float) -> bool:
+    """Settings the player reads at every stream start; True when the file changed.
+
+    `behind`: Dispatcharr lets a new viewer start so many seconds behind the newest data.
+    """
     return write_if_changed(
         os.path.join(data_dir, PLAYER_SETTINGS_FILENAME),
-        json.dumps({"version": 1, "adblock": bool(adblock), "http_proxies": list(http_proxies)}),
+        json.dumps({"version": 1, "adblock": bool(adblock), "http_proxies": list(http_proxies), "behind": behind}),
     )
 
 

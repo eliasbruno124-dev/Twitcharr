@@ -39,8 +39,9 @@ NULL_PACKET = b"\x47\x1f\xff\x10" + b"\xff" * (PACKET - 4)
 # as data: viewers still start with the first real picture.
 OPENING_AFTER, OPENING_PACKETS, OPENING_MAX = 1.0, 7, 90.0
 # A running stream without data (Twitch or the line is down) is bridged with more of them: Dispatcharr passes data on
-# in blocks of about 256 KB, and a viewer who gets nothing at all gives up.
-SILENT_AFTER, SILENT_PACKETS, SILENT_MAX = 4.0, 700, 300.0
+# in blocks of about 256 KB, and a viewer who gets nothing at all gives up. Some channels have segments of 4 s, so
+# that long is no silence yet.
+SILENT_AFTER, SILENT_PACKETS, SILENT_MAX = 6.0, 700, 300.0
 FILL_EVERY = 1.0
 FINISH_SECONDS = 5.0  # for the muxer to hand on the last pictures
 LEFTOVER_SECONDS = 3600.0
@@ -257,7 +258,7 @@ def play_channel(login: str, chain: str, *, config: str, ffmpeg: str, streamlink
         options = engine.Options(
             login=login, chain=limit, auto=auto is not None, usual_mbps=usual, edge=settings["live_edge"],
             margin=1 + auto["safety_margin_pct"] / 100 if auto else quality.MARGIN,
-            adblock=settings["adblock"], proxies=settings["http_proxies"],
+            adblock=settings["adblock"], proxies=settings["http_proxies"], behind=settings["behind"],
             playlist_proxies=settings["playlist_proxies"], known=notes.load(), pid=os.getpid(),
             cpu=quality.Cpu.remembered(*notes.known_speed(quality.cap_from_chain(limit).lines)))
         encoder = _player("play_video").Encoder(ffmpeg)

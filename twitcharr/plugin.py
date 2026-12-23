@@ -525,7 +525,10 @@ def _write_player_files(settings: dict) -> None:
         player_type=_player_type(settings),
     )
     streamlink_setup.write_player_settings(
-        data_dir, adblock=_adblock(settings), http_proxies=_http_proxies(settings)[0] if _adblock(settings) else []
+        data_dir,
+        adblock=_adblock(settings),
+        http_proxies=_http_proxies(settings)[0] if _adblock(settings) else [],
+        behind=streamlink_setup.new_viewers_behind(),
     )
 
 

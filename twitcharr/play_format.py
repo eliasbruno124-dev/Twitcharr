@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from . import play_quality
 from .play_hls import Variant
+from .play_live import WATCH_SECONDS
 from .play_quality import Adapter, Load, Step
 from .play_state import JOIN, SEGMENT_SECONDS, Job, Piece, reason
 from .play_ts import TsInfo
@@ -105,6 +106,7 @@ class Quality:
         if playing not in ladder or not self.cpu.usable(self.engine.now):
             ladder = play_quality.ladder(variants, playing)
         self.adapter = Adapter(ladder, playing, self.engine.now, options.pid)
+        self.engine.again()  # its playlist is needed now
 
     # --- the format --------------------------------------------------------------------------------
 
@@ -167,6 +169,8 @@ class Quality:
         pieces = [*(engine.live.pieces[n] for n in sorted(engine.live.pieces)), *engine.recording.parts.values()]
         busy = any(piece.state == "scaling" for piece in pieces)
         for piece in pieces:
+            # Two that arrive almost together: the one that goes out first is converted first.
+            busy = busy or piece.state == "loading" and piece.nearly_there
             if piece.state != "loaded" or self.target is None and not self.format_from(piece):
                 continue
             if self.fits(piece.info):
@@ -233,6 +237,7 @@ class Quality:
         adapter.apply(step, engine.now)
         self.errors = 0
         self.share_at = engine.now
+        engine.again()  # the playlist of the new quality is needed now
         for piece in list(engine.live.pieces.values()):
             # What waits or crawls is loaded in the new quality; on the way up the running download may finish.
             if piece.state == "new" or piece.state == "loading" and not step.up and not piece.nearly_there:
@@ -259,7 +264,7 @@ class Quality:
         for piece in list(engine.downloads.active):
             job, progress = piece.job, piece.job.progress
             if progress.first is None:
-                engine.later(job.started + HUNG_SECONDS)
+                engine.later(min(job.started + HUNG_SECONDS, engine.now + WATCH_SECONDS))
                 if engine.now >= job.started + HUNG_SECONDS and piece.tries < 2:
                     engine.downloads.stop(piece)
                     engine.downloads.failed(piece, "no answer")
@@ -268,7 +273,7 @@ class Quality:
             if waited < 1.0:
                 engine.later(progress.first + 1.0)
                 continue
-            engine.later(engine.now + 0.5)
+            engine.later(engine.now + WATCH_SECONDS)
             if piece.variant.name != adapter.playing.name or not adapter.lower() or not self.cpu.usable(engine.now):
                 continue
             rate = progress.bytes * 8e-6 / waited

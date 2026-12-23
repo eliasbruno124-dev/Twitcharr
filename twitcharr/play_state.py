@@ -159,15 +159,16 @@ class EdgeClock:
 class Reserve:
     """Playing time left for a viewer who joined at a bad moment, right after a write.
 
-    A new viewer starts `behind` seconds before the newest data. `total` is what went out in seconds; total minus
-    clock is the level, and nobody joined at a higher one than `peak`. What goes out in a hurry around an ad break
-    does not count for that: too few join in just that second.
+    A new viewer starts `behind` seconds before the newest data, the first one with what there is. `total` is what went
+    out in seconds; total minus clock is the level, and nobody joined at a higher one than `peak`. What goes out in a
+    hurry around an ad break does not count for that: too few join in just that second.
     """
 
     def __init__(self, behind: float) -> None:
         self.behind = behind
         self.total = 0.0
         self.peak: float | None = None
+        self.floor = 0.0  # the level at which the first viewer has nothing left
         self.step = SEGMENT_SECONDS  # length of the last piece: the level swings by this much all the time
 
     def wrote(self, now: float, seconds: float, over: float = 0.0, usual: bool = True) -> None:
@@ -178,6 +179,7 @@ class Reserve:
         level = self.total - now
         first = self.peak is None
         self.peak = level if first else min(self.peak, level + max(self.behind, self.step))  # empty is empty
+        self.floor = level if first else min(self.floor, level)
         self.total += seconds
         if usual or first:
             self.peak = max(self.peak, self.total - over - now)
@@ -189,9 +191,14 @@ class Reserve:
         return self.total - (self.peak or 0.0) + self.step
 
     @property
+    def depth(self) -> float:
+        """Seconds in hand right after a write if everything runs as usual."""
+        return max(self.step, min(self.behind, (self.peak or 0.0) - self.floor))
+
+    @property
     def dry(self) -> float:
-        """When the first viewer has nothing left to play."""
-        return self.total - (self.peak or 0.0) + max(self.behind, self.step)
+        """When somebody has nothing left to play."""
+        return self.total - (self.peak or 0.0) + self.depth
 
 
 @dataclass(eq=False)
@@ -319,3 +326,4 @@ class Known:
     session: Session | None = None  # young enough to be used again
     pictures: dict[str, Picture] = field(default_factory=dict)  # quality -> picture
     mbps: float | None = None  # what the line carried when a stream had to start again just now
+    part: float = 0.0  # length of the parts of the recording
