@@ -159,7 +159,7 @@
       "label": "Public ttv.lol proxies in ad breaks",
       "type": "boolean",
       "default": true,
-      "description": "For channels without a recording, while the ad blocker is on. A second session of the stream runs through a public HTTP proxy of the ttv.lol project, in a country where Twitch shows no ads, and takes over during an ad break. It asks for a small playlist every 45 seconds, more often during a break. The video always comes straight from Twitch. Volunteers run these proxies, and Twitcharr does not belong to that project; turn this off to do without them."
+      "description": "For channels without a recording, while the ad blocker is on. A second session of the stream runs through a public HTTP proxy of the ttv.lol project, in a country where Twitch shows few ads, and takes over during an ad break. It asks for a small playlist every 45 seconds, more often during a break. The video always comes straight from Twitch. Volunteers run these proxies, and Twitcharr does not belong to that project; turn this off to do without them."
     },
     {
       "id": "http_proxies",

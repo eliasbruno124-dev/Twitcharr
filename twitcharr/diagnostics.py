@@ -2,7 +2,7 @@
 
   * `test_proxies(csv)`: does the address of each ttv.lol proxy answer at all?
   * `rank_playlist_proxies(csv, login)`: which of them return a playlist, best first.
-  * `test_http_proxies(list)`: does playback work through the user's own HTTP proxies, and from which country?
+  * `test_http_proxies(list)`: does playback work through these HTTP proxies, and from which country?
 
 The ttv.lol proxies belong to strangers: whatever one of them sends, no more
 than PROBE_BYTES are read, for no longer than the time limit.
@@ -136,7 +136,7 @@ def rank_playlist_proxies(proxy_servers_csv: str, login: str, *,
 
 
 def test_http_proxies(proxies: list[str], login: str = "") -> list[dict]:
-    """Open a live session through each of the user's own HTTP proxies, with the code the player uses.
+    """Open a live session through each of these HTTP proxies, with the code the player uses.
 
     Returns for each proxy {"proxy": "host:port", "ok", "country", "seconds", "message"}.
     `country` is where Twitch saw the request coming from, which decides about
@@ -147,9 +147,11 @@ def test_http_proxies(proxies: list[str], login: str = "") -> list[dict]:
         return []
     from .play_http import Http, HttpError
     from .play_sources import NotAvailable, Offline, Temporary, Twitch
+    from .player_types import PlayerTypes
 
     http = Http()
     twitch = Twitch(http)
+    player_type, platform = PlayerTypes().proxy
 
     def candidates() -> Iterator[str]:
         if login:
@@ -162,7 +164,7 @@ def test_http_proxies(proxies: list[str], login: str = "") -> list[dict]:
         try:
             for name in candidates():
                 try:
-                    twitch.open(name, timeout=HTTP_PROXY_TIMEOUT_S)
+                    twitch.open(name, player_type=player_type, platform=platform, timeout=HTTP_PROXY_TIMEOUT_S)
                     return name, ""
                 except (NotAvailable, Offline) as exc:
                     problem = str(exc)
@@ -176,7 +178,8 @@ def test_http_proxies(proxies: list[str], login: str = "") -> list[dict]:
         if channel:
             start = time.monotonic()
             try:
-                session = twitch.open(channel, via=proxy, timeout=HTTP_PROXY_TIMEOUT_S)
+                session = twitch.open(channel, player_type=player_type, platform=platform, via=proxy,
+                                      timeout=HTTP_PROXY_TIMEOUT_S)
                 result.update(ok=True, country=session.country)
             except (HttpError, NotAvailable, Offline, Temporary) as exc:
                 result["message"] = str(exc)
