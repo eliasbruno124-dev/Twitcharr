@@ -371,7 +371,7 @@ class Engine:
         elif main is None and self.sessions.refused >= REFUSED_ANSWERS:
             self.log(f"Twitch does not give out this stream ({self.sessions.why_refused})")
             self.code = 1
-        limit = GIVE_UP_SECONDS if self.played else GIVE_UP_START_SECONDS
+        limit = GIVE_UP_SECONDS if self.played or self.card.running else GIVE_UP_START_SECONDS
         self.later(self.last_content + limit)
         if self.now - self.last_content >= limit and self.code is None:
             self.log(f"no stream content for {limit:.0f} s, giving up")

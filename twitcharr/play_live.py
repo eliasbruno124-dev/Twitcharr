@@ -228,6 +228,11 @@ class Live:
             return piece
         return None
 
+    def on_its_way(self) -> bool:
+        """More content comes before an ad does: it loads, or Twitch publishes it in a moment."""
+        sessions, piece = self.engine.sessions, self.next_piece()
+        return sessions.any_delivers or sessions.main.watch.room > JOIN or piece is not None and not piece.ready
+
     def _follows(self, piece: Piece) -> bool:
         """The number alone tells that this is the next segment, whatever its time stamps are."""
         return not self.recorded and piece.num == (self.num or 0) + 1 and (

@@ -84,11 +84,10 @@ class Recording:
     @property
     def delay(self) -> float:
         """So much more than the usual hold a part of this channel needs to be in time, for the next stream."""
-        engine = self.engine
-        before = engine.options.known.delay
-        if self.measured is None:
+        before = self.engine.options.known.delay
+        if self.measured is None and self.state != "none":
             return before
-        return max(0.0, before - FORGET_SECONDS, min(self.measured, engine.MAX_DELAY_HOLD))
+        return max(0.0, before - FORGET_SECONDS, min(self.measured or 0.0, self.engine.MAX_DELAY_HOLD))
 
     def _drop(self, number: int) -> None:
         self.engine.downloads.stop(self.parts.pop(number))

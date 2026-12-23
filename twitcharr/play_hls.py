@@ -329,6 +329,8 @@ class AdWatch:
         self._spots: list[Spot] = []  # the ads of the latest break, with the largest numbers seen for each
         self._over: float | None = None  # when the content came back
         self._own = LIVE  # name of the channel's own source; reruns may call it something else
+        self._listed: float | None = None  # end of the newest segment
+        self.room = 0.0  # seconds of content that Twitch still publishes before the announced ad
 
     def feed(self, playlist: Playlist) -> None:
         segments = playlist.segments
@@ -366,12 +368,15 @@ class AdWatch:
 
     def _coming(self, playlist: Playlist) -> bool:
         last = playlist.segments[-1] if playlist.segments else None
+        end = self._listed = last.date + last.duration if last is not None and last.date is not None else None
+        self.room = 0.0
         if last is None or last.ad:
             return (last is not None or bool(self._spots)) and self._over is None
-        if last.date is None:
+        if end is None:
             return False
-        end = last.date + last.duration
-        return any(spot.start >= end - START_TOLERANCE for spot in playlist.spots.values())
+        starts = [spot.start for spot in playlist.spots.values() if spot.start >= end - START_TOLERANCE]
+        self.room = min(starts, default=end) - end
+        return bool(starts)
 
     @property
     def ahead(self) -> bool:
@@ -398,6 +403,11 @@ class AdWatch:
         """Known length of the whole break in seconds, over all of its ads. 0 without a break."""
         end = self.end()
         return max(0.0, end - self._spots[0].start) if end is not None and self._spots else 0.0
+
+    def left(self) -> float:
+        """Seconds of ads that Twitch has not listed yet, as far as known."""
+        end = self.end()
+        return max(0.0, end - self._listed) if end is not None and self._listed is not None else 0.0
 
 
 def _expected_end(pod: list[Spot]) -> float:

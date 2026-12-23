@@ -98,6 +98,11 @@ class Sessions:
         return any(self.delivers(feed) for feed in self.feeds())
 
     @property
+    def trying(self) -> bool:
+        """Another session is opened, or its first playlist loads: it may have no ad."""
+        return bool(self.opening) or any(feed.answered is None for feed in self.feeds())
+
+    @property
     def ahead(self) -> bool:
         """An ad runs or comes next in the session in front."""
         return self.main is not None and self.main.ahead

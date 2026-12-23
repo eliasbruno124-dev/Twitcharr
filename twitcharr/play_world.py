@@ -345,7 +345,7 @@ class Notes:
             mbps = stored.get("mbps") if 0 <= age < RESTART_SECONDS else None
             known = Known(session if session and session.variants else None, pictures, float(mbps) if mbps else None,
                           float(stored.get("delay") or 0.0))
-        except (KeyError, TypeError, ValueError, AttributeError):
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
             pass  # written by another version
         return known
 

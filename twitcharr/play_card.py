@@ -17,7 +17,7 @@ STILL_LIMIT = 6.0
 AHEAD_SECONDS = 2.5
 # How long after the usual moment the card begins when nothing else can come.
 GRACE_SECONDS = 0.5
-# A stream that begins with an ad waits this long for the recording before the card shows.
+# A stream that begins with an ad waits this long for the recording or another session before the card shows.
 START_SECONDS = 3.0
 
 
@@ -83,14 +83,15 @@ class Card:
         """When a card has to go out unless something better comes first. None = not at all."""
         engine = self.engine
         if not engine.played and not self.running:
-            begin = engine.pause.began + (START_SECONDS if engine.recording.helps else 0.0)
+            hope = engine.recording.helps or engine.sessions.trying or engine.live.on_its_way()
+            begin = engine.pause.began + (START_SECONDS if hope else 0.0)
             if engine.now < begin:
                 engine.later(begin)
                 return None
             return engine.now if engine.quality.format_for_card() else None
         if engine.quality.target is None:
             return None
-        if engine.recording.helps or not self.running and engine.sessions.any_delivers:
+        if engine.recording.helps or not self.running and engine.live.on_its_way():
             return engine.reserve.dry - 0.2  # something better is on its way: wait as long as nobody notices
         return min(engine.reserve.due + (0.0 if self.running else GRACE_SECONDS), engine.reserve.dry)
 

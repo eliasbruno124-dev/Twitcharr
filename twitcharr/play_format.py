@@ -1,7 +1,8 @@
 """The quality that is loaded, and the picture format that goes out.
 
 The format never changes during a stream. It is that of the best quality the line usually carries; when a smaller one
-has to stand in, its pictures are scaled up to it on the CPU.
+has to stand in, its pictures are scaled up to it on the CPU. The one exception: a channel that never played before and
+begins with a long ad. Its card has the usual format, and the first content may differ from that.
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ from .play_hls import Variant
 from .play_live import WATCH_SECONDS
 from .play_quality import Adapter, Load, Step
 from .play_state import JOIN, Job, Piece, reason
-from .play_ts import TsInfo
+from .play_ts import Picture, TsInfo
 from .play_video import Target
 
 if TYPE_CHECKING:
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
 
 MEASURE_LIMIT = 2.5
 HEAD_LIMIT = 4.0
+HEAD_TRIES = 2
 SHARE_SECONDS = 5.0
 # A download without a first byte for this long is started again.
 HUNG_SECONDS = 2.5
@@ -33,6 +35,23 @@ WORKED_SECONDS = 10.0
 START_SECONDS = 4.0
 # Without any way to keep the format the stream starts again after this long without content.
 STUCK_SECONDS = 10.0
+# A stream begins with an ad and the channel never played before, so its format is not known. A card in a wrong format
+# may end the playback in Emby, so the first content is waited for when it comes soon.
+GUESS_SECONDS = 5.0
+SOON_SECONDS = 10.0  # so little of the ad is left: ...
+WAIT_SECONDS = 20.0  # ... then wait so long
+
+
+def usual_picture(variant: Variant, variants: list[Variant]) -> Picture:
+    """What Twitch's streams mostly say about their picture (right for 51 of 64 channels, December 2026).
+
+    The broadcaster's own quality ("chunked") names everything, those that Twitch makes from it lack the aspect ratio.
+    Channels without a "chunked" one come as fMP4, which names nothing.
+    """
+    size = variant.width, variant.height
+    if not any(other.group == "chunked" for other in variants):
+        return Picture(*size, (0, 1))
+    return Picture(*size, (1, 1) if variant.group == "chunked" else (0, 1), "tv", "bt709", "bt709", "bt709")
 
 
 class Quality:
@@ -43,11 +62,14 @@ class Quality:
         self.cpu = options.cpu
         self.adapter: Adapter | None = None
         self.target: Target | None = None
+        self.guessed = False  # `target` is only what is usual: the first content sets the true one
         self.codec = ""
         self.pictures = dict(options.known.pictures)
         self.mbps = options.known.mbps
         self.measuring = False
         self.heading = False
+        self.heads = 0  # how often the beginning of a segment was loaded
+        self.look_at = 0.0  # when to read the playlist of the best quality again, if a smaller one plays
         self.errors = 0
         self.worked = -1e9  # when a playlist of the playing quality arrived last
         self.bad: dict[str, float] = {}  # quality -> not again before
@@ -89,7 +111,7 @@ class Quality:
             self._choose()
         if self.adapter is None:
             return
-        if self.target is None:
+        if not self.fixed:
             self._find_format()
         self._watch_downloads()
         self._adapt()
@@ -114,23 +136,33 @@ class Quality:
 
     # --- the format --------------------------------------------------------------------------------
 
+    @property
+    def fixed(self) -> bool:
+        return self.target is not None and not self.guessed
+
     def _find_format(self) -> None:
-        """A smaller quality plays from the start: the beginning of one segment of the best one shows its picture."""
-        main, top = self.engine.sessions.main, self.top
-        if self.adapter.playing is top or self.heading or top.name in self.pictures:
+        """The stream begins with a smaller quality or with an ad: the beginning of one segment of the best quality shows
+        its picture."""
+        engine, main, top = self.engine, self.engine.sessions.main, self.top
+        if (self.adapter.playing is top and engine.pause is None or top.name in self.pictures
+                or self.heading or self.heads >= HEAD_TRIES):
             return
         known = main.known.get(top.name)
         if known:
-            self.heading = True
-            self.engine.start("head", known[max(known)], limit=HEAD_LIMIT, done=self._head_loaded)
-        elif not main.polls:
-            self.engine.sessions.read_playlist(main, top)
+            self.heading, self.heads = True, self.heads + 1
+            engine.start("head", known[max(known)], limit=HEAD_LIMIT, done=self._head_loaded)
+        elif main.newest is not None and not main.polls:  # while only ads are listed there is nothing to look at
+            if engine.now < self.look_at:
+                engine.later(self.look_at)
+                return
+            self.look_at = engine.now + 1.0
+            engine.sessions.read_playlist(main, top)
 
     def _head_loaded(self, job: Job) -> None:
         self.heading = False
         if job.error is None and job.result.picture is not None:
             self.pictures[self.top.name] = job.result.picture
-        elif self.target is None:
+        elif not self.fixed:
             self.adapter.ladder = self.adapter.ladder[self.adapter.ladder.index(self.adapter.playing):]
 
     def format_from(self, piece: Piece) -> bool:
@@ -144,13 +176,21 @@ class Quality:
         elif picture is not None:
             self.pictures[top.name] = picture
         self._set_format(picture, top, piece.info)
+        self.guessed = False
         return True
 
     def format_for_card(self) -> bool:
-        """Before any content the format is only known from an earlier stream of the channel."""
-        picture = self.pictures.get(self.top.name) if self.top else None
-        if picture is not None and self.target is None:
-            self._set_format(picture, self.top, None)
+        """Before any content the format is only known from an earlier stream of the channel. After a while it is
+        guessed: a card that is wrong in a detail is better than nothing until the ad is over."""
+        engine = self.engine
+        if self.target is None and self.top is not None:
+            picture, main = self.pictures.get(self.top.name), engine.sessions.main
+            wait = WAIT_SECONDS if main.watch.left() < SOON_SECONDS else GUESS_SECONDS
+            if picture is None and engine.now < engine.pause.began + wait:
+                engine.later(engine.pause.began + wait)
+                return False
+            self.guessed = picture is None
+            self._set_format(picture or usual_picture(self.top, main.session.variants), self.top, None)
         return self.target is not None
 
     def _set_format(self, picture, variant: Variant, info: TsInfo | None) -> None:
@@ -183,7 +223,7 @@ class Quality:
         for piece in pieces:
             # Two that arrive almost together: the one that goes out first is converted first.
             busy = busy or piece.state == "loading" and piece.nearly_there
-            if piece.state != "loaded" or self.target is None and not self.format_from(piece):
+            if piece.state != "loaded" or not self.fixed and not self.format_from(piece):
                 continue
             self._complete(piece.info)
             if self.fits(piece.info):
