@@ -796,6 +796,7 @@ class _Check(NamedTuple):
     memory: dict[str, dict]
     failed_rules: list[str]
     problems: list[str]  # entries of the channels field that can never find anything
+    waiting: list[str]  # channels that stay only because of such an entry
 
 
 def _gather_entries(settings: dict, *, fresh_schedules: bool = False) -> _Check:
@@ -804,7 +805,7 @@ def _gather_entries(settings: dict, *, fresh_schedules: bool = False) -> _Check:
     `fresh_schedules` also downloads due stream schedules (actions); the
     scheduler does that after its live check.
     """
-    from . import epg, lineup
+    from . import epg, lineup, streamlink_setup
     from . import twitch_api as tw
 
     problems: list[str] = []
@@ -813,20 +814,21 @@ def _gather_entries(settings: dict, *, fresh_schedules: bool = False) -> _Check:
     logins, profiles_by_login = tw.resolve_logins(client, items) if items else ([], {})
     rules = [tw.rule_key(item) for item in items if item["type"] != "login"]
     problems += [f"Twitch has no category for {rule}." for rule in sorted(client.missing_rules)]
+    named = {item["value"] for item in items if item["type"] == "login"}
     now = time.time()
-    memory = lineup.load(_data_dir(settings))
-    if memory is None:
-        memory = lineup.seed(_known_channels(), rules, now)
-    recorded = _recorded_in_dispatcharr()
-    logins += lineup.kept_by_rules(
+    memory = _lineup_memory(settings, rules)
+    recorded = streamlink_setup.recorded_logins(lineup.channel_ids(memory))
+    kept, waiting = lineup.kept_by_rules(
         memory,
         rules=rules,
         found=client.rule_logins,
         failed_rules=client.failed_rules,
-        named={item["value"] for item in items if item["type"] == "login"},
+        named=named,
         now=now,
         in_use=lambda: _logins_in_use(settings, recorded),
+        mistyped=lambda: _maybe_mistyped(client, problems, lineup.newcomers(memory, named)),
     )
+    logins += kept
     problems += _not_recordable(settings, logins)
     settled = lineup.settle(memory, logins, client, now)
     settled.untouched |= recorded & set(settled.missing) - set(settled.users)  # banned for longer than a few hours
@@ -865,7 +867,30 @@ def _gather_entries(settings: dict, *, fresh_schedules: bool = False) -> _Check:
         always_shown=settled.always_shown | recorded,
     )
     lineup.remember_shown(memory, {e["login"] for e in entries} | settled.untouched)
-    return _Check(settled, logins, entries, memory, sorted(client.failed_rules), problems)
+    return _Check(settled, logins, entries, memory, sorted(client.failed_rules), problems, sorted(waiting))
+
+
+def _maybe_mistyped(client, problems: list[str], new: list[str]) -> bool:
+    """Whether an entry of the channels field finds nothing, so that a name missing there may be a typo.
+
+    `new`: names in the field that Twitcharr has not seen before.
+    """
+    from . import twitch_api as tw
+
+    if client.missing_rules or any(isinstance(problem, tw.Ignored) for problem in problems):
+        return True
+    try:
+        return len(client.get_users(new)) < len(new)
+    except RuntimeError:
+        return True  # nobody knows yet
+
+
+def _lineup_memory(settings: dict, rules: list[str]) -> dict[str, dict]:
+    """What is remembered about the channels; without a memory (update from 1.4, lost file) those in Dispatcharr."""
+    from . import lineup
+
+    memory = lineup.load(_data_dir(settings))
+    return lineup.seed(_known_channels(), rules, time.time()) if memory is None else memory
 
 
 def _known_channels() -> dict[str, tuple[int, float | None]]:
@@ -888,21 +913,6 @@ def _logins_in_use(settings: dict, recorded: set[str]) -> set[str] | None:
     return playing | set(_load_schedule_state(settings).get("recordings") or {}) | recorded
 
 
-def _recorded_in_dispatcharr() -> set[str]:
-    """Channels with a recording or an active recurring rule in Dispatcharr's own DVR.
-
-    Dispatcharr deletes both together with the channel, and with them the file of a recording that is running.
-    """
-    from django.db.models import Q
-
-    from . import epg, streamlink_setup
-
-    rows = streamlink_setup.managed_channels().filter(
-        Q(recordings__isnull=False) | Q(recurring_rules__enabled=True)
-    )
-    return {tvg_id.removeprefix(epg.TVG_ID_PREFIX) for tvg_id in rows.values_list("tvg_id", flat=True)}
-
-
 def _check_notes(check: _Check) -> dict[str, str]:
     """What the user should know about this check, as sentences by topic."""
     notes = {problem: problem for problem in check.problems}
@@ -915,6 +925,11 @@ def _check_notes(check: _Check) -> dict[str, str]:
     if check.failed_rules:
         names = ", ".join(check.failed_rules)
         notes["rules"] = f"Twitch did not answer for {names}; the channels found before stay."
+    if check.waiting:
+        names = ", ".join(check.waiting[:10]) + (f" and {len(check.waiting) - 10} more" if check.waiting[10:] else "")
+        notes["waiting"] = (
+            f"Kept although no longer in the list, because an entry that finds nothing may be a typo: {names}."
+        )
     return notes
 
 
@@ -925,9 +940,12 @@ def _report_once_a_day(settings: dict, notes: dict[str, str]) -> None:
     new = [topic for topic in notes if reported.get(topic) != today]
     if not new:
         return
-    with _schedule_state(settings) as state:
-        kept = {topic: day for topic, day in (state.get("reported") or {}).items() if day == today}
-        state["reported"] = kept | dict.fromkeys(new, today)
+    try:
+        with _schedule_state(settings) as state:
+            kept = {topic: day for topic, day in (state.get("reported") or {}).items() if day == today}
+            state["reported"] = kept | dict.fromkeys(new, today)
+    except OSError:
+        return  # full disk: said once it can be noted, otherwise it would be said every 30 seconds
     for topic in new:
         logger.warning("Twitcharr: %s", notes[topic])
 
@@ -1014,11 +1032,12 @@ def _sync_channels_from_entries(
     entries: list[dict],
     *,
     keep: set[str] | frozenset[str] = frozenset(),
-    memory: dict[str, dict] | None = None,
+    memory: dict[str, dict],
+    dropped: dict[str, dict],
+    removed: set[str],
 ) -> dict:
     from . import lineup, streamlink_setup
 
-    memory = memory or {}
     _write_player_files(settings)
     result = streamlink_setup.sync_channels(
         entries,
@@ -1041,10 +1060,13 @@ def _sync_channels_from_entries(
         player_type=_player_type(settings),
         profile_names=_profile_names(settings),
         keep=keep,
+        removed=removed,
         numbers=lineup.numbers(memory),
-        channel_ids=lineup.channel_ids(memory),
+        channel_ids=lineup.channel_ids(dropped | memory),
     )
-    lineup.remember_channels(memory, result.pop("lineup_rows"))
+    recorded = result.pop("lineup_recorded")
+    memory.update({login: rec for login, rec in dropped.items() if login in recorded})
+    lineup.remember_channels(memory, result.pop("lineup_rows"), result.pop("lineup_deleted"))
     return result
 
 
@@ -1054,7 +1076,8 @@ def _write_lineup(settings: dict, check: _Check) -> dict:
 
     guide = _write_epg(settings, check.entries, keep=check.lineup.untouched)
     result = _sync_channels_from_entries(
-        settings, check.entries, keep=check.lineup.untouched, memory=check.memory
+        settings, check.entries, keep=check.lineup.untouched, memory=check.memory,
+        dropped=check.lineup.dropped, removed=check.lineup.removed,
     )
     lineup.save(_data_dir(settings), check.memory)
     healed = _heal_guide(settings, check.entries)
@@ -1195,11 +1218,8 @@ def _with_notes(result: dict, notes: list[str]) -> dict:
 
 
 def _run_sync_channels(settings: dict, progress: Callable[[int, str], None] = _no_progress) -> dict:
-    from . import lineup
-
     progress(20, "Asking Twitch")
     check = _gather_entries(settings, fresh_schedules=True)
-    lineup.save(_data_dir(settings), check.memory)
     nothing = _why_nothing_to_sync(settings, check)
     if nothing:
         return {"status": "error", "message": " ".join(nothing)}
@@ -1784,7 +1804,7 @@ def _run_uninstall(settings: dict, *, deleted: bool = False) -> dict:
         locks += [_wait_for_job_lock(settings, name, 5) for name in ("media_server", "upkeep")]
         still_recording = _release_recordings(settings)
         uninstall_result = streamlink_setup.uninstall_managed_objects(
-            data_dir, lineup.channel_ids(lineup.load(data_dir) or {}).values()
+            data_dir, lineup.channel_ids(_lineup_memory(settings, []))
         )
         lineup.forget(data_dir)
     finally:
@@ -2205,7 +2225,7 @@ def _live_check_action(
     Twitch is asked every scheduler tick (anonymous Twitch has no push), but
     Dispatcharr is only written when something changed. `dropping`: a channel
     went offline and is not confirmed yet, see lineup.OFFLINE_CONFIRM_SECONDS.
-    `displaced`: see _points_elsewhere.
+    `displaced`: something in Dispatcharr does not match, see _points_elsewhere.
     """
     if displaced or _due(state.get("last_epg_refresh"), FULL_SYNC_SECONDS, now):
         return "sync"  # viewer counts and Dispatcharr guide self-heal
@@ -2289,7 +2309,9 @@ def _live_check(settings: dict) -> _Check | None:
         state = _load_schedule_state(settings)
         fingerprint = _sync_fingerprint(settings, _guide_semantic_fingerprint(check.entries))
         action = _live_check_action(
-            state, fingerprint, now, dropping=bool(check.lineup.dropping), displaced=_points_elsewhere(settings)
+            state, fingerprint, now, dropping=bool(check.lineup.dropping),
+            # Without its record in the memory nobody would find a channel that is still to be deleted.
+            displaced=bool(lineup.channel_ids(check.lineup.dropped)) or _points_elsewhere(settings),
         )
         healing = not _due(state.get("last_channels_created"), HEAL_SECONDS, now)
         if (action == "sync" or healing) and not _automatic_work_allowed(settings):
@@ -2702,6 +2724,7 @@ class Plugin:
             if validation["warnings"] and action != "uninstall":
                 result["validation"] = validation
                 _with_notes(result, validation["warnings"])
+            progress(100, "Finished")  # Dispatcharr keeps showing the last text
             return result
         except _Busy as busy:
             return {"status": "partial", "message": str(busy)}

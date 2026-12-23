@@ -119,6 +119,7 @@ created anew, for example after "Uninstall".
 With the URL and API key of your media server in the settings, Twitcharr also
 tells it when to read the guide. In Emby, give the tuner the tag `Twitch`, then
 Twitcharr keeps its address up to date as well. Jellyfin has no tags on tuners.
+Live TV in Emby needs Emby Premiere.
 
 ## Channels and rules
 
@@ -143,12 +144,14 @@ separated by spaces. Everything after `#` is a comment. If the name of a categor
 contains a comma, put it in quotes: `game:"Papers, Please":5`.
 
 Twitcharr says what it could not use: names nobody has on Twitch, unknown
-categories, entries it does not understand. A typo never removes channels, and
-neither does an empty field.
+categories, entries it does not understand. As long as one of them may be a typo,
+the channels that are no longer in the list stay. An empty field removes nothing
+either.
 
 Channels found by a rule stay for 30 minutes after the rule stopped listing them,
 and as long as somebody watches or records them. Otherwise two streamers who keep
-swapping places would swap channels all the time.
+swapping places would swap channels all the time. If you lower the number of a
+rule, that counts at once.
 
 Names in the guide can be changed for all channels with a prefix and a suffix, or
 one by one under "Per-channel name templates":
@@ -215,9 +218,10 @@ after 1.9 seconds (median), and after 1 to 1.5 seconds when the channel had been
 played in the last 5 minutes. Version 1.4.5 needed 6.6 seconds.
 
 In Dispatcharr's proxy settings, "New Client Buffer (seconds)" decides how much
-of this a new viewer gets before the picture starts. The default of 6 is fine.
-With more than about 12, every start takes up to 3 seconds longer, because
-Dispatcharr waits for video that does not exist yet.
+of this has to be there before a viewer gets the picture. Leave it at the default
+of 6: measured through Dispatcharr, the picture then came after 2.1 seconds. With
+12 it took 4.7 seconds and with 30 it took 5.5, because Dispatcharr waits for
+video that does not exist yet.
 
 ### Ads
 
@@ -356,7 +360,7 @@ If Twitch does not answer for a channel or a rule, everything stays as it was. A
 suspended or renamed streamer counts as offline, and the channel is removed only
 after 14 days. A channel with a recording or a recording rule in Dispatcharr's own
 DVR is not removed at all, because Dispatcharr would delete the recordings with
-it. Only when you take the name out of the field, everything goes.
+it. Only when you take the name or the rule out of the field, everything goes.
 
 ## Emby and Jellyfin in detail
 
@@ -379,8 +383,7 @@ there. The message names the address to enter instead.
 "Record automatically" takes Twitch names or `*` for all channels. The DVR of the
 media server then records each stream from going live to going offline. It needs
 URL and API key and a recording folder in the media server. Tested with Jellyfin
-12.4; Emby uses the same calls but needs Emby Premiere for recordings, and that is
-untested.
+12.4. Emby uses the same calls, but recording there is untested.
 
 - The recording is named like the programme at its start, for example
   `Gronkh • Minecraft`.
@@ -416,7 +419,7 @@ when the container is replaced. It is copied once; the old folder can be deleted
 |---|---|
 | No channels appear | Press "Sync now" and read the message. It names every entry that could not be used. |
 | Channels do not come back after "Uninstall" | Press "Sync now". Until then automatic updates are paused. |
-| Every start takes 5 seconds and more | Set "New Client Buffer (seconds)" in Dispatcharr to 12 or less. |
+| Every start takes 4 seconds and more | Set "New Client Buffer (seconds)" in Dispatcharr's proxy settings to 6, its default. |
 | The ad break card appears often | The channel has no public recording, or an HTTP proxy of your own does not answer. "Test proxies" shows the second. |
 | The picture is small or soft | The line was slow when the stream started, or something else is using it. The full quality comes back when there is room. The log says which quality is playing and why. |
 | Emby or Jellyfin shows an old guide | Enter URL and API key, then press "Refresh Emby / Jellyfin". |

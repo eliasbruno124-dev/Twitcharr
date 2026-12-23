@@ -1,11 +1,11 @@
 """Manages the StreamProfile / Channel / Stream / Logo / ChannelGroup rows
 used to play Twitch streams via streamlink + the auto-updated streamlink-ttvlol.
 
-Streams carry a custom_properties tag, channels a "twitch.<login>" tvg_id and
-the Twitcharr StreamProfile (`managed_channels`): only those are ever changed
-or deleted. Channels for logins that are no longer live (and 'show offline
-channels' is OFF) are pruned each cycle so the lineup tracks the actual live
-state.
+Streams carry a custom_properties tag. Channels are known to the lineup memory
+by their id, and carry a "twitch.<login>" tvg_id and the Twitcharr
+StreamProfile (`_own_channels`): only those are ever changed or deleted.
+Channels for logins that are no longer live (and 'show offline channels' is
+OFF) are pruned each cycle so the lineup tracks the actual live state.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import shlex
 from urllib.parse import urlencode
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Exists, F, OuterRef, Q
 
 from . import ttvlol
 from .epg import TVG_ID_PREFIX, channel_tvg_id, find_epg_source, lock_for_writing
@@ -300,23 +300,78 @@ def media_server_integration_info(output_profile_id: int | str) -> dict:
 # ---------------------------------------------------------------------------
 
 def managed_channels():
-    """The channels Twitcharr created: a Twitch tvg_id and the Twitcharr StreamProfile.
+    """Channels with a Twitch tvg_id and the Twitcharr StreamProfile.
 
     A channel of the user that merely plays a Twitcharr stream, or that was
-    created from one in Dispatcharr, is not among them.
+    created from one in Dispatcharr, is not among them before the user gives it
+    the StreamProfile. `_own_channels` tells it from Twitcharr's own even then.
     """
     from apps.channels.models import Channel
 
     return Channel.objects.filter(tvg_id__startswith=TVG_ID_PREFIX, stream_profile__name=PROFILE_NAME)
 
 
-def _remembered_channels(channel_ids):
-    """Ids of remembered channels that still have a Twitcharr stream, whatever else was changed on them by hand."""
-    from apps.channels.models import ChannelStream
+def _twitch_channels(channel_ids: dict[str, int | None]):
+    """Every channel that may be Twitcharr's: by its tvg_id, or because the lineup memory knows its id.
 
-    return ChannelStream.objects.filter(
-        channel_id__in=list(channel_ids), stream__custom_properties__owner=OWNER_TAG
-    ).values_list("channel_id", flat=True)
+    `recorded`: it has a recording or a recording rule in Dispatcharr's own
+    DVR. Dispatcharr deletes both together with the channel, and with them the
+    file of a recording that is running.
+    """
+    from apps.channels.models import Channel, ChannelStream, Recording, RecurringRecordingRule
+
+    # Whatever else was changed on it by hand, it still has a Twitcharr stream.
+    remembered = ChannelStream.objects.filter(
+        channel_id__in=[channel_id for channel_id in channel_ids.values() if channel_id],
+        stream__custom_properties__owner=OWNER_TAG,
+    )
+    return (
+        Channel.objects.filter(
+            Q(tvg_id__startswith=TVG_ID_PREFIX) | Q(id__in=remembered.values_list("channel_id", flat=True))
+        )
+        .annotate(
+            profile_name=F("stream_profile__name"),
+            recorded=Exists(Recording.objects.filter(channel=OuterRef("pk")))
+            | Exists(RecurringRecordingRule.objects.filter(channel=OuterRef("pk"))),
+        )
+        .order_by("id")
+    )
+
+
+def _own_channels(channels: list, channel_ids: dict[str, int | None]) -> dict[int, str]:
+    """id -> login for those of `channels` (see _twitch_channels) that Twitcharr created.
+
+    `channel_ids`: see lineup.channel_ids. An id finds a channel whose tvg_id or
+    StreamProfile was changed by hand, and tells it from one the user made of
+    the same stream. If there is none, or the channel is gone (Dispatcharr's
+    database was restored), tvg_id and StreamProfile decide.
+    """
+    known = {channel_id: login for login, channel_id in channel_ids.items() if channel_id}
+    logins = {
+        c.id: c.tvg_id.removeprefix(TVG_ID_PREFIX) if (c.tvg_id or "").startswith(TVG_ID_PREFIX) else known[c.id]
+        for c in channels
+    }
+    own = {channel_id: login for channel_id, login in logins.items() if known.get(channel_id) == login}
+    others = channel_ids.keys() - set(own.values())
+    own.update({c.id: logins[c.id] for c in channels if c.profile_name == PROFILE_NAME and logins[c.id] in others})
+    return own
+
+
+def _leaving_channels(channels: list, own: dict[int, str], stay: set[str], removed: set[str]) -> tuple[list, list]:
+    """Twitcharr's own channels outside the lineup (`stay`): those to delete, and those that stay for their recordings.
+
+    With the streamers the user took out of the settings (`removed`) everything goes.
+    """
+    leaving = [c for c in channels if c.profile_name == PROFILE_NAME and own.get(c.id, "") not in stay | {""}]
+    recorded = [c for c in leaving if c.recorded and own[c.id] not in removed]
+    return [c for c in leaving if c not in recorded], recorded
+
+
+def recorded_logins(channel_ids: dict[str, int | None]) -> set[str]:
+    """Streamers whose channel has a recording or a recording rule in Dispatcharr's own DVR."""
+    channels = list(_twitch_channels(channel_ids).only("id", "tvg_id"))
+    own = _own_channels(channels, channel_ids)
+    return {own[c.id] for c in channels if c.recorded and c.id in own}
 
 
 def _logo_for(channel_name: str, icon_url: str | None, known: dict):
@@ -493,36 +548,41 @@ def sync_channels(
     player_type: str = "site",
     profile_names: list[str] | None = None,
     keep: set[str] | frozenset[str] = frozenset(),
+    removed: set[str] | frozenset[str] = frozenset(),
     numbers: dict[str, float] | None = None,
-    channel_ids: dict[str, int] | None = None,
+    channel_ids: dict[str, int | None] | None = None,
     auto_mbps: float | None = None,
 ) -> dict:
     """Create / update Channel + Stream rows for every entry.
 
     Idempotent: reads everything at once, compares, and writes only what
-    differs. Channels for logins outside the current entry list are pruned (so
-    toggling 'show offline' OFF actually removes those channels), except those
-    in `keep`: Twitch gave no usable answer for them, they stay as they are.
+    differs. Twitcharr's channels for logins outside the current entry list are
+    pruned (so toggling 'show offline' OFF actually removes those channels),
+    except those in `keep`: Twitch gave no usable answer for them, they stay as
+    they are. A channel with recordings in Dispatcharr's own DVR stays as well,
+    unless the user took the streamer out of the settings (`removed`).
 
     `numbers` and `channel_ids` are what the lineup memory knows per login: the
-    channel number a streamer had before, and the id of the channel Twitcharr
-    created, which finds it even when its StreamProfile was changed by hand.
+    channel number a streamer had before, and the channel Twitcharr created
+    (lineup.channel_ids).
 
     `profile_names` (global setting) plus each entry's `profiles` list control
     Dispatcharr channel-profile membership: channels are added to those
     profiles with enabled=True. Membership is only ever *added* — a user who
     manually removed or disabled a channel in some profile keeps that choice.
 
-    Returns counts plus a list of synced logins (for logging / UI) and
-    `lineup_rows`, login -> (channel id, number), for the lineup memory.
+    Returns counts plus a list of synced logins (for logging / UI), and for the
+    lineup memory `lineup_rows`, login -> (channel id, number), `lineup_deleted`
+    and `lineup_recorded`, the logins whose channel stays for its recordings.
     """
-    stay = {channel_tvg_id(e["login"]) for e in entries} | {channel_tvg_id(login) for login in keep}
+    channel_ids = channel_ids or {}
+    stay = {e["login"] for e in entries} | set(keep)
     # Deleting a channel that is being watched stops its proxy session, which
     # may close the database connection. Inside the transaction below that
     # would abort the whole sync, so stop those sessions first.
-    _stop_proxy_sessions(
-        _with_running_session(managed_channels().exclude(tvg_id__in=stay).values_list("uuid", flat=True))
-    )
+    channels = list(_twitch_channels(channel_ids))
+    leaving, _ = _leaving_channels(channels, _own_channels(channels, channel_ids), stay, set(removed))
+    _stop_proxy_sessions(_with_running_session(c.uuid for c in leaving))
     return _sync_channels(
         entries,
         data_dir=data_dir,
@@ -536,8 +596,9 @@ def sync_channels(
         },
         profile_names=profile_names or [],
         stay=stay,
+        removed=set(removed),
         numbers=numbers or {},
-        channel_ids=channel_ids or {},
+        channel_ids=channel_ids,
     )
 
 
@@ -551,8 +612,9 @@ def _sync_channels(
     profile_options: dict,
     profile_names: list[str],
     stay: set[str],
+    removed: set[str],
     numbers: dict[str, float],
-    channel_ids: dict[str, int],
+    channel_ids: dict[str, int | None],
 ) -> dict:
     from apps.channels.models import Channel, ChannelOverride, ChannelStream, Logo, Stream
     from apps.epg.models import EPGData
@@ -564,37 +626,29 @@ def _sync_channels(
     custom_account = _custom_m3u_account()
 
     # --- read -------------------------------------------------------------
-    wanted_tvg_ids = {channel_tvg_id(e["login"]) for e in entries}
     owned_streams = list(Stream.objects.filter(custom_properties__owner=OWNER_TAG).order_by("id"))
-    known_ids = {channel_id: channel_tvg_id(login) for login, channel_id in channel_ids.items()}
-    twitch_channels = list(
-        Channel.objects.filter(Q(tvg_id__startswith=TVG_ID_PREFIX) | Q(id__in=_remembered_channels(known_ids)))
-        .select_related("logo")
-        .order_by("id")
-    )
+    twitch_channels = list(_twitch_channels(channel_ids).select_related("logo"))
     placeholder_channels, placeholder_streams = 0, 0
     if any(c.tvg_id == LEGACY_PLACEHOLDER_TVG_ID for c in twitch_channels) or any(
         s.custom_properties.get("is_placeholder") for s in owned_streams
     ):
         placeholder_channels, placeholder_streams = _delete_legacy_placeholder()
 
+    own = _own_channels(twitch_channels, channel_ids)
     managed: dict[str, Channel] = {}
-    stale_channels: list[int] = []
     for channel in twitch_channels:
-        ours = channel.stream_profile_id == profile.id
-        tvg_id = channel.tvg_id if (channel.tvg_id or "").startswith(TVG_ID_PREFIX) else known_ids[channel.id]
-        if tvg_id in wanted_tvg_ids:
-            if channel.id in known_ids or (ours and tvg_id not in managed):
-                managed[tvg_id] = channel
-        elif ours and tvg_id not in stay and tvg_id != LEGACY_PLACEHOLDER_TVG_ID:
-            stale_channels.append(channel.id)
+        if channel.id in own:
+            managed.setdefault(own[channel.id], channel)
+    # Asked again: somebody may have pressed "Record" while Twitch was answering.
+    stale_channels, recorded_channels = _leaving_channels(twitch_channels, own, stay, removed)
     previous_logo_ids = {
         c.logo_id for c in twitch_channels
         if c.logo_id and c.stream_profile_id == profile.id and c.logo.name.startswith(("Twitcharr: ", "Twitch: "))
     }
-    stale_streams = [
-        s.id for s in owned_streams if s.tvg_id not in stay and not s.custom_properties.get("is_placeholder")
-    ]
+    stale_streams = {
+        s.id: s.custom_properties.get("twitch_login") for s in owned_streams
+        if s.custom_properties.get("twitch_login") not in stay and not s.custom_properties.get("is_placeholder")
+    }
     streams_by_url: dict[str, Stream] = {}
     for stream in owned_streams:
         if stream.is_custom:
@@ -606,7 +660,8 @@ def _sync_channels(
     )
     source = find_epg_source(data_dir)
     epg_by_tvg = {
-        row.tvg_id: row for row in EPGData.objects.filter(epg_source=source, tvg_id__in=wanted_tvg_ids)
+        row.tvg_id: row
+        for row in EPGData.objects.filter(epg_source=source, tvg_id__in=[channel_tvg_id(e["login"]) for e in entries])
     } if source is not None else {}
     logos = {
         logo.url: logo
@@ -632,9 +687,13 @@ def _sync_channels(
 
     # --- delete what left the lineup --------------------------------------
     if stale_channels:
-        Channel.objects.filter(id__in=stale_channels).delete()
+        Channel.objects.filter(id__in=[c.id for c in stale_channels]).delete()
     if stale_streams:
-        Stream.objects.filter(id__in=stale_streams).delete()
+        # A channel that stays may play a streamer who is only hidden right now: one with recordings, or the user's own.
+        hidden = [stream_id for stream_id, login in stale_streams.items() if login not in removed]
+        for stream_id in ChannelStream.objects.filter(stream_id__in=hidden).values_list("stream_id", flat=True):
+            stale_streams.pop(stream_id, None)
+        Stream.objects.filter(id__in=list(stale_streams)).delete()
 
     # --- create and update --------------------------------------------------
     created_channels = 0
@@ -646,7 +705,7 @@ def _sync_channels(
         login = e["login"]
         tvg = channel_tvg_id(login)
         channel_name = e.get("channel_name") or e["display_name"]
-        channel = managed.get(tvg)
+        channel = managed.get(login)
 
         # Logos must use the stable URL: cache-busted URLs change every cycle
         # and Logo.url is unique, so each refresh would mint a new Logo row.
@@ -747,6 +806,8 @@ def _sync_channels(
         "channel_group_id": group.id,
         "profile_memberships_added": memberships_added,
         "lineup_rows": rows,
+        "lineup_deleted": {own[c.id] for c in stale_channels},
+        "lineup_recorded": {own[c.id] for c in recorded_channels},
     }
     if unknown_profiles:
         result["unknown_profiles"] = unknown_profiles
@@ -862,15 +923,13 @@ def _stop_proxy_sessions(channel_uuids) -> int:
     return stopped
 
 
-def uninstall_managed_objects(data_dir: str = "", channel_ids=()) -> dict:
-    """`channel_ids`: what the lineup memory knows, for channels whose tvg_id or StreamProfile was changed by hand."""
+def uninstall_managed_objects(data_dir: str, channel_ids: dict[str, int | None]) -> dict:
+    """Delete everything Twitcharr created. `channel_ids`: see lineup.channel_ids."""
     from apps.channels.models import Channel, Logo, Stream
     from core.models import OutputProfile, StreamProfile
 
     streams = Stream.objects.filter(custom_properties__owner=OWNER_TAG)
-    channels = Channel.objects.filter(
-        id__in={*managed_channels().values_list("id", flat=True), *_remembered_channels(channel_ids)}
-    )
+    channels = Channel.objects.filter(id__in=_own_channels(list(_twitch_channels(channel_ids)), channel_ids))
     managed_logo_ids = set(
         channels.filter(
             Q(logo__name__startswith="Twitcharr: ") | Q(logo__name__startswith="Twitch: ")

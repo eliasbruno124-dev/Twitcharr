@@ -16,7 +16,7 @@ changed while the live-check lock is held. Times are Unix seconds.
     missing              Twitch says the channel does not exist since then
     failed               Twitch has not answered for it since then
     shown                in the lineup after the last check
-    channel_id, number   its channel in Dispatcharr
+    channel_id, number   its channel in Dispatcharr (id null = Twitcharr deleted it)
 """
 
 from __future__ import annotations
@@ -57,9 +57,16 @@ class Lineup:
     untouched: set[str] = field(default_factory=set)
     # Stay visible although offline channels are hidden.
     always_shown: set[str] = field(default_factory=set)
+    # Records of the channels that are no longer in the lineup.
+    dropped: dict[str, dict] = field(default_factory=dict)
     dropping: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
     unanswered: list[str] = field(default_factory=list)
+
+    @property
+    def removed(self) -> set[str]:
+        """Dropped because the user took them out of the settings. A rule that stopped listing one is still noted."""
+        return {login for login, rec in self.dropped.items() if not rec.get("rules")}
 
     def get_users(self, logins: Iterable[str]) -> dict[str, TwitchUser]:
         return {login: self.users[login] for login in logins if login in self.users}
@@ -80,7 +87,13 @@ def load(data_dir: str) -> dict[str, dict] | None:
     channels = read_json(memory_path(data_dir)).get("channels")
     if not isinstance(channels, dict):
         return None
-    return {str(login): rec for login, rec in channels.items() if isinstance(rec, dict)}
+    return {str(login): rec for login, rec in channels.items() if _is_record(rec)}
+
+
+def _is_record(rec: object) -> bool:
+    """A record nobody can read would stop every check."""
+    kinds = {"rules": list, "user": dict, "stream": dict | None, "game": dict | None, "channel_id": int | None}
+    return isinstance(rec, dict) and all(isinstance(rec[key], kinds[key]) for key in kinds.keys() & rec.keys())
 
 
 def save(data_dir: str, memory: dict[str, dict]) -> bool:
@@ -129,6 +142,21 @@ def _since(rec: dict, key: str, now: float) -> float:
     return now - start
 
 
+def _subject(rule: str) -> str:
+    """A rule without its number: "top:de:10" and "top:de:25" are the same rule."""
+    return rule.rpartition(":")[0]
+
+
+def _number(rule: str) -> int:
+    number = rule.rpartition(":")[2]
+    return int(number) if number.isdecimal() else 0
+
+
+def newcomers(memory: dict[str, dict], logins: Iterable[str]) -> list[str]:
+    """Those of `logins` nothing is known about yet: just entered, or mistyped."""
+    return sorted(login for login in logins if not {"user", "channel_id"} & memory.get(login, {}).keys())
+
+
 def kept_by_rules(
     memory: dict[str, dict],
     *,
@@ -138,41 +166,63 @@ def kept_by_rules(
     named: set[str],
     now: float,
     in_use: Callable[[], set[str] | None],
-) -> list[str]:
-    """Channels the rules no longer list but that stay in the lineup for now.
+    mistyped: Callable[[], bool],
+) -> tuple[list[str], list[str]]:
+    """Channels that stay in the lineup for now, although nothing in the settings brings them in any more.
 
     `found`: rule -> channels it lists right now. `named`: channels the user
     entered by name. `in_use`: channels playing or being recorded, None if
-    unknown; only asked once a grace period is over. Channels of a rule the
-    user removed go as soon as Twitch has answered for every rule that is left.
+    unknown; only asked once a grace period is over. `mistyped`: whether an
+    entry in the settings finds nothing; only asked when a channel would go
+    because its name or its rule is gone from there.
+
+    The second list names those that only stay because of such an entry.
     """
-    rules = set(rules)
+    written: dict[str, list[str]] = {}
+    for rule in rules:
+        written.setdefault(_subject(rule), []).append(rule)
+
+    def brought_in_by(rec: dict) -> tuple[list[str], list[str]]:
+        """The rules that brought a channel in and still exist: as remembered, and as they are written now."""
+        before = [rule for rule in rec.get("rules") or [] if _subject(rule) in written]
+        return before, [rule for subject in dict.fromkeys(map(_subject, before)) for rule in written[subject]]
+
     listed_by: dict[str, list[str]] = {}
     for rule, logins in found.items():
         for login in logins:
             listed_by.setdefault(login, []).append(rule)
     for login, sources in listed_by.items():
         rec = memory.setdefault(login, {})
-        unknown = [r for r in rec.get("rules") or [] if r in failed_rules and r in rules and r not in sources]
+        unknown = [rule for rule in brought_in_by(rec)[1] if rule in failed_rules and rule not in sources]
         rec["rules"] = sources + unknown
         rec.pop("left", None)
 
     kept: list[str] = []
+    waiting: list[str] = []
     busy: set[str] | None = None
     asked = False
+    typo: bool | None = None
     for login, rec in memory.items():
         if login in listed_by:
             continue
-        sources = [r for r in rec.get("rules") or [] if r in rules]
-        if not sources and rec.get("rules") and failed_rules and login not in named:
-            kept.append(login)  # its rule was edited, and Twitch has not answered for the new one yet
-            continue
+        before, sources = brought_in_by(rec)
+        if login not in named and not sources:
+            if rec.get("rules") and failed_rules and _since(rec, "left", now) < RULE_GRACE_SECONDS:
+                kept.append(login)  # its rule was edited, and Twitch has not answered for the new one yet
+                continue
+            typo = mistyped() if typo is None else typo
+            if typo:
+                kept.append(login)
+                waiting.append(login)
+                continue
         if login in named or not sources:
             rec.pop("rules", None)
             rec.pop("left", None)
             continue
         rec["rules"] = sources
-        if any(r in failed_rules for r in sources):
+        if max(map(_number, sources)) < max(map(_number, before)):
+            rec["left"] = now - RULE_GRACE_SECONDS  # the user wants fewer channels
+        if any(rule in failed_rules for rule in sources):
             kept.append(login)  # nobody knows whether it is still listed
             continue
         if _since(rec, "left", now) >= RULE_GRACE_SECONDS:
@@ -181,30 +231,28 @@ def kept_by_rules(
             if busy is not None and login not in busy:
                 continue
         kept.append(login)
-    return kept
+    return kept, waiting
 
 
 def settle(memory: dict[str, dict], logins: list[str], client, now: float) -> Lineup:
     """Apply Twitch's answers for `logins` to the memory, channel by channel.
 
-    Records of channels that are not in `logins` any more are dropped.
+    Records of channels that are not in `logins` any more move to `dropped`.
     """
     users = client.get_users(logins)
     streams = client.get_streams(logins)
     games = client.get_games({s.game_id for s in streams.values() if s.game_id})
     not_existing = set(getattr(client, "missing_logins", None) or ())
+    gaps = getattr(client, "gaps", None) or {}
     result = Lineup()
-    for login in set(memory) - set(logins):
-        del memory[login]
+    result.dropped = {login: memory.pop(login) for login in set(memory) - set(logins)}
 
     for login in logins:
         rec = memory.setdefault(login, {})
         if login in users:
             rec.pop("failed", None)
             rec.pop("missing", None)
-            rec["user"] = asdict(users[login])
-            stream = streams.get(login)
-            _apply_stream(rec, stream, games.get(stream.game_id) if stream else None, now)
+            _apply_answer(rec, users[login], streams.get(login), games, gaps.get(login, ()), now)
         elif login in not_existing:
             rec.pop("failed", None)
             result.missing.append(login)
@@ -241,6 +289,27 @@ def settle(memory: dict[str, dict], logins: list[str], client, now: float) -> Li
     return result
 
 
+def _apply_answer(
+    rec: dict,
+    user: TwitchUser,
+    stream: TwitchStream | None,
+    games: dict[str, TwitchGame],
+    gaps: Iterable[str],
+    now: float,
+) -> None:
+    """`gaps`: fields Twitch could not look up this time. What was known about them still counts."""
+    old_user, old_stream, old_game = rec.get("user") or {}, rec.get("stream") or {}, rec.get("game")
+    rec["user"] = asdict(user) | {key: old_user[key] for key in gaps if key in old_user}
+    _apply_stream(rec, stream, games.get(stream.game_id) if stream else None, now)
+    if stream and old_stream.get("started_at") == stream.started_at:
+        rec["stream"].update({key: old_stream[key] for key in gaps if key in old_stream})
+        if "game_id" in gaps:
+            rec["game"] = old_game
+    game = rec.get("game")
+    if game and old_game and not game["box_art_url"] and game["id"] == old_game.get("id"):
+        game["box_art_url"] = old_game.get("box_art_url") or ""
+
+
 def _apply_stream(rec: dict, stream: TwitchStream | None, game: TwitchGame | None, now: float) -> None:
     """Going live counts at once, going offline once it is confirmed."""
     if stream is None and rec.get("stream") and _since(rec, "offline", now) < OFFLINE_CONFIRM_SECONDS:
@@ -265,7 +334,12 @@ def remember_shown(memory: dict[str, dict], shown: Iterable[str]) -> None:
             rec.pop("shown", None)
 
 
-def remember_channels(memory: dict[str, dict], channels: dict[str, tuple[int, float]]) -> None:
+def remember_channels(
+    memory: dict[str, dict], channels: dict[str, tuple[int, float]], deleted: Iterable[str] = ()
+) -> None:
+    for login in deleted:
+        if login in memory:
+            memory[login]["channel_id"] = None
     for login, (channel_id, number) in channels.items():
         if login in memory:
             memory[login].update(channel_id=channel_id, number=number)
@@ -276,8 +350,12 @@ def numbers(memory: dict[str, dict]) -> dict[str, float]:
     return {login: float(rec["number"]) for login, rec in memory.items() if rec.get("number")}
 
 
-def channel_ids(memory: dict[str, dict]) -> dict[str, int]:
-    return {login: rec["channel_id"] for login, rec in memory.items() if rec.get("channel_id")}
+def channel_ids(memory: dict[str, dict]) -> dict[str, int | None]:
+    """login -> the channel Twitcharr created for it, None if that is not known.
+
+    Without the logins whose channel Twitcharr deleted itself: whatever is there for them now is not Twitcharr's.
+    """
+    return {login: rec.get("channel_id") for login, rec in memory.items() if rec.get("channel_id", True)}
 
 
 def forget(data_dir: str) -> None:

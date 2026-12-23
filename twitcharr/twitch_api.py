@@ -168,6 +168,8 @@ class TwitchClient:
         self.failed_logins: set[str] = set()
         # Logins Twitch explicitly says do not exist (also while a channel is suspended).
         self.missing_logins: set[str] = set()
+        # login -> fields of its TwitchUser and TwitchStream that Twitch could not look up this time.
+        self.gaps: dict[str, set[str]] = {}
         # Discovery rules by `rule_key`: no valid answer; the category does not exist; what the rule found.
         self.failed_rules: set[str] = set()
         self.missing_rules: set[str] = set()
@@ -298,7 +300,10 @@ class TwitchClient:
         return unclear
 
     def _read_channel(self, login: str, item: Any, details: bool) -> None:
-        data = _answer_data(item if details else _without_detail_errors(item))
+        lost: set[str] = set()
+        if not details:
+            item, lost = _without_detail_errors(item)
+        data = _answer_data(item)
         user = data.get("user")
         if user is None and "user" in data:
             self.missing_logins.add(login)
@@ -335,6 +340,10 @@ class TwitchClient:
                 started_at=_text(stream.get("createdAt")),
                 viewer_count=viewers if isinstance(viewers, int) else 0,
             )
+            if game_id:
+                lost.discard("game")
+        if lost:
+            self.gaps[login] = {name for detail in lost for name in _DETAILS[detail]}
 
     def get_users(self, logins: Sequence[str]) -> dict[str, TwitchUser]:
         """The channels Twitch knows. Raises only if Twitch answered for none of `logins`."""
@@ -397,18 +406,29 @@ class TwitchClient:
         return list(self.rule_logins.get(rule_key(item), []))
 
 
-_DETAILS = {"description", "profileImageURL", "offlineImageURL", "viewersCount", "game"}
+# What an answer about a channel is still good without, and the fields it fills.
+_DETAILS = {
+    "description": ("description",),
+    "profileImageURL": ("profile_image_url",),
+    "offlineImageURL": ("offline_image_url",),
+    "viewersCount": ("viewer_count",),
+    "game": ("game_id", "game_name"),
+}
 
 
-def _without_detail_errors(item: Any) -> Any:
-    """The answer about a channel without the errors that only leave a gap in its details."""
+def _without_detail_errors(item: Any) -> tuple[Any, set[str]]:
+    """The answer about a channel without the errors that only leave a gap in its details, and those details."""
     if not isinstance(item, dict) or not isinstance(item.get("errors"), list):
-        return item
-
-    def matters(error: Any) -> bool:
+        return item, set()
+    errors, lost = [], set()
+    for error in item["errors"]:
         path = error.get("path") if isinstance(error, dict) else None
-        return not (isinstance(path, list) and path[:1] == ["user"] and any(step in _DETAILS for step in map(str, path)))
-    return {**item, "errors": [error for error in item["errors"] if matters(error)]}
+        details = {str(step) for step in path} & _DETAILS.keys() if isinstance(path, list) else set()
+        if details and path[0] == "user":
+            lost |= details
+        else:
+            errors.append(error)
+    return {**item, "errors": errors}, lost
 
 
 def _answer_data(item: Any) -> dict:
@@ -445,6 +465,10 @@ def warn_rarely(key: str, every: float, text: str, *args: Any) -> None:
 # ---------------------------------------------------------------------------
 # Free-text input parsing
 # ---------------------------------------------------------------------------
+
+class Ignored(str):
+    """What is wrong with an entry that was left out: what the user meant by it is missing from the lineup."""
+
 
 _LOGIN = re.compile(r"[a-z0-9_]{1,25}")
 _RULE = re.compile(r"(game|search)\s*:\s*", re.IGNORECASE)
@@ -537,7 +561,8 @@ def parse_login_list(raw: str, problems: list[str] | None = None) -> list[dict]:
     Any item may additionally carry {"profiles": ["profile1", ...]} when the
     entry ends in a parenthesized profile list.
 
-    `problems` gets one sentence for everything that was ignored or changed.
+    `problems` gets one sentence for everything that was ignored (as `Ignored`)
+    or changed.
 
     Entries are separated by new lines, commas or semicolons. "#" starts a
     comment, up to the end of the line:
@@ -665,7 +690,8 @@ def _parse_entry(entry: str, after_title: bool, report: Callable[[str], None]) -
     words = _split_profiles(re.sub(r"\s+\(", "(", text))[0].split()
     if after_title and len(words) > 1 and not re.search(r"[@/]|twitch\.tv", text, re.IGNORECASE):
         # "game:Zero Escape: Nine Hours, Nine Persons" is hardly meant to add the channels "nine" and "persons".
-        report(f'"{_shown(text)}" was ignored. A category name with a comma needs quotes: game:"Papers, Please".')
+        report(Ignored(
+            f'"{_shown(text)}" was ignored. A category name with a comma needs quotes: game:"Papers, Please".'))
         return []
     return _parse_channels(text, report)
 
@@ -703,7 +729,7 @@ def _parse_title_rule(text: str, report: Callable[[str], None]) -> list[dict]:
     if len(name) > 1 and name[0] == name[-1] == '"':
         name = name[1:-1].strip()
     if not name:
-        report(f'"{_shown(text)}": the {"category name" if kind == "game" else "search text"} is missing.')
+        report(Ignored(f'"{_shown(text)}": the {"category name" if kind == "game" else "search text"} is missing.'))
         return []
     return [_with_profiles({"type": kind, "value": name, "limit": limit}, profiles)]
 
@@ -735,7 +761,7 @@ def _parse_top_rule(text: str, report: Callable[[str], None]) -> list[dict] | No
         return None
     if unknown:
         names = _shown(", ".join(unknown))
-        report(f'"{_shown(text)}": Twitch has no language "{names}". Use codes such as de, en or fr.')
+        report(Ignored(f'"{_shown(text)}": Twitch has no language "{names}". Use codes such as de, en or fr.'))
         if not languages:
             return []
     return [_with_profiles({"type": "top", "languages": list(dict.fromkeys(languages)), "limit": limit}, profiles)]
@@ -801,18 +827,18 @@ def _parse_channels(text: str, report: Callable[[str], None]) -> list[dict]:
         is_address = "/" in base or "twitch.tv" in base.lower()
         login, problem = _login_from_address(base) if is_address else (_login(base), "")
         if problem:
-            report(f'"{_shown(base)}" {problem}.')
+            report(Ignored(f'"{_shown(base)}" {problem}.'))
         elif login and (is_address or len(words) == 1 or len(login) > 2):
             found.append((_with_profiles({"type": "login", "value": login}, profiles), is_address or base[:1] == "@"))
         else:
             unclear = True  # words of a sentence or a display name; none of them is meant as a channel
     items = [item for item, certain in found if certain or not unclear]
     if unclear and items:
-        report(f'"{_shown(text)}": only {", ".join(item["value"] for item in items)} was used.')
+        report(Ignored(f'"{_shown(text)}": only {", ".join(item["value"] for item in items)} was used.'))
     elif unclear:
-        report(f'"{_shown(text)}" is ' + (
+        report(Ignored(f'"{_shown(text)}" is ' + (
             "a Twitch page, not a channel." if text.lower() in _TWITCH_PAGES else
-            "not a channel name. Use the name from the address of the channel (a-z, 0-9 and _)."))
+            "not a channel name. Use the name from the address of the channel (a-z, 0-9 and _).")))
     return items
 
 

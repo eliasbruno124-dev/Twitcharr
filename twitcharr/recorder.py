@@ -64,7 +64,8 @@ ACTIVE_STATUSES = {"new", "inprogress"}
 # A recording without a running Dispatcharr stream for this long is stalled.
 STALL_SECONDS = 60
 # A channel that is live but cannot be played ends every recording soon after its start. The pause before
-# the next one doubles up to this; a recording that ran this long starts over with the short one.
+# the next one doubles up to MAX_RESTART_PAUSE. Any other recording goes on at once.
+SHORT_RECORDING_SECONDS = 180
 MAX_RESTART_PAUSE = 900
 # A timer that is gone this close to its end was not cancelled by anybody.
 ENDED_BY_ITSELF_SECONDS = 300
@@ -330,7 +331,7 @@ def sync_recordings(
                     continue
                 # Stalled, or Completed, Error or Cancelled while the stream still runs: the connection dropped.
                 idle_since = float(rec.setdefault("idle_since", now))
-                if idle_since - float(rec.get("started_at") or 0) < MAX_RESTART_PAUSE:
+                if idle_since - float(rec.get("started_at") or 0) < SHORT_RECORDING_SECONDS:
                     restarts = int(rec.get("restarts") or 0)
                 pause = min(STALL_SECONDS * 2 ** restarts, MAX_RESTART_PAUSE)
                 if now - idle_since < pause and (restarts or status == "inprogress"):
