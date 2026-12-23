@@ -12,6 +12,8 @@ by the next one.
 """
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import importlib
 import os
 import re
@@ -334,6 +336,15 @@ def play_other(arguments: list[str], *, config: str, ffmpeg: str, streamlink: st
         pipeline.close()
 
 
+def return_memory() -> None:
+    """Segments and parts of a recording take 2 to 10 MB. Without this the C library keeps that memory after use: up to
+    150 MB for each stream instead of 50."""
+    with contextlib.suppress(OSError, AttributeError):  # another C library
+        mallopt = ctypes.CDLL(None).mallopt
+        mallopt(-3, 128 * 1024)  # M_MMAP_THRESHOLD: larger pieces go back to the system at once
+        mallopt(-8, 2)  # M_ARENA_MAX: not one heap for each thread
+
+
 def clean_up(data_dir: str) -> None:
     """Remove what killed streams and older versions left behind."""
     now = time.time()
@@ -375,6 +386,7 @@ def run(arguments: list[str], *, streamlink: str | None = None, ffmpeg: str | No
     if not ffmpeg or not (streamlink or login):
         print(f"Twitcharr requires {'streamlink and ' if not login else ''}ffmpeg.", file=sys.stderr)
         return 127
+    return_memory()
     config = config_path(arguments)
     threading.Thread(target=clean_up, args=(os.path.dirname(config),), daemon=True).start()
     try:

@@ -332,4 +332,4 @@ class Known:
     session: Session | None = None  # young enough to be used again
     pictures: dict[str, Picture] = field(default_factory=dict)  # quality -> picture
     mbps: float | None = None  # what the line carried when a stream had to start again just now
-    part: float = 0.0  # length of the parts of the recording
+    delay: float = 0.0  # so much longer than usual the parts of the recording took

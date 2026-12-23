@@ -232,7 +232,8 @@ is enough time to get the same content without the ad:
 1. From the recording Twitch makes of the running stream. It has the same picture
    and the same time stamps, is a few seconds behind live and has no ads. The
    channel must have its recordings switched on and open to everyone. In a test
-   with 13 German channels, 11 had one.
+   with 13 German channels, 11 had one. If the recording of a channel was late
+   once, its next streams stay up to 4 seconds further behind live.
 2. From another session without the ad, if you entered an
    [HTTP proxy of your own](#an-http-proxy-of-your-own).
 3. If neither is there, a card covers the break, in the picture format of the
@@ -243,9 +244,10 @@ is enough time to get the same content without the ad:
 </p>
 
 With the recording nothing is missing: the stream simply goes on, and after the
-break it returns to the live picture. In a test over 84 minutes with 13 real ad
-breaks, all 9 on the channel with a recording passed without a missing picture or
-a jump in the sound. With the card, what happened during the ad is lost, because
+break it returns to the live picture. In tests over 161 minutes with 19 real ad
+breaks, 12 were on a channel with a recording. 11 of them passed without a missing
+picture or a jump in the sound, one showed the card for 2 seconds because the
+recording was late. With the card, what happened during the ad is lost, because
 nobody gets to see it.
 
 A stream that begins with an ad is treated the same way. If the channel has no
@@ -360,7 +362,8 @@ If Twitch does not answer for a channel or a rule, everything stays as it was. A
 suspended or renamed streamer counts as offline, and the channel is removed only
 after 14 days. A channel with a recording or a recording rule in Dispatcharr's own
 DVR is not removed at all, because Dispatcharr would delete the recordings with
-it. Only when you take the name or the rule out of the field, everything goes.
+it. That also holds for channels of a rule you take out of the field. Only a name
+you take out goes at once, with everything that belongs to its channel.
 
 ## Emby and Jellyfin in detail
 

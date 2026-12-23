@@ -310,7 +310,7 @@ class Sessions:
         """For the next stream of this channel: it starts faster, and without another ad."""
         self.remember_at = self.engine.now + REMEMBER_SECONDS
         self.remembered = dict(self.engine.quality.pictures)
-        return self.engine.start("remember", feed.session, self.remembered, mbps, self.engine.recording.part, limit=5.0,
+        return self.engine.start("remember", feed.session, self.remembered, mbps, self.engine.recording.delay, limit=5.0,
                                  done=lambda job: None)
 
     # --- what they list ---------------------------------------------------------------------------

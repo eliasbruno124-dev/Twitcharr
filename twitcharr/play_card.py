@@ -100,7 +100,8 @@ class Card:
         seconds = info.end - info.start
         if not self.running:
             self.running = True
-            engine.log("stream shows the ad break card")
+            late = engine.recording.helps and engine.recording.state == "open"
+            engine.log(f"stream shows the ad break card{', the recording is late' if late else ''}")
         engine.world.write(data, info, None, None, 0.0)
         engine.reserve.wrote(engine.now, seconds, usual=False)
         engine.pause.card += seconds

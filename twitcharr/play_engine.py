@@ -27,7 +27,7 @@ from .play_format import Quality
 from .play_http import Progress
 from .play_live import Downloads, Live
 from .play_quality import MARGIN, Cpu
-from .play_recording import PART_SECONDS, Recording
+from .play_recording import Recording
 from .play_sessions import Sessions
 from .play_state import (
     JOIN,
@@ -64,7 +64,7 @@ class World(Protocol):
     scale(data, info, target, mbps, half_rate) -> (data, TsInfo) · still(data, info, target) -> background
     card(target, name, seconds, remaining, total, background) -> (data, TsInfo)
     measure() -> Mbit/s · share(variant, slow, can_up) -> (others, capacity)
-    remember(session, pictures, mbps, part) -> None
+    remember(session, pictures, mbps, delay) -> None
     """
 
     def now(self) -> float: ...
@@ -98,8 +98,8 @@ class Engine:
     # Twitch gives of an ad; eight let the recording arrive in time as well (its parts are 10 s long). The first viewer
     # does not feel it: a stream starts 20 s behind live anyway, this only moves reserve from his buffer to here.
     HOLD = 8.0
-    # Some recordings come in longer parts, 12 s mostly: so much more at most.
-    MAX_PART_HOLD = 4.0
+    # The recordings of some channels take longer, mostly because their parts are 12 s long: so much more at most.
+    MAX_DELAY_HOLD = 4.0
     # For a stream that had to wait for the end of an ad with nothing to show.
     SHORT_HOLD = 4.0
     # What a late recording costs once is kept as distance to live, so the next ad break needs no card.
@@ -119,7 +119,7 @@ class Engine:
         self.pos: float | None = None
         self.clock = EdgeClock()  # time stamps -> clock
         # A stream that is meant to start close to live has less time in hand.
-        longer = min(max(0.0, options.known.part - PART_SECONDS), self.MAX_PART_HOLD)
+        longer = min(max(0.0, options.known.delay), self.MAX_DELAY_HOLD)
         self.usual_hold = min(self.HOLD + longer, max(1, options.edge - 1) * SEGMENT_SECONDS)
         self.hold = self.usual_hold
         self.need = self.usual_hold  # what the recording of this channel needs to be in time
@@ -338,6 +338,7 @@ class Engine:
         if self.now - pause.quiet < QUIET_SECONDS:
             return
         self.pause = None
+        self.sessions.remember_at = self.now  # with what the recording has shown
         self.card.clear()
         parts = [f"{seconds:.0f} s {name}" for seconds, name in
                  ((pause.recorded, "from the recording"), (pause.card, "of the card")) if seconds >= 0.5]

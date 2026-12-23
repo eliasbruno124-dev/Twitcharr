@@ -6,6 +6,7 @@ on the parts simply follow one another, whatever their time stamps are.
 from __future__ import annotations
 
 import bisect
+import math
 from typing import TYPE_CHECKING
 
 from . import play_quality
@@ -35,6 +36,8 @@ NEXT_SECONDS = 2.0
 AHEAD_SECONDS = 15.0
 # A recording that begins later than the broadcast differs from it by this much at most.
 LEAD_SECONDS = 60.0
+# With every stream in which its parts came earlier, a channel gets so much closer to live again.
+FORGET_SECONDS = 1.0
 # A channel without a recording is asked again after this time, one with a problem earlier.
 NONE_SECONDS = 300.0
 RETRY_SECONDS = 60.0
@@ -50,7 +53,7 @@ class Recording:
         self.quality: Variant | None = None  # of the live stream
         self.variant: Variant | None = None  # the same here
         self.index: Playlist | None = None
-        self.part = engine.options.known.part  # length of its parts
+        self.measured: float | None = None  # `delay` in this stream
         self.starts: list[float] = []  # broadcast time at the start of each part
         self.total = 0.0  # and at the end of the last one
         self.asked = -1e9  # last request for the index
@@ -77,6 +80,15 @@ class Recording:
     def busy(self) -> bool:
         """One request at a time: they share the line."""
         return self.reading is not None or any(piece.state == "loading" for piece in self.parts.values())
+
+    @property
+    def delay(self) -> float:
+        """So much more than the usual hold a part of this channel needs to be in time, for the next stream."""
+        engine = self.engine
+        before = engine.options.known.delay
+        if self.measured is None:
+            return before
+        return max(0.0, before - FORGET_SECONDS, min(self.measured, engine.MAX_DELAY_HOLD))
 
     def _drop(self, number: int) -> None:
         self.engine.downloads.stop(self.parts.pop(number))
@@ -190,7 +202,6 @@ class Recording:
         self.failures = 0
         before = len(self.starts)
         self.index = job.result
-        self.part = max(segment.duration for segment in self.index.segments[-5:])
         self.starts, self.total = [], 0.0
         for segment in self.index.segments:
             self.starts.append(self.total)
@@ -324,6 +335,8 @@ class Recording:
             needed = engine.due_at(max(start, engine.pos))  # the first part may begin long before the ad
             late = engine.now - needed - (engine.reserve.dry - engine.reserve.due) + 1.0
             engine.need = max(engine.need, engine.usual_hold + min(engine.MAX_EXTRA_HOLD, late))
+            self.measured = max(engine.usual_hold + late - engine.HOLD, -math.inf if self.measured is None else
+                                self.measured)
         self._compare()
         if self.at is not None:
             return
