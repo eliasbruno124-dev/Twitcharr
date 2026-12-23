@@ -49,9 +49,9 @@ something until there is an update.
   at once. Planned streams from the Twitch schedule are in the guide 7 days ahead.
 - Plays the picture as Twitch sends it, without re-encoding, 2 to 4 seconds after
   you switch to the channel.
-- Bridges ads with the recording Twitch makes of the running stream: same
-  picture, same sound, no ad. Where that is not possible, a card with a countdown
-  is shown.
+- Bridges ads with another session of the stream or with the recording Twitch
+  makes of it: same picture, same sound, no ad. Where neither is possible, a card
+  with a countdown is shown.
 - Measures the internet connection before each start and picks the best quality
   it carries. When the line gets slow in between, a smaller quality is scaled up
   instead of a stuttering picture.
@@ -184,6 +184,7 @@ and stops with an error when it finds such a line.
 | Channel logo | Twitch channel avatar | Or the picture of the current category. |
 | Programme artwork | Category artwork | Or a fresh preview picture of the stream. |
 | Ad blocker | on | See [Ads](#ads). |
+| Public ttv.lol proxies in ad breaks | on | See [Public proxies](#public-proxies). |
 | Own HTTP proxy for ad-free playback | empty | See [An HTTP proxy of your own](#an-http-proxy-of-your-own). |
 | Emby / Jellyfin URL, API key | empty | See [Emby and Jellyfin in detail](#emby-and-jellyfin-in-detail). |
 | Record automatically | empty | See [Automatic recording](#automatic-recording). |
@@ -194,7 +195,7 @@ and stops with an error when it finds such a line.
 |---|---|
 | Sync now | Brings channels, guide, StreamProfile and ttv.lol up to date and has the media server read the guide. You need it after a change of the settings only if you do not want to wait 30 seconds. |
 | Measure bandwidth | Measures the line for at most 2 seconds and says which quality it carries. With Maximum quality `Automatic` every start measures anyway; this value is the fallback. |
-| Test proxies | Opens a live stream through each HTTP proxy of your own and names the country Twitch sees. Also tests the ttv.lol servers. |
+| Test proxies | Opens a live stream through each HTTP proxy, your own and the public ones, and names the country Twitch sees. Also tests the ttv.lol servers. |
 | Refresh Emby / Jellyfin | Has the media server read the guide now and uploads the channel logos. |
 | Update ttv.lol | Installs the newest stable streamlink-ttvlol release, once its SHA-256 digest matches and the installed Streamlink can load it. Happens once a day by itself. |
 | Uninstall | Deletes everything Twitcharr created in Dispatcharr: channels, streams, profiles, guide source and logos. Recordings Twitcharr started end, their files stay. Your own channels and the streams they play, the channel group and the data folder stay too. Nothing comes back until you press "Sync now". |
@@ -202,7 +203,7 @@ and stops with an error when it finds such a line.
 ## Playback
 
 Dispatcharr starts one player per channel, the StreamProfile "Twitcharr
-(ad-free, low-latency)". It opens the stream like the website does for a visitor
+(ad-free, low-latency)". It opens the stream like a website does for a visitor
 without an account, loads the segments and hands them on as MPEG-TS. If that
 stops working because Twitch has changed something, the player tries the same
 through Streamlink, with the ttv.lol plugin.
@@ -225,44 +226,73 @@ video that does not exist yet.
 
 ### Ads
 
-Twitch names an ad in the playlist of the stream a few seconds before it begins.
-Twitcharr hands on every piece of video 8 seconds after it was published, so that
-is enough time to get the same content without the ad:
+A stream is opened like the player that other websites embed. Twitch decides
+about ads for each session on its own, and an embedded player gets fewer of them
+than the website.
 
-1. From the recording Twitch makes of the running stream. It has the same picture
+When an ad does come, Twitch names it in the playlist a few seconds before it
+begins. Twitcharr hands on every piece of video 8 seconds after it was published,
+so that is enough time to get the same content without the ad:
+
+1. From another session. One is opened as soon as the ad is announced, and if it
+   has no ad, the stream goes on from there.
+2. From the recording Twitch makes of the running stream. It has the same picture
    and the same time stamps, is a few seconds behind live and has no ads. The
    channel must have its recordings switched on and open to everyone. On 23
    December 2026, 37 of 64 live channels had one: 18 of 20 English and 14 of 30
    German ones, and 5 of 14 with few viewers. If the recording of a channel was
    late once, its next streams stay up to 4 seconds further behind live.
-2. From another session without the ad, if you entered an
-   [HTTP proxy of your own](#an-http-proxy-of-your-own).
-3. If neither is there, a card covers the break, in the picture format of the
-   stream and with silence:
+3. On a channel without a recording, from a session over a
+   [public proxy](#public-proxies) that has been running along since before the
+   ad. If that one has the ad as well, up to three more sessions are tried.
+4. If nothing helps, a card covers the break, in the picture format of the stream
+   and with silence:
 
 <p align="center">
   <img src="docs/screenshots/ad-break.jpg" alt="The ad break card: blurred last picture, channel name, Ad break, back in 0:24 and a progress bar" width="62%">
 </p>
 
-With the recording nothing is missing: the stream simply goes on, and after the
-break it returns to the live picture. In tests over 161 minutes with 19 real ad
-breaks, 12 were on a channel with a recording. 11 of them passed without a missing
-picture or a jump in the sound, one showed the card for 2 seconds because the
-recording was late. With the card, what happened during the ad is lost, because
-nobody gets to see it.
+With another session or the recording nothing is missing: the stream simply goes
+on, and after the break it returns to its own session. In tests over 161 minutes
+with 19 real ad breaks, 12 were on a channel with a recording. 11 of them passed
+without a missing picture or a jump in the sound, one showed the card for 2
+seconds because the recording was late. With the card, what happened during the ad
+is lost, because nobody gets to see it.
 
-A stream that begins with an ad is treated the same way. If the channel has no
-recording, Twitcharr opens two more sessions at once, because one of them often
-has no ad. When the channel has never been played before, the format of its
-picture is not known yet. The card then comes after 5 to 7 seconds, in the format
-most channels have. If this channel names another aspect ratio or colour range (13
-of 64 did), the format changes once when its stream begins, which can end the
-playback in Emby and Jellyfin.
+A stream that begins with an ad is treated the same way, only that two more
+sessions are opened at once. When the channel has never been played before, the
+format of its picture is not known yet. The card then comes after 5 to 7 seconds,
+in the format most channels have. If this channel names another aspect ratio or
+colour range (13 of 64 did), the format changes once when its stream begins, which
+can end the playback in Emby and Jellyfin.
 
 "Ad blocker" off means: no recording, no other sessions, no proxy, only the card.
 The ads themselves are never handed on. Their picture has another format than the
 stream, and the hardware transcoding of Emby and Jellyfin ends the playback when
 the format changes.
+
+Which kinds of players get no ads changes from time to time. The list Twitcharr
+uses is [`player-types.json`](player-types.json) in this repository. Every
+installation reads it once a day, so a change there needs no new version.
+
+#### Public proxies
+
+The ttv.lol project runs HTTP proxies in countries where Twitch shows no ads.
+Twitcharr uses them on channels without a recording: 15 seconds after the start it
+opens a second session of the stream over such a proxy, and that one takes over
+when the first one gets an ad. It has to be there before the ad. Sessions opened
+over a proxy during a break got the same ad in all 62 cases measured on 23
+December 2026.
+
+The second session asks for its playlist, a few kilobytes, every 45 seconds, and
+every 2 seconds during a break. The video always comes straight from Twitch. If it
+had the same ads in three breaks in a row, the stream does without it. The list of
+proxies is renewed every day.
+
+Volunteers run these proxies, and Twitcharr does not belong to their project. They
+see your address and that it talks to Twitch. The connection to Twitch is encrypted
+from end to end, so they do not see which channel it is about. To do without them,
+switch off "Public ttv.lol proxies in ad breaks".
 
 #### An HTTP proxy of your own
 
@@ -273,15 +303,11 @@ stream free of them, for example a VPN container with an HTTP proxy. Enter it as
 commas, special characters in the password as `%40`, `%2C` and so on. The proxy
 must support `CONNECT`; SOCKS does not work.
 
-Only the playlists go through it, a few kilobytes about every 2 seconds. The
-video comes straight from Twitch. The proxy has to be reachable as long as the
-stream runs; when it is not, Twitcharr goes on without it. Password and address
-appear in no log and no message.
-
-The public playlist proxies of ttv.lol do not help against ads any more. They
-fetch only the first playlist, and since December 2026 at the latest their
-sessions get the same ads as everybody else (measured on several channels).
-Twitcharr uses them only together with Streamlink.
+Opening the stream and its playlists go through it, a few kilobytes about every 2
+seconds. The video comes straight from Twitch. The proxy has to be reachable as
+long as the stream runs; when it is not, Twitcharr goes on without it. Password and
+address appear in no log and no message. With a proxy of your own the public ones
+are not used.
 
 ### Quality
 
@@ -361,7 +387,8 @@ runs in the web server, so the interface stays responsive.
 | Have Emby/Jellyfin read the guide | When the guide has visibly changed, at most once a minute, and at the latest after 20 hours. Viewer counts are no reason. |
 | Channel logos in Emby/Jellyfin | After each guide refresh, only those that changed. |
 | Stream schedules | About once an hour per channel. |
-| ttv.lol | Once a day a look for a new release, once an hour a ranking of the servers. |
+| ttv.lol | Once a day a look for a new release and for the list of proxies, once an hour a ranking of the servers. |
+| Player types | Once a day, see [Ads](#ads). |
 
 If Twitch does not answer for a channel or a rule, everything stays as it was. A
 suspended or renamed streamer counts as offline, and the channel is removed only
@@ -417,6 +444,7 @@ Dispatcharr's `/data` volume.
 | `player/` | Per channel: the last session and picture format, for a faster start. |
 | `running/` | One small file per running stream. |
 | `streamlink_plugins/`, `ttvlol-proxies.txt` | The ttv.lol plugin and its server list. |
+| `player-types.json` | The list of player types from this repository, see [Ads](#ads). |
 
 Up to version 1.4.5 the data was in `/app/data/plugins/twitcharr`, which is lost
 when the container is replaced. It is copied once; the old folder can be deleted.
@@ -428,7 +456,7 @@ when the container is replaced. It is copied once; the old folder can be deleted
 | No channels appear | Press "Sync now" and read the message. It names every entry that could not be used. |
 | Channels do not come back after "Uninstall" | Press "Sync now". Until then automatic updates are paused. |
 | Every start takes 4 seconds and more | Set "New Client Buffer (seconds)" in Dispatcharr's proxy settings to 6, its default. |
-| The ad break card appears often | The channel has no public recording, or an HTTP proxy of your own does not answer. "Test proxies" shows the second. |
+| The ad break card appears often | The channel has no public recording, and Twitch puts the ads into every other session as well. "Test proxies" shows whether the proxies answer. |
 | The picture is small or soft | The line was slow when the stream started, or something else is using it. The full quality comes back when there is room. The log says which quality is playing and why. |
 | Emby or Jellyfin shows an old guide | Enter URL and API key, then press "Refresh Emby / Jellyfin". |
 | A stream does not start | Look for lines with `Twitcharr:` in Dispatcharr's log. |
