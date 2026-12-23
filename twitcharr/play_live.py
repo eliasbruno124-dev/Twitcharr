@@ -105,6 +105,7 @@ class Live:
         self.num: int | None = None  # number of the last segment that went out or was passed over
         self.source: Feed | None = None  # its session
         self.recorded = 0.0  # seconds from the recording that went out since then
+        self.crossed = False  # and in there the encoder was started again
         self.anchor: tuple[int, float] | None = None  # number and time stamp of the last segment that went out
         self.dated: tuple[int, float, float] | None = None  # its number, date and duration
         self.offset: float | None = None  # time stamp minus broadcast time
@@ -236,11 +237,17 @@ class Live:
         """The next segment, whatever its state. What went out already or did not load is passed over."""
         for number in sorted(self.pieces):
             piece = self.pieces[number]
-            if piece.state == "failed" or piece.ready and self._is_old(piece):
+            if piece.state == "failed" or piece.ready and (self._is_old(piece) or self._overtaken(piece)):
                 self._pass(number)
                 continue
             return piece
         return None
+
+    def _overtaken(self, piece: Piece) -> bool:
+        """It is from before a new start of the encoder, and the recording was already past that: its time stamps lie
+        ahead, but the content after it went out."""
+        return self.crossed and self.entry(piece) is None and any(
+            other.ready and number > piece.num and self._is_old(other) for number, other in self.pieces.items())
 
     def on_its_way(self) -> bool:
         """More content comes before an ad does: it loads, or Twitch publishes it in a moment."""
@@ -291,7 +298,7 @@ class Live:
             self.dated = (piece.num, piece.segment.date, piece.segment.duration)
         position = piece.feed.times.get(piece.num)
         self.offset = start - position if position is not None else None
-        self.num, self.source, self.recorded = piece.num, piece.feed, 0.0
+        self.num, self.source, self.recorded, self.crossed = piece.num, piece.feed, 0.0, False
         for number in [n for n in self.pieces if n <= piece.num]:
             del self.pieces[number]
 

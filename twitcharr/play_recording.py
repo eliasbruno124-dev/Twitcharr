@@ -350,9 +350,9 @@ class Recording:
             engine.need = max(engine.need, engine.usual_hold + min(engine.MAX_EXTRA_HOLD, late))
             self.measured = max(engine.usual_hold + late - engine.HOLD, -math.inf if self.measured is None else
                                 self.measured)
-        self._compare()
         if self.at is not None:
             return
+        self._compare()
         stamp = engine.live.end_of_content()
         self.hint = None
         if stamp is None or self._locate(stamp) is not None:

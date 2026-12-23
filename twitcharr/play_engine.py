@@ -329,6 +329,8 @@ class Engine:
         self.latest, self.last_content = piece, self.now
         if recorded:
             self.recording.wrote(choice)
+            if self.live.recorded and abs(start + choice.begin - before) > JOIN:
+                self.live.crossed = True  # its parts follow one another, their time stamps did not
             self.live.recorded += seconds
             self.live.source = None
             self.pause.recorded += seconds
