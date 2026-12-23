@@ -310,6 +310,8 @@ class Quality:
             # Only what is really listed: the numbers that an ad has replaced never come.
             lengths = engine.sessions.durations()
             before = sum(lengths[number] for number in engine.sessions.listed(engine.live.num) if number < piece.num)
+            if engine.recording.at is not None and engine.pos is not None:
+                before = max(before, engine.live.guess(piece.num) - engine.pos)  # until then the recording goes on
         if not engine.played:
             return engine.began + START_SECONDS + before
         return engine.reserve.dry + before - JOIN

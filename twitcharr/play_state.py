@@ -213,6 +213,7 @@ class Feed:
     via: str = ""  # proxy for its playlists
     watch: AdWatch = field(default_factory=AdWatch)
     known: dict[str, dict[int, Segment]] = field(default_factory=dict)  # quality -> live number -> segment
+    read: str = ""  # quality of the playlist that was read last
     seen: dict[int, float] = field(default_factory=dict)  # live number -> when Twitch published it
     times: dict[int, float] = field(default_factory=dict)  # live number -> broadcast time at its start
     after_ads: int | None = None  # first content number after the last ad in the playlist
@@ -246,7 +247,7 @@ class Feed:
         """
         ads = self.ahead
         self.watch.feed(playlist)
-        self.ended = playlist.ended
+        self.read, self.ended = quality, playlist.ended
         known = self.known.setdefault(quality, {})
         numbers, times = self._numbers(playlist, known, reference)
         self.times.update(times)

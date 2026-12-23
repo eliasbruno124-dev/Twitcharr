@@ -168,7 +168,7 @@ class Sessions:
         if self.any_delivers:
             self.useless, self.offline = 0, []
             return ""
-        if main.answered is None and not main.errors:
+        if main.answered is None:
             return "start"
         if self.trouble(main):
             return "trouble"
@@ -259,8 +259,9 @@ class Sessions:
                 if len(feed.polls) > 1 or engine.now < stuck:
                     engine.later(stuck if len(feed.polls) == 1 else None)
                     continue
-            elif engine.now < feed.next_poll and (feed.answered is None or quality.name in feed.known):
-                engine.later(feed.next_poll)
+            elif engine.now < feed.next_poll and (
+                    quality.name == feed.read or feed.answered is None or feed.errors > 2):
+                engine.later(feed.next_poll)  # but the playlist of a newly chosen quality is read at once
                 continue
             self.read_playlist(feed, quality)
 
@@ -291,9 +292,10 @@ class Sessions:
             return
         step = job.result.segments[-1].duration if job.result.segments else SEGMENT_SECONDS
         quiet = now - feed.fresh
-        if fresh:
+        # None = this quality is listed a little later than the one before.
+        segment = feed.known[quality.name].get(feed.newest) if fresh else None
+        if segment is not None:
             feed.next_poll = now + max(1.0, 0.95 * step)
-            segment = feed.known[quality.name][feed.newest]
             if segment.date is not None:
                 self.dates.note(feed.seen[feed.newest], segment.date + segment.duration)
         elif feed.ahead:

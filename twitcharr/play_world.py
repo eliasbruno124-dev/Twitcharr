@@ -28,6 +28,7 @@ from .play_video import Encoder, Target
 # A job may end by itself with a better reason than "took too long".
 GRACE_SECONDS = 0.3
 PLAYLIST_BYTES = 8_000_000  # the recording of a very long broadcast
+MAX_INITS = 20  # every session and quality of an fMP4 stream has one
 HEAD_BYTES = 16384  # the picture format is in the first packets of a segment
 # A session that was not used for 5 minutes goes on without an ad, one of 10 minutes may begin with one (measured
 # December 2026).
@@ -156,6 +157,8 @@ class World:
             init = self.inits.get(segment.map_url)
             if init is None:
                 init = self.inits[segment.map_url] = self.http.get(segment.map_url, timeout=until - self.now())
+                for old in list(self.inits)[:-MAX_INITS]:
+                    self.inits.pop(old, None)
             data = self.encoder.remux(init, data, limit=max(0.5, until - self.now()))
             if data is None:
                 raise Temporary("this part of the stream cannot be repacked")

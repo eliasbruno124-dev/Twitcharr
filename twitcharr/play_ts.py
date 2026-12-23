@@ -33,9 +33,10 @@ PMT_PID = 0x1000
 JOIN_GAP = CLOCK // 4
 # How much audio from around it a cut part takes along; LATE_AUDIO is one AAC frame at 32 kHz or more.
 EARLY_AUDIO, LATE_AUDIO = CLOCK // 10, CLOCK // 30
-# A hole in the audio up to this long is filled with silence. Every ffmpeg on the way holds the pictures back for 10 s
-# when a track stops (measured), and players that count samples run ahead of the picture by every missing frame.
-AUDIO_HOLE = 15 * CLOCK
+# A hole in the audio up to this long is filled with silence, so one piece without any sound always is: parts of a
+# recording last up to 17 s. Every ffmpeg on the way holds the pictures back for 10 s when a track stops (measured), and
+# players that count samples run ahead of the picture by every missing frame.
+AUDIO_HOLE = 40 * CLOCK
 # Some recordings have their audio several seconds beside the pictures (measured December 2026). Further outside its own
 # piece it has broken time stamps.
 STRAY = 12 * CLOCK
