@@ -99,14 +99,13 @@ class Piece:
         return near(self.info.start, reference)
 
     def key_from(self, seconds: float) -> float | None:
-        """The first key frame at `seconds` after the start or later. None = there is none before the end."""
+        """The key frame at `seconds` after the start, or the first one later. None = there is none before the end."""
+        keys = [key - self.info.start for _, key in self.info.keyframes]
+        keys = [key for key in keys if seconds - JOIN <= key < self.length - JOIN]
         if seconds <= JOIN:
-            return 0.0
-        for _, key in self.info.keyframes:
-            key -= self.info.start
-            if seconds - JOIN <= key < self.length - JOIN:
-                return key
-        return None
+            keys.append(0.0)
+        # An encoder may set two in quick succession: the closer one repeats less.
+        return min(keys, key=lambda key: abs(key - seconds), default=None)
 
     def key_near(self, seconds: float, after: float) -> float:
         """The key frame closest to `seconds` after the start, but later than `after`; the end counts as one."""

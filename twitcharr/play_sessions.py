@@ -303,7 +303,7 @@ class Sessions:
             feed.next_poll = now + max(1.0, 0.95 * step)
             if segment.date is not None:
                 self.dates.note(feed.seen[feed.newest], segment.date + segment.duration)
-        elif feed.ahead:
+        elif feed.ahead and feed.watch.room <= JOIN:  # otherwise content comes first
             feed.next_poll = now + (AD_POLL_SECONDS if feed is self.main else AD_POLL_SPARE_SECONDS)
         else:
             feed.next_poll = now + (0.5 if quiet < 2 * step else 1.0 if quiet < 15.0 else 2.0)

@@ -53,6 +53,8 @@ GIVE_UP_SECONDS = 300.0
 QUIET_SECONDS = 3.0
 # Time stamps further apart than this belong to different starts of the encoder.
 AXIS_SECONDS = 60.0
+# A segment is listed and loaded this long after Twitch published it, if nothing is wrong.
+LOADED_SECONDS = 1.5
 
 
 class World(Protocol):
@@ -251,6 +253,15 @@ class Engine:
 
     def has_next(self) -> bool:
         return self._next() is not None
+
+    def early_lasts(self) -> bool:
+        """What is at hand goes out before its time, and the viewers have enough until the segment after it is there.
+        Otherwise they would see a little content, then the card, then the rest."""
+        choice = self._next()
+        if choice.piece.num is None or choice.piece.start(self.pos) + choice.begin - self.pos < JOIN:
+            return True  # it goes on where the last piece ended
+        coming = self.live.published(choice.piece) + self.sessions.step + LOADED_SECONDS
+        return coming <= self.reserve.dry + choice.finish - choice.begin
 
     def put_early(self) -> None:
         """What is at hand goes out before its time, better than a card. The stream stays that much closer to live."""

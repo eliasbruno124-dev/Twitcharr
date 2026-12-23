@@ -56,7 +56,7 @@ class Card:
                          done=self._still_made)
         if engine.goes_on_until(moment + 0.3):
             return
-        if engine.played and not self.running and engine.has_next():
+        if engine.played and not self.running and engine.has_next() and engine.early_lasts():
             engine.later(moment)  # only held back: it goes out before a card does
             if engine.now >= moment:
                 engine.put_early()
@@ -93,7 +93,17 @@ class Card:
             return None
         if engine.recording.helps or not self.running and engine.live.on_its_way():
             return engine.reserve.dry - 0.2  # something better is on its way: wait as long as nobody notices
-        return min(engine.reserve.due + (0.0 if self.running else GRACE_SECONDS), engine.reserve.dry)
+        return min(self._due() if self.running else engine.reserve.due + GRACE_SECONDS, engine.reserve.dry)
+
+    def _due(self) -> float:
+        """When the next piece of a running card goes out: early enough that the content after the ad finds as much in
+        hand as the ad did. `Reserve.due` counts with the longest segments, and the first one after the ad may be a
+        short one: without this the card would be too short by the difference, break after break."""
+        engine = self.engine
+        live = engine.live.next_piece()
+        if not engine.played or live is None or not live.seen:
+            return engine.reserve.due
+        return engine.reserve.due - engine.reserve.step + live.segment.duration
 
     def _show(self, piece: tuple) -> None:
         engine = self.engine
@@ -115,7 +125,7 @@ class Card:
         engine = self.engine
         back = self._back_at()
         # A card that began late catches up at once, so it lasts from the moment it was due.
-        begin = engine.reserve.due if engine.played or self.last is not None else moment
+        begin = self._due() if engine.played or self.last is not None else moment
         remaining = None if back is None else max(0.0, back - begin)
         seconds = PIECE_SECONDS
         if remaining is not None and 0.0 < remaining < PIECE_SECONDS + SHORTEST_SECONDS:
