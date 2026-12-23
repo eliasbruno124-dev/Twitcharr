@@ -36,7 +36,7 @@ SESSION_SECONDS = 300.0
 RESTART_SECONDS = 60.0
 SPEED_SECONDS = 86400.0
 KNOWN_DIRNAME = "player"
-SPEED_FILENAME = "scaling.json"
+SPEED_FILENAME = "scaling-speed.json"  # no channel can have this name
 # How often a part of a long piece is handed on while it goes out at the speed of the stream.
 PORTION_SECONDS = 0.25
 # Time stamps of neighbouring key frames further apart than this: the streamer's encoder was started again in between.

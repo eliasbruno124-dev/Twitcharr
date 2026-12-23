@@ -81,14 +81,22 @@ class Downloads:
     def failed(self, piece: Piece, why: str, gone: bool = False) -> None:
         """Try again, from another session if there is one, and in the end go on without it."""
         piece.tries += 1
-        if piece.tries >= (2 if gone else SEGMENT_TRIES):
+        lost = (piece.tries >= 2 and self._hopeless(piece)) if gone else piece.tries >= SEGMENT_TRIES
+        if lost:
             piece.state = "failed"
             if not self.complained:
                 self.complained = True
                 self.engine.log(f"a part of the stream did not load ({why}), playback goes on after it")
             return
         piece.state = "new"
-        piece.again = self.engine.now + (0.0 if piece.tries < 2 else 0.5 * piece.tries)
+        piece.again = self.engine.now + (0.0 if piece.tries < 2 else min(0.5 * piece.tries, 2.0))
+
+    def _hopeless(self, piece: Piece) -> bool:
+        """Twitch says that there is no such segment. One of its servers may just not have it yet, so it is asked again
+        as long as there is time."""
+        engine = self.engine
+        return piece.num is None or not engine.played or (
+            engine.now >= engine.release_at(engine.live.guess(piece.num + 1)) - 1.0)
 
 
 class Live:

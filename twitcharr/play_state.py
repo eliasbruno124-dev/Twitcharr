@@ -308,6 +308,7 @@ class Pause:
     first: bool  # before any content: a pre-roll
     recorded: float = 0.0
     card: float = 0.0
+    missing: float = 0.0  # content that nothing could replace, with or without a card in its place
     length: float = 0.0  # as logged
     quiet: float | None = None  # since when no ad is ahead any more
 

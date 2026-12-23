@@ -1323,6 +1323,8 @@ def _start_guide_refresh(settings: dict) -> dict:
     """Tell the media server to read the guide now. Its end is checked on the following ticks."""
     from . import media_server
 
+    # Read first: what is written while the server already reads may be missing there.
+    fingerprint = _load_schedule_state(settings).get("guide_fingerprint")
     try:
         result = media_server.start_guide_refresh(
             base_url=_text_setting(settings, "media_server_url"),
@@ -1337,7 +1339,7 @@ def _start_guide_refresh(settings: dict) -> dict:
         state["last_media_server_refresh"] = {k: v for k, v in result.items() if k != "marker"}
         if result.get("status") == "started":
             state["media_run"] = {
-                "marker": result.get("marker"), "fingerprint": state.get("guide_fingerprint"), "started_at": now,
+                "marker": result.get("marker"), "fingerprint": fingerprint, "started_at": now,
             }
             state.pop("media_refresh_owed", None)
         elif result.get("status") == "busy":

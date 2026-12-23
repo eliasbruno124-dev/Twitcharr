@@ -30,6 +30,7 @@ from .play_quality import MARGIN, Cpu
 from .play_recording import PART_SECONDS, Recording
 from .play_sessions import Sessions
 from .play_state import (
+    JOIN,
     SEGMENT_SECONDS,
     Choice,
     EdgeClock,
@@ -302,6 +303,8 @@ class Engine:
             self.live.source = None
             self.pause.recorded += seconds
         else:
+            if self.pause is not None and before is not None and JOIN < start + choice.begin - before < AXIS_SECONDS:
+                self.pause.missing += start + choice.begin - before
             self.live.wrote(piece, before)
             self.recording.reset()
             self._pause_passed(piece)
@@ -338,7 +341,9 @@ class Engine:
         self.card.clear()
         parts = [f"{seconds:.0f} s {name}" for seconds, name in
                  ((pause.recorded, "from the recording"), (pause.card, "of the card")) if seconds >= 0.5]
-        self.log(f"ad break over, the live stream goes on ({' and '.join(parts) or 'nothing was missing'})")
+        if not parts:
+            parts = [f"{pause.missing:.0f} s are missing" if pause.missing >= 0.5 else "nothing is missing"]
+        self.log(f"ad break over, the live stream goes on ({' and '.join(parts)})")
 
     # --- the end ---------------------------------------------------------------------------------------------
 
