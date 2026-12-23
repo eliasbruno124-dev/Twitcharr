@@ -96,6 +96,11 @@ DEFAULT_TTVLOL_PROXY_SERVERS = (
     "https://lb-eu.cdn-perfprod.com,"
     "https://lb-eu2.cdn-perfprod.com"
 )
+# HTTP proxies of the same project for ad breaks, until its list has been downloaded.
+DEFAULT_PUBLIC_PROXIES = (
+    "httpproxy://chromium.api.cdn-perfprod.com:2023",
+    "httpproxy://firefox.api.cdn-perfprod.com:2023",
+)
 # Headroom above Twitch's advertised bitrate for adaptive quality.
 BANDWIDTH_SAFETY_MARGIN_PCT = 50
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -116,6 +121,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "channel_logo_mode": "profile",
     "programme_artwork": "category",
     "adblock": True,
+    "public_proxies": True,
     "http_proxies": "",
     "max_quality": "auto",
     "connection_bandwidth_mbps": 0,
@@ -351,6 +357,7 @@ def _proxy_servers(settings: dict) -> str:
 PROXY_RANK_INTERVAL_SECONDS = 60 * 60
 MAX_RANKED_PROXIES = 6
 MAX_HTTP_PROXIES = 5
+MAX_PUBLIC_PROXIES = 4
 _HTTP_PROXY_ADDRESS = re.compile(r"(?:[A-Za-z0-9._-]{1,253}|\[[0-9A-Fa-f:.]{2,45}\]):(\d{1,5})")
 
 
@@ -395,6 +402,24 @@ def _http_proxies(settings: dict) -> tuple[list[str], list[str]]:
     if len(proxies) > MAX_HTTP_PROXIES:
         warnings.append(f"Only the first {MAX_HTTP_PROXIES} HTTP proxies are used.")
     return proxies[:MAX_HTTP_PROXIES], warnings
+
+
+def _public_proxies(settings: dict) -> list[str]:
+    """ttv.lol's HTTP proxies for ad breaks, as the player wants them: those that answered last time first.
+
+    Nothing is downloaded here, the hourly ranking keeps the list fresh.
+    """
+    from . import ttvlol
+
+    if not _adblock(settings) or not _bool_setting(settings, "public_proxies", True):
+        return []
+    listed = ttvlol.listed_proxies(_data_dir(settings)) or list(DEFAULT_PUBLIC_PROXIES)
+    proxies = [url for url in dict.fromkeys([*_base_proxies(settings), *listed]) if _is_http_proxy(url)]
+    results = _load_schedule_state(settings).get("last_proxy_rank_result")
+    places = {result.get("url"): (0 if result.get("status") == "ok" else 2, place)
+              for place, result in enumerate(results if isinstance(results, list) else []) if isinstance(result, dict)}
+    proxies.sort(key=lambda url: places.get(_redact_proxy(url), (1, 0)))
+    return [f"http://{url.partition('://')[2]}" for url in proxies[:MAX_PUBLIC_PROXIES]]
 
 
 def _proxy_rank_key(settings: dict) -> str:
@@ -495,8 +520,8 @@ def _rank_proxies(settings: dict, live_logins: list[str]) -> dict:
             state["proxy_rank_key"] = _proxy_rank_key(settings)
     after = _effective_proxy_servers(settings)
     order = [_redact_proxy(url) for url in _proxy_list(after)]
+    _write_player_files(settings)  # the HTTP proxies may have changed as well
     if after != before:
-        _write_player_files(settings)
         logger.info("Twitcharr ttv.lol proxy order: %s", ", ".join(order))
     return {"status": "ok", "order": order, "changed": after != before}
 
@@ -524,6 +549,7 @@ def _write_player_files(settings: dict) -> None:
         data_dir,
         adblock=_adblock(settings),
         http_proxies=_http_proxies(settings)[0] if _adblock(settings) else [],
+        public_proxies=_public_proxies(settings),
         behind=streamlink_setup.new_viewers_behind(),
     )
 
@@ -1670,7 +1696,7 @@ def _scheduler_is_running() -> bool:
 
 
 def _run_test_proxies(settings: dict) -> dict:
-    """Probe every ttv.lol proxy URL and the user's own HTTP proxies."""
+    """Probe every ttv.lol proxy URL, and open a stream through each HTTP proxy that the player uses."""
     from . import diagnostics
 
     if not _adblock(settings):
@@ -1678,24 +1704,30 @@ def _run_test_proxies(settings: dict) -> dict:
     results = diagnostics.test_proxies(",".join(_candidate_proxies(settings)), timeout=5.0)
     alive = sum(1 for r in results if r.get("status") == "ok")
     message = f"{alive}/{len(results)} ttv.lol proxies reachable."
-    own = diagnostics.test_http_proxies(_http_proxies(settings)[0]) if _http_proxies(settings)[0] else []
-    for r in own:
-        # "proxy" is host:port, never the credentials.
-        details = ", ".join(str(d) for d in (r.get("country"), f"{float(r.get('seconds') or 0):.1f} s") if d)
-        message += (
-            f" Own HTTP proxy {r.get('proxy')} works ({details})."
-            if r.get("ok")
-            else f" Own HTTP proxy {r.get('proxy')} failed: {r.get('message') or 'no answer'}."
-        )
-    own_failed = any(not r.get("ok") for r in own)
+    own, public = _http_proxies(settings)[0], _public_proxies(settings)
+    tested = diagnostics.test_http_proxies([*own, *public]) if own or public else []
+    own_results, public_results = tested[:len(own)], tested[len(own):]
+    for name, group in (("Own HTTP proxy", own_results), ("Proxy for ad breaks", public_results)):
+        for r in group:
+            # "proxy" is host:port, never the credentials.
+            details = ", ".join(str(d) for d in (r.get("country"), f"{float(r.get('seconds') or 0):.1f} s") if d)
+            message += (
+                f" {name} {r.get('proxy')} works ({details})."
+                if r.get("ok")
+                else f" {name} {r.get('proxy')} failed: {r.get('message') or 'no answer'}."
+            )
+    works = alive or any(r.get("ok") for r in tested)
+    # One of the public ones is enough.
+    failed = any(not r.get("ok") for r in own_results) or bool(public) and not any(r.get("ok") for r in public_results)
     return {
-        "status": "error" if not alive and not any(r.get("ok") for r in own) else ("partial" if own_failed else "ok"),
+        "status": "error" if not works else ("partial" if failed else "ok"),
         "message": message,
         "summary": f"{alive}/{len(results)} proxies reachable",
         "reachable": alive,
         "total": len(results),
         "proxies": [_public_proxy_result(r) for r in results],
-        "http_proxies": own,
+        "http_proxies": own_results,
+        "public_proxies": public_results,
         "active_order": [_redact_proxy(url) for url in _proxy_list(_effective_proxy_servers(settings))],
         "next": "Twitcharr orders the proxies automatically and skips dead ones.",
     }

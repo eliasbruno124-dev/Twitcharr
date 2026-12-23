@@ -216,7 +216,7 @@ class Live:
     def gap_ahead(self) -> bool:
         """The content at hand has a hole that is still to come."""
         numbers = self.engine.sessions.listed(self.num)
-        return bool(numbers) and numbers[-1] - self.num != len(numbers)
+        return self.num is not None and bool(numbers) and numbers[-1] - self.num != len(numbers)
 
     def next_loaded(self) -> Piece | None:
         """The first segment whose time stamps are known."""

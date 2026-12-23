@@ -23,7 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from .play_bridge import Bridge
+from .play_bridge import STANDBY, Bridge
 from .play_card import Card
 from .play_format import Quality
 from .play_http import Progress
@@ -90,6 +90,7 @@ class Options:
     edge: int = 10  # a new stream starts this many segments of the usual length before the newest one
     adblock: bool = True
     proxies: list[str] = field(default_factory=list)  # HTTP proxies
+    public_proxies: list[str] = field(default_factory=list)  # HTTP proxies of others, only for ad breaks
     playlist_proxies: list[str] = field(default_factory=list)  # only for Streamlink
     behind: float = 6.0  # Dispatcharr lets a new viewer start this far behind the newest data (a setting there)
     known: Known = field(default_factory=Known)
@@ -334,6 +335,7 @@ class Engine:
                 self.pause.missing += start + choice.begin - before
             if self.pause is not None and piece.feed.kind is not None and piece.num not in self.sessions.main.seen:
                 self.pause.bridged += seconds
+                self.pause.proxied += seconds if piece.feed.kind == STANDBY else 0.0
             self.live.wrote(piece, before)
             self.recording.reset()
             self._pause_passed(piece)
@@ -371,7 +373,8 @@ class Engine:
         self.sessions.remember_at = self.now  # with what the recording has shown
         self.card.clear()
         parts = [f"{seconds:.0f} s {name}" for seconds, name in
-                 ((pause.bridged, "from another session"), (pause.recorded, "from the recording"),
+                 ((pause.bridged - pause.proxied, "from another session"), (pause.proxied, "over a ttv.lol proxy"),
+                  (pause.recorded, "from the recording"),
                   (pause.card, "of the card"), (0.0 if pause.card else pause.missing, "are missing")) if seconds >= 0.5]
         self.log(f"ad break over, the live stream goes on ({' and '.join(parts) or 'nothing is missing'})")
 

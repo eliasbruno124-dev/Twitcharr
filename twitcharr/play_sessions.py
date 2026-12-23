@@ -297,7 +297,8 @@ class Sessions:
         if job.started < feed.asked:
             return  # an older request that was overtaken
         feed.asked, feed.answered, feed.errors = job.started, now, 0
-        engine.quality.loads(quality)
+        if feed.kind is None:
+            engine.quality.loads(quality)
         fresh = feed.take(quality.name, job.result, now, engine.live.dated)
         if feed.ended and feed is self.main and feed.session is engine.options.known.session and not engine.played \
                 and engine.live.num is None:
@@ -310,7 +311,7 @@ class Sessions:
         segment = feed.known[quality.name].get(feed.newest) if fresh else None
         if segment is not None:
             feed.next_poll = now + max(1.0, 0.95 * step)
-            if segment.date is not None:
+            if segment.date is not None and feed.kind is None:  # those of two sessions differ by about a second
                 self.dates.note(feed.seen[feed.newest], segment.date + segment.duration)
         elif feed.ahead and feed.watch.room <= JOIN:  # otherwise content comes first
             feed.next_poll = now + (AD_POLL_SECONDS if feed is self.main else AD_POLL_SPARE_SECONDS)

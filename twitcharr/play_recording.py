@@ -100,13 +100,10 @@ class Recording:
             return
         if not engine.options.adblock:
             return
-        if self.state in ("closed", "none"):
-            if engine.now < self.again:
-                engine.later(self.again)
-            elif engine.quality.wanted() is not None:
-                self.state = "opening"
-                engine.start("archive", limit=ARCHIVE_LIMIT, done=self._opened)
-        elif self.state == "open":
+        if self.state == "none" and engine.now >= self.again:
+            self.state = "closed"
+        self.look()
+        if self.state == "open":
             if engine.live.goes_on and (engine.sessions.back or engine.bridge.holds):
                 return
             self._follow_quality()
@@ -116,6 +113,15 @@ class Recording:
             position = self._wanted()
             if position is not None:
                 self._load_from(position)
+
+    def look(self) -> None:
+        """Find out whether the channel has one."""
+        engine = self.engine
+        if self.state == "closed" and engine.now >= self.again and engine.quality.wanted() is not None:
+            self.state = "opening"
+            engine.start("archive", limit=ARCHIVE_LIMIT, done=self._opened)
+        elif self.state in ("closed", "none") and engine.now < self.again:
+            engine.later(self.again)
 
     def reset(self) -> None:
         """The live content goes on."""
@@ -150,7 +156,7 @@ class Recording:
             self.state, self.again = "closed", engine.now + 1.0
 
     def _give_up(self, why: str, seconds: float) -> None:
-        self.engine.log(f"no recording to bridge the ad in this stream ({why})")
+        self.engine.log(f"no recording to bridge the ads in this stream ({why})")
         self.state, self.again, self.failures = "none", self.engine.now + seconds, 0
         self.archive = self.index = self.taken = self.grown = self.offset = self.lead = None
         self.starts = []

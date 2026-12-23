@@ -314,6 +314,7 @@ class Pause:
     first: bool  # before any content: a pre-roll
     recorded: float = 0.0
     bridged: float = 0.0
+    proxied: float = 0.0  # of that over a public proxy
     card: float = 0.0
     missing: float = 0.0  # content that nothing could replace, with or without a card in its place
     length: float = 0.0  # as logged

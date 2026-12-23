@@ -381,6 +381,7 @@ def player_settings(data_dir: str, config_path: str) -> dict:
 
     adblock           bridge ads with another source (default True)
     http_proxies      own HTTP proxies, "http://[user:password@]host:port"
+    public_proxies    HTTP proxies of ttv.lol for ad breaks, written the same way
     playlist_proxies  entries of twitch-proxy-playlist, for open_with_streamlink()
     live_edge         segments behind live at the start (hls-live-edge)
     behind            seconds behind the newest data at which Dispatcharr lets a new viewer start
@@ -398,5 +399,6 @@ def player_settings(data_dir: str, config_path: str) -> dict:
             edge = int(value[:4])
     behind = stored.get("behind")
     return {"adblock": stored.get("adblock") is not False, "http_proxies": _addresses(stored.get("http_proxies")),
+            "public_proxies": _addresses(stored.get("public_proxies")),
             "playlist_proxies": _config_values(config_path, "twitch-proxy-playlist"), "live_edge": edge,
             "behind": float(behind) if isinstance(behind, int | float) and 0 <= behind <= 600 else BEHIND}
