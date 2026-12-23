@@ -24,6 +24,7 @@ import time
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from urllib.parse import unquote, urljoin, urlsplit
 from urllib.request import getproxies_environment, proxy_bypass_environment
 
@@ -34,6 +35,9 @@ IDLE_PER_TARGET = 4
 # A request over a connection that was open already gets this long for its first byte. The network may have dropped
 # the connection without telling us; a new one then has the rest of the time.
 REUSE_PATIENCE = 2.0
+# A server that is silent for so long after it took a connection comes last for the requests that begin now. This one
+# goes on waiting for it.
+DOUBT_SECONDS = 2.0
 TICK = 0.2  # a waiting request looks this often whether it was cancelled
 NAME_FRESH = 300.0
 NAME_RETRY = 30.0  # after a failed lookup the old addresses are used this long before asking again
@@ -50,8 +54,10 @@ MOST_DIALS = 6  # at a time
 # When none of them has answered by then, the next ones have their turn, or the same again. The kernel repeats a request
 # for a connection after 1, 3 and 7 s only: a line that was gone for a moment would have been back for a while.
 ROUND_SECONDS = 2.0
-# A server that takes the connection but does not get ready for so long is left when there is another one.
+# A server that takes the connection but does not get ready for so long is left when there is another one. When all of
+# them are slow (a proxy far away in the evening), the next one gets more time.
 SET_UP_SECONDS = 3.0
+MOST_PATIENCE = 10.0
 # An answer that stops in the middle goes on over a new connection after this time. After an outage the server sends the
 # next bytes only as much later as the outage took, and never if the router has forgotten the connection.
 STALL_SECONDS = 3.0
@@ -113,8 +119,10 @@ class _Limits:
         self.progress = progress
         self.closed = closed
         self.asked = clock()  # when the server that is at work now got its first word
+        self.doubt: Callable[[], None] | None = None  # called when it is silent for DOUBT_SECONDS
         self.step = "name lookup"
-        self.until: float | None = None  # when this step is given up because there is another way
+        self.until: float | None = None  # when this step is given up ...
+        self.others: Callable[[], bool] = lambda: True  # ... if there is another way
 
     def left(self) -> float:
         if self.closed.is_set() or self.progress is not None and self.progress.cancelled:
@@ -122,7 +130,10 @@ class _Limits:
         now = self.clock()
         if now >= self.deadline:
             raise HttpTimeout(f"timed out ({self.step})")
-        if self.until is not None and now >= self.until:
+        if self.doubt is not None and now >= self.asked + DOUBT_SECONDS:
+            doubt, self.doubt = self.doubt, None
+            doubt()
+        if self.until is not None and now >= self.until and self.others():
             raise _Dead("no answer")
         return self.deadline - now
 
@@ -142,6 +153,7 @@ class _Name:
     running: int = 0
     asked: float = 0.0
     failures: int = 0
+    patience: float = 0.0  # for a server that has taken the connection to get ready, if more than the usual one
 
 
 class _Names:
@@ -204,6 +216,10 @@ class _Names:
         moment = self._failed.get(address)
         return moment is not None and self._clock() - moment < BAD_SECONDS
 
+    def bad(self, address: Address) -> bool:
+        with self._changed:
+            return self._bad(address)
+
     def silent(self, address: Address) -> bool:
         """It did not take a connection lately. If it does now, that is good news."""
         with self._changed:
@@ -220,6 +236,26 @@ class _Names:
             (self._failed if good else self._worked).pop(address, None)
             (self._worked if good else self._failed)[address] = self._clock()
             (self._useless.add if connected and not good else self._useless.discard)(address)
+
+    def unsure(self, address: Address) -> None:
+        """Those that are fine come before it, but not those that failed."""
+        with self._changed:
+            self._worked[address] = -1.0
+
+    def doubt(self, host: str, port: int, address: Address) -> None:
+        """It has taken a connection and is silent. Perhaps the name server knows another one."""
+        self.rate(address, good=False, connected=True)
+        self.again(host, port, self._clock())
+
+    def patience(self, host: str, port: int) -> float:
+        with self._changed:
+            return max(SET_UP_SECONDS, self._names[host, port].patience)
+
+    def took(self, host: str, port: int, seconds: float | None) -> None:
+        """So long a server needed to get ready. None = it was left before that."""
+        with self._changed:
+            needed = self.patience(host, port) if seconds is None else seconds
+            self._names[host, port].patience = min(1.5 * needed, MOST_PATIENCE)
 
     def avoid(self, families: set[int]) -> None:
         """A container often has IPv6 addresses but no way out: do not find that out again for every server."""
@@ -304,10 +340,10 @@ class _Dials:
                 # of no use waits for all others.
                 waited = not self._open or now - self._latest >= DIAL_SECONDS
                 if address is not None:
-                    if waited or self._silent and not self._names.useless(address):
+                    if (waited or self._silent and not self._names.useless(address)) and not self._ask(address, now):
                         self._start(address, now)
                         continue
-                elif self._open and now - self._latest >= ROUND_SECONDS:
+                elif self._open and now - self._latest >= ROUND_SECONDS and not self._poll.poll(0):
                     self._next_round(now)
                     continue
                 elif waited or self._silent:
@@ -339,6 +375,12 @@ class _Dials:
     def _address(self) -> Address | None:
         return self._names.next(*self._name, self._tried) if self._count < MOST_DIALS else None
 
+    def _ask(self, address: Address, now: float) -> bool:
+        """No better one than this is known, and it failed lately: the name server may list others by now. One that was of
+        no use waits a moment for the answer (True)."""
+        return (self._names.bad(address) and self._names.again(*self._name, self._begun)
+                and self._names.useless(address) and now - self._begun < NAME_PATIENCE)
+
     def _start(self, address: Address, now: float) -> None:
         self._tried.append(address)
         silent = self._names.silent(address)
@@ -364,7 +406,7 @@ class _Dials:
         for number, dial in list(self._open.items()):
             if dial is not self._first:
                 self._end(number).sock.close()
-        self._tried, self._count = list(self._useless), 0
+        self._tried, self._useless, self._count = self._useless, [], 0
         self._latest, self._silent = now, True
 
     def _judge(self) -> None:
@@ -396,6 +438,11 @@ class _Route:
     def authority(self) -> str:
         host = f"[{self.host}]" if ":" in self.host else self.host
         return host if self.port == (443 if self.secure else 80) else f"{host}:{self.port}"
+
+    @property
+    def server(self) -> tuple[str, int]:
+        """Where the connection goes."""
+        return self.proxy[:2] if self.proxy else (self.host, self.port)
 
 
 class _Reader(io.BufferedReader):
@@ -568,7 +615,10 @@ class Http:
                     skip = len(have)  # the server ignored the range and starts again
                 if response.status not in (200, 206) or response.status == 206 and not have and not first:
                     explanation = self._explanation(response)
-                    keep = _finished(response)
+                    if response.status < 500:
+                        keep = _finished(response)
+                    else:
+                        self._blame(limits, link.address)
                     raise HttpStatus(response.status, explanation)
                 if size > limit:
                     raise HttpError("the answer is too large")
@@ -677,21 +727,31 @@ class Http:
                     continue
                 link = self._connect(limits, route)
             limits.step = "answer"
+            limits.asked = self._clock()
+            if not kept:
+                limits.doubt = partial(self._names.doubt, *route.server, link.address)
             try:
-                return link, link.ask(limits, method, target, headers, body, kept)
+                response = link.ask(limits, method, target, headers, body, kept)
+                if not kept and limits.doubt is None:
+                    self._names.rate(link.address, good=True)  # slow, but not dead
+                return link, response
             except HttpError:
                 link.close()
                 if not kept:
                     self._blame(limits, link.address)
                 raise
-            except (OSError, ValueError, http.client.HTTPException):
+            except (OSError, ValueError, http.client.HTTPException) as error:
                 link.close()
-                if kept:
-                    self._drop(route)  # most likely the network has lost them all
-                else:
+                if not kept:
                     self._blame(limits, link.address)
+                else:
+                    self._drop(route)  # most likely the network has lost them all
+                    if isinstance(error, _Dead):  # or its server hangs
+                        self._names.unsure(link.address)
                 link = None
                 limits.left()
+            finally:
+                limits.doubt = None
         raise HttpError("the connection broke before the answer")
 
     def _blame(self, limits: _Limits, address: Address) -> None:
@@ -747,7 +807,7 @@ class Http:
         """A connection that is ready for a request. A server may take it and still be of no use (a proxy that refuses,
         a wrong certificate, silence): then the next one has its turn."""
         proxied = route.proxy is not None
-        host, port = route.proxy[:2] if route.proxy else (route.host, route.port)
+        host, port = route.server
         limits.step = "name lookup"
         self._names.find(host, port, limits)
         failed = HttpProxyError("no connection to the proxy") if proxied else HttpError("no connection to the server")
@@ -759,8 +819,9 @@ class Http:
                 if found is None:
                     raise failed
                 limits.asked = limits.clock()
-                patience = max(SET_UP_SECONDS, limits.left() / 2)
-                limits.until = limits.asked + patience if dials.others else None
+                limits.doubt = partial(self._names.doubt, host, port, found[1])
+                limits.until = limits.asked + max(self._names.patience(host, port), (limits.deadline - limits.asked) / 2)
+                limits.others = lambda: dials.others
                 try:
                     return self._set_up(limits, route, *found)
                 except (HttpTimeout, HttpCancelled):
@@ -769,7 +830,7 @@ class Http:
                     failed = error
                     dials.drop(found[1])
                 finally:
-                    limits.until = None
+                    limits.doubt = limits.until = None
         finally:
             dials.close()
 
@@ -785,6 +846,7 @@ class Http:
                 sock = self._encrypt(limits, sock, route.host)
             link = _Link(sock, limits, address)
             self._names.rate(address, good=True)
+            self._names.took(*route.server, self._clock() - limits.asked)
             return link
         except (OSError, ValueError, http.client.HTTPException) as error:
             self._blame(limits, address)
@@ -793,6 +855,8 @@ class Http:
             if isinstance(error, ssl.SSLCertVerificationError):
                 raise HttpError("the certificate of the server is not valid") from None
             silent = isinstance(error, _Dead)
+            if silent:
+                self._names.took(*route.server, None)
             if limits.step == "proxy":
                 raise HttpProxyError("the proxy does not answer" if silent else "the proxy closed the connection"
                                      ) from None
