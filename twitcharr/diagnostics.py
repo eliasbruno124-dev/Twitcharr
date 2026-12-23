@@ -154,11 +154,11 @@ def test_http_proxies(proxies: list[str], login: str = "") -> list[dict]:
     def candidates() -> Iterator[str]:
         if login:
             yield login
-        yield from TwitchClient().top_streams(limit=3)
+        yield from TwitchClient().top_streams(3)
 
     def live_channel() -> tuple[str, str]:
         """A channel that can be opened without a proxy, so that a later failure is the proxy's. Or "" and why not."""
-        problem = "no channel is live"
+        problem = "it named no live channel"
         try:
             for name in candidates():
                 try:

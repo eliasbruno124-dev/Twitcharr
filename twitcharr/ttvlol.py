@@ -433,21 +433,6 @@ def _install(data_dir: str, body: bytes, release: dict[str, str | int]) -> str:
     return problem
 
 
-def info(data_dir: str) -> dict:
-    """Return current state for UI/logging — never raises."""
-    state = _load_state(data_dir)
-    target = plugin_file(data_dir)
-    return {
-        "installed": os.path.exists(target),
-        "path": target,
-        "release_tag": state.get("release_tag", ""),
-        "last_update": state.get("last_update"),
-        "last_check": state.get("last_check"),
-        "size": state.get("size"),
-        "sha256": state.get("sha256"),
-    }
-
-
 def needs_check(data_dir: str, *, max_age_hours: float = 24) -> bool:
     """True if no plugin file or the last successful check was > max_age_hours ago.
 

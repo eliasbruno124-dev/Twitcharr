@@ -200,28 +200,11 @@ def _safe_m3u_url(existing_url: str, safe_m3u_path: str) -> str:
     return urlunsplit((current.scheme, current.netloc, safe.path, safe.query, safe.fragment))
 
 
-def ensure_twitcharr_m3u_tuner(
-    *,
-    base_url: str,
-    api_key: str,
-    safe_m3u_path: str,
-) -> dict[str, Any]:
-    """Update Emby M3U tuner hosts tagged for Twitcharr to the safe URL.
-
-    Jellyfin has no tags on tuners and no way to list them, so its tuner stays
-    as the user set it up.
-    """
-    if not _configured(base_url, api_key) or not (safe_m3u_path or "").strip():
-        return {"status": "skipped", "message": "Media-server URL, API key or M3U path not configured"}
-    try:
-        return _update_tuners(Server(base_url, api_key, START_BUDGET_S), safe_m3u_path.strip())
-    except ServerError as exc:
-        return {"status": "error", "message": str(exc)}
-
-
 def _update_tuners(server: Server, path: str) -> dict[str, Any]:
-    if server.call("GET", "/LiveTv/TunerHosts").status_code in (404, 405):
-        return {"status": "skipped", "message": "This server does not list its tuners; set the M3U URL there"}
+    """Update Emby's M3U tuner hosts tagged for Twitcharr to the safe URL.
+
+    Jellyfin has no tags on tuners and no way to list them, so its tuner stays as the user set it up.
+    """
     payload = server.get("/LiveTv/TunerHosts")
     checked = 0
     updated: list[dict[str, str]] = []

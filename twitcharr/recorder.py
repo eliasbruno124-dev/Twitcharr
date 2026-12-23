@@ -63,6 +63,9 @@ START_MATCH_SECONDS = 120
 ACTIVE_STATUSES = {"new", "inprogress"}
 # A recording without a running Dispatcharr stream for this long is stalled.
 STALL_SECONDS = 60
+# A channel that is live but cannot be played ends every recording soon after its start. The pause before
+# the next one doubles up to this; a recording that ran this long starts over with the short one.
+MAX_RESTART_PAUSE = 900
 # A timer that is gone this close to its end was not cancelled by anybody.
 ENDED_BY_ITSELF_SECONDS = 300
 PLACEHOLDER_PREFIXES = ("⚫", "⏰", "📅")
@@ -181,7 +184,7 @@ def _timer_of(timers: list[dict], channel_id: str, programme_id: str, entry: dic
 def _start_recording(server: Server, entry: dict, channels: list[dict], timers: list[dict]) -> dict:
     channel = _find_channel(channels, entry)
     if channel is None:
-        return {"status": "waiting", "message": "channel not found in the media server's Live TV"}
+        return {"status": "waiting", "message": "the media server's Live TV has no channel, or several, with this name"}
     programmes = _extract_items(server.get("/LiveTv/Programs",
                                            params={"ChannelIds": channel["Id"], "IsAiring": "true"}))
     programme = _live_programme(programmes, entry)
@@ -299,6 +302,7 @@ def sync_recordings(
             continue
         entry = by_login.get(login)
         rec = state.get(login)
+        restarts = 0  # in a row, each after a short recording
         try:
             if rec and entry and entry.get("live") and entry.get("started_at") and \
                     rec.get("stream_start") and rec["stream_start"] != entry["started_at"]:
@@ -319,24 +323,24 @@ def sync_recordings(
                     actions.append({"login": login, "action": "cancelled-in-media-server"})
                     continue
                 status = _status(timer) if timer else "completed"
-                stalled = False
-                if status == "inprogress" and playing is not None:
-                    if login in playing:
-                        rec.pop("idle_since", None)
-                    else:
-                        idle_since = float(rec.setdefault("idle_since", now))
-                        stalled = now - idle_since >= STALL_SECONDS and \
-                            now - float(rec.get("started_at") or 0) >= STALL_SECONDS
-                if status in ACTIVE_STATUSES and not stalled:
+                if status == "inprogress" and playing is not None and login in playing:
+                    rec.pop("idle_since", None)
                     continue
-                if stalled:
-                    status = "stalled"
-                # Completed, Error or Cancelled while the stream still runs:
-                # the connection dropped. Clear the old timer (one timer per
-                # programme) and record on into a new file.
+                if status == "new" or (status == "inprogress" and playing is None):
+                    continue
+                # Stalled, or Completed, Error or Cancelled while the stream still runs: the connection dropped.
+                idle_since = float(rec.setdefault("idle_since", now))
+                if idle_since - float(rec.get("started_at") or 0) < MAX_RESTART_PAUSE:
+                    restarts = int(rec.get("restarts") or 0)
+                pause = min(STALL_SECONDS * 2 ** restarts, MAX_RESTART_PAUSE)
+                if now - idle_since < pause and (restarts or status == "inprogress"):
+                    continue
+                # Clear the old timer (one timer per programme) and record on into a new file.
                 end(login)
-                actions.append({"login": login, "action": "restarting", "previous_status": status})
+                actions.append({"login": login, "action": "restarting",
+                                "previous_status": "stalled" if status == "inprogress" else status})
                 state.pop(login)
+                restarts += 1
             if entry is None or not entry.get("live"):
                 continue  # offline, not confirmed yet, and nothing recording
             if channels is None:
@@ -353,6 +357,7 @@ def sync_recordings(
                     "started_at": int(now),
                     "ends_at": result["ends_at"],
                     "active": True,
+                    "restarts": restarts,
                 }
                 actions.append({"login": login, "action": result["status"], "timer_id": result["timer_id"],
                                 "name": result["name"]})

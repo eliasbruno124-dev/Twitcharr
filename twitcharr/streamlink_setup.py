@@ -78,38 +78,27 @@ def build_streamlink_config_lines(
     *,
     plugin_dirs: str,
     proxy_servers: str,
-    low_latency: bool,
-    fast_startup: bool = False,
     player_type: str = "site",
 ) -> list[str]:
     """Return the long-lived Streamlink options written to the config file.
 
-    Twitcharr always writes the stable profile (``fast_startup=False``,
-    ``low_latency=False``): measured on 2026-11-24, it delivers the first
-    megabyte in ~1.7 s versus ~6.5 s for the aggressive live-edge-1 profile,
-    because it starts with finished segments instead of waiting for new ones,
-    and it rides out short stalls. Since 1.3.9 it starts ten segments back
-    (``hls-live-edge=10``) so a media server's start buffer fills at once.
-    The parameters remain for callers.
+    No low-latency options: measured on 2026-11-24, the first megabyte then
+    takes ~6.5 s instead of ~1.7 s, because Streamlink waits for new segments
+    instead of starting with finished ones, and short stalls show.
 
     Without `plugin_dirs` (ttv.lol's Twitch plugin is missing, does not load,
     or the ad blocker is off) Streamlink plays with its own Twitch plugin. It
     does not know the ``twitch-proxy-...`` options and refuses to start with
     them.
     """
-    base_http_timeout = "5" if fast_startup else "10"
-    base_segment_timeout = "4" if fast_startup else "6"
-    base_stream_timeout = "10" if fast_startup else "20"
-    base_segment_attempts = "1" if fast_startup else "2"
-
     lines: list[str] = [
         "loglevel=warning",
         "stdout",
         *([f"plugin-dir={plugin_dirs}"] if plugin_dirs else []),
-        f"http-timeout={base_http_timeout}",
-        f"stream-segment-attempts={base_segment_attempts}",
-        f"stream-segment-timeout={base_segment_timeout}",
-        f"stream-timeout={base_stream_timeout}",
+        "http-timeout=10",
+        "stream-segment-attempts=2",
+        "stream-segment-timeout=6",
+        "stream-timeout=20",
         # Dispatcharr containers usually do not have a usable browser. With
         # ttv.lol playlist proxies, Streamlink does not need client-integrity.
         "webbrowser=no",
@@ -122,27 +111,14 @@ def build_streamlink_config_lines(
         "twitch-access-token-param=platform=web",
         "retry-streams=1",
         "retry-max=2",
-    ]
-    if not low_latency:
         # Start ten finished segments behind live. The media server gets about
         # 20 s of video at once and can fill its start buffer right away instead
         # of waiting for it in real time (measured 2026-12-01 with Emby: cold
         # start 5.5-8 s instead of 14 s). Costs about 14 s extra delay to live.
-        lines.append("hls-live-edge=10")
-    if fast_startup:
-        lines.extend([
-            "hls-playlist-reload-attempts=2",
-            "hls-playlist-reload-time=segment",
-        ])
+        "hls-live-edge=10",
+    ]
     if plugin_dirs and proxy_servers.strip():
         lines.append(f"twitch-proxy-playlist={proxy_servers.strip()}")
-    if low_latency:
-        lines.extend([
-            "twitch-low-latency",
-            f"hls-live-edge={1 if fast_startup else 2}",
-            f"stream-segment-threads={4 if fast_startup else 3}",
-            "hls-segment-stream-data",
-        ])
     return lines
 
 
@@ -150,16 +126,12 @@ def _write_streamlink_config(
     *,
     data_dir: str,
     proxy_servers: str,
-    low_latency: bool,
-    fast_startup: bool,
     player_type: str = "site",
 ) -> str:
     path = streamlink_config_path(data_dir)
     lines = build_streamlink_config_lines(
         plugin_dirs=ttvlol.plugin_dir(data_dir) if proxy_servers.strip() and ttvlol.usable(data_dir) else "",
         proxy_servers=proxy_servers,
-        low_latency=low_latency,
-        fast_startup=fast_startup,
         player_type=player_type,
     )
     write_if_changed(path, "\n".join(lines) + "\n")
@@ -216,8 +188,6 @@ def get_or_create_stream_profile(
     data_dir: str,
     proxy_servers: str,
     quality: str,
-    low_latency: bool,
-    fast_startup: bool = False,
     player_type: str = "site",
     auto_mbps: float | None = None,
 ):
@@ -235,8 +205,6 @@ def get_or_create_stream_profile(
     config_path = _write_streamlink_config(
         data_dir=data_dir,
         proxy_servers=proxy_servers,
-        low_latency=low_latency,
-        fast_startup=fast_startup,
         player_type=player_type,
     )
     parameters = build_streamlink_parameters(config_path=config_path, quality=quality)
@@ -251,6 +219,15 @@ def get_or_create_stream_profile(
         return profile  # unchanged: no database write on every scheduler tick
     profile, _ = StreamProfile.objects.update_or_create(name=PROFILE_NAME, defaults=wanted)
     return profile
+
+
+def stream_profile_starts(data_dir: str) -> bool:
+    """False when the StreamProfile is gone or starts another runner or another config file than ours."""
+    from core.models import StreamProfile
+
+    parameters = StreamProfile.objects.filter(name=PROFILE_NAME).values_list("parameters", flat=True).first()
+    ours = build_streamlink_parameters(config_path=streamlink_config_path(data_dir), quality="best")
+    return bool(parameters) and parameters.startswith(ours.removesuffix("best"))
 
 
 def get_or_create_media_server_output_profile():
@@ -331,6 +308,15 @@ def managed_channels():
     from apps.channels.models import Channel
 
     return Channel.objects.filter(tvg_id__startswith=TVG_ID_PREFIX, stream_profile__name=PROFILE_NAME)
+
+
+def _remembered_channels(channel_ids):
+    """Ids of remembered channels that still have a Twitcharr stream, whatever else was changed on them by hand."""
+    from apps.channels.models import ChannelStream
+
+    return ChannelStream.objects.filter(
+        channel_id__in=list(channel_ids), stream__custom_properties__owner=OWNER_TAG
+    ).values_list("channel_id", flat=True)
 
 
 def _logo_for(channel_name: str, icon_url: str | None, known: dict):
@@ -504,8 +490,6 @@ def sync_channels(
     starting_channel_number: int,
     proxy_servers: str,
     quality: str,
-    low_latency: bool,
-    fast_startup: bool = False,
     player_type: str = "site",
     profile_names: list[str] | None = None,
     keep: set[str] | frozenset[str] = frozenset(),
@@ -547,8 +531,6 @@ def sync_channels(
         profile_options={
             "proxy_servers": proxy_servers,
             "quality": quality,
-            "low_latency": low_latency,
-            "fast_startup": fast_startup,
             "player_type": player_type,
             "auto_mbps": auto_mbps,
         },
@@ -584,8 +566,11 @@ def _sync_channels(
     # --- read -------------------------------------------------------------
     wanted_tvg_ids = {channel_tvg_id(e["login"]) for e in entries}
     owned_streams = list(Stream.objects.filter(custom_properties__owner=OWNER_TAG).order_by("id"))
+    known_ids = {channel_id: channel_tvg_id(login) for login, channel_id in channel_ids.items()}
     twitch_channels = list(
-        Channel.objects.filter(tvg_id__startswith=TVG_ID_PREFIX).select_related("logo").order_by("id")
+        Channel.objects.filter(Q(tvg_id__startswith=TVG_ID_PREFIX) | Q(id__in=_remembered_channels(known_ids)))
+        .select_related("logo")
+        .order_by("id")
     )
     placeholder_channels, placeholder_streams = 0, 0
     if any(c.tvg_id == LEGACY_PLACEHOLDER_TVG_ID for c in twitch_channels) or any(
@@ -593,15 +578,15 @@ def _sync_channels(
     ):
         placeholder_channels, placeholder_streams = _delete_legacy_placeholder()
 
-    known_ids = set(channel_ids.values())
     managed: dict[str, Channel] = {}
     stale_channels: list[int] = []
     for channel in twitch_channels:
         ours = channel.stream_profile_id == profile.id
-        if channel.tvg_id in wanted_tvg_ids:
-            if channel.id in known_ids or (ours and channel.tvg_id not in managed):
-                managed[channel.tvg_id] = channel
-        elif ours and channel.tvg_id not in stay and channel.tvg_id != LEGACY_PLACEHOLDER_TVG_ID:
+        tvg_id = channel.tvg_id if (channel.tvg_id or "").startswith(TVG_ID_PREFIX) else known_ids[channel.id]
+        if tvg_id in wanted_tvg_ids:
+            if channel.id in known_ids or (ours and tvg_id not in managed):
+                managed[tvg_id] = channel
+        elif ours and tvg_id not in stay and tvg_id != LEGACY_PLACEHOLDER_TVG_ID:
             stale_channels.append(channel.id)
     previous_logo_ids = {
         c.logo_id for c in twitch_channels
@@ -877,12 +862,15 @@ def _stop_proxy_sessions(channel_uuids) -> int:
     return stopped
 
 
-def uninstall_managed_objects(data_dir: str = "") -> dict:
+def uninstall_managed_objects(data_dir: str = "", channel_ids=()) -> dict:
+    """`channel_ids`: what the lineup memory knows, for channels whose tvg_id or StreamProfile was changed by hand."""
     from apps.channels.models import Channel, Logo, Stream
     from core.models import OutputProfile, StreamProfile
 
     streams = Stream.objects.filter(custom_properties__owner=OWNER_TAG)
-    channels = managed_channels()
+    channels = Channel.objects.filter(
+        id__in={*managed_channels().values_list("id", flat=True), *_remembered_channels(channel_ids)}
+    )
     managed_logo_ids = set(
         channels.filter(
             Q(logo__name__startswith="Twitcharr: ") | Q(logo__name__startswith="Twitch: ")

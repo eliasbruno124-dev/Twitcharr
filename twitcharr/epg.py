@@ -110,6 +110,13 @@ def _dispatcharr_zone_name() -> str:
     return ""
 
 
+def _container_zone_name() -> str:
+    """The container's TZ as Dispatcharr read it: Django sets the variable itself to UTC at its start."""
+    from django.conf import settings
+
+    return str(getattr(settings, "DISPATCHARR_DISPLAY_TZ", None) or "")
+
+
 # Guide texts ask for the zone many times per build; Dispatcharr's setting is
 # read at most once a minute per process.
 _SERVER_ZONE_TTL_SECONDS = 60
@@ -128,34 +135,18 @@ def _server_zone():
 
 
 def _lookup_server_zone():
-    name = _dispatcharr_zone_name()
-    if name and name not in _UTC_NAMES:
-        zone = resolve_time_zone(name)
+    for name in (_dispatcharr_zone_name(), _container_zone_name()):
+        zone = resolve_time_zone(name) if name not in _UTC_NAMES else None
         if zone is not None:
             return zone
-    try:
-        from django.conf import settings as django_settings
-
-        name = getattr(django_settings, "TIME_ZONE", "") or ""
-        if name and name not in _UTC_NAMES:
-            zone = resolve_time_zone(name)
-            if zone is not None:
-                return zone
-    except Exception:
-        pass
-    zone = datetime.now().astimezone().tzinfo
-    offset = zone.utcoffset(None) if zone else None
-    if zone is None or (offset == timedelta(0) and str(zone.tzname(None)) in _UTC_NAMES):
-        return None
-    return zone
+    return None
 
 
 def _display_zone(zone_hint: str | None = None):
     """Zone for clock times in guide texts.
 
-    1. the plugin setting, 2. Dispatcharr's time zone setting, Django's
-    TIME_ZONE or the container's TZ, unless it is plain UTC, 3. the zone the streamer planned the stream in (the schedule
-    calendar's TZID), 4. UTC.
+    1. the plugin setting, 2. Dispatcharr's time zone setting or the container's TZ, unless they are plain UTC,
+    3. the zone the streamer planned the stream in (the schedule calendar's TZID), 4. UTC.
     """
     if LOCAL_TZ is not None:
         return LOCAL_TZ
@@ -399,7 +390,6 @@ def build_entries(
     *,
     include_offline: bool = True,
     offline_icon_url: str = "",
-    offline_program_icon_url: str = "",
     use_live_thumbnails: bool = False,
     cache_bust: int = 0,
     profiles_by_login: dict[str, list[str]] | None = None,
@@ -444,7 +434,6 @@ def build_entries(
     games = client.get_games(game_ids) if game_ids else {}
 
     offline_icon = (offline_icon_url or "").strip()
-    offline_program_icon = (offline_program_icon_url or offline_icon_url or "").strip()
     separator = decode_description_separator(description_separator)
     indicator_mode = (live_indicator_mode or "xmltv").strip().lower()
     if indicator_mode not in {"xmltv", "emoji", "both", "none"}:
@@ -568,7 +557,7 @@ def build_entries(
             # Programme art: the streamer's own offline picture (16:9, set on
             # Twitch) when there is one, else the avatar. The channel logo
             # above stays the avatar.
-            program_icon_stable = u.offline_image_url or u.profile_image_url or offline_program_icon
+            program_icon_stable = u.offline_image_url or u.profile_image_url or offline_icon
             program_icon_url = _cache_bust_image_url(program_icon_stable, cache_bust)
             game_name = ""
             title = "⚫ Offline"

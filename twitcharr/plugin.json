@@ -15,7 +15,7 @@
       "type": "text",
       "default": "",
       "placeholder": "gronkh, papaplatte(family), knossi\ntop:de:25\ngame:Just Chatting:10\nsearch:knossi",
-      "description": "Enter Twitch names or channel addresses, separated by commas, spaces or line breaks; # starts a comment. Discovery rules are supported: top, top:<lang>:<n>, game:<category>:<n>, search:<text>:<n>; put a name that contains a comma in quotes. Append (profile1, profile2) to any entry to add its channels to specific Dispatcharr channel profiles."
+      "description": "Enter Twitch names or channel addresses, separated by commas, spaces or line breaks; # starts a comment. Discovery rules are supported: top, top:<lang>:<n>, game:<category>:<n>, search:<text>:<n>; put a name that contains a comma in quotes. Append (profile1, profile2) to any entry to add its channels to specific Dispatcharr channel profiles. Removing an entry removes its channels, together with Dispatcharr's own recordings of them."
     },
     {
       "id": "channel_profiles",
@@ -74,7 +74,7 @@
         {"value": "720p", "label": "720p"},
         {"value": "480p", "label": "480p"}
       ],
-      "description": "Automatic measures your internet connection for up to 2 seconds before each stream starts and plays the best quality it can carry, 50 and 60 fps included; the stream keeps that resolution, and on a slow line a lower quality is scaled up to it. A fixed maximum helps when a device on weak Wi-Fi stutters. Streams without that exact quality fall back to the next lower one."
+      "description": "Automatic measures your internet connection for up to 2 seconds before each stream starts and plays the best quality it can carry, 50 and 60 fps included; the stream keeps that resolution, and on a slow line a lower quality is scaled up to it. A fixed maximum helps when a device on weak Wi-Fi stutters. Streams without that exact quality fall back to the next lower one; a channel that offers nothing smaller plays in its only quality."
     },
     {
       "id": "include_offline",
@@ -102,7 +102,7 @@
       "label": "Coming up lead time (minutes)",
       "type": "number",
       "default": 30,
-      "description": "How long before a scheduled stream the guide shows 'Coming up at <time>'. With 'Show offline channels' off, the channel also appears this early and stays until the planned end. 0 shows the channel only from the planned start."
+      "description": "How long before a scheduled stream the guide shows 'Coming up at <time>'. With 'Show offline channels' off, the channel also appears this early and stays until the stream goes live, at most one hour past the planned start. 0 shows the channel only from the planned start."
     },
     {
       "id": "time_zone",
@@ -152,7 +152,7 @@
       "label": "Ad blocker",
       "type": "boolean",
       "default": true,
-      "description": "When Twitch puts ads into the stream, Twitcharr plays the same moment from the channel's running recording or from another session that has no ads, and returns to the live picture afterwards. If neither works, an 'Ad break' card with a countdown keeps the picture moving. Turn off to play exactly what Twitch sends, ads included."
+      "description": "When Twitch puts ads into the stream, Twitcharr plays the same moment from the channel's running recording or from another session that has no ads, and returns to the live picture afterwards. If neither works, an 'Ad break' card with a countdown keeps the picture moving. Turn off to do without the recording, other sessions and proxies: the card then stands for the whole ad break. The ads themselves are never shown, because a change of the picture format can end the playback in Emby and Jellyfin."
     },
     {
       "id": "http_proxies",
@@ -160,7 +160,7 @@
       "type": "string",
       "default": "",
       "placeholder": "http://user:password@host:port",
-      "description": "Optional, only used while the ad blocker is on: an HTTP proxy in a country where Twitch shows no ads, for example a VPN container with an HTTP proxy (it has to support CONNECT; SOCKS does not work). Several can be separated by commas; write special characters in a password as %40, %2C and so on. Only the small playlist requests at the start of a stream go through it, the video itself comes straight from Twitch."
+      "description": "Optional, only used while the ad blocker is on: an HTTP proxy in a country where Twitch shows no ads, for example a VPN container with an HTTP proxy (it has to support CONNECT; SOCKS does not work). Several can be separated by commas; write special characters in a password as %40, %2C and so on. Only the small playlist requests go through it, one about every 2 seconds as long as the stream runs, so it has to stay reachable; the video itself comes straight from Twitch."
     },
     {
       "id": "media_server_url",
@@ -185,50 +185,23 @@
       "type": "text",
       "default": "",
       "placeholder": "gronkh, papaplatte\n*",
-      "description": "Twitch names whose streams the Emby/Jellyfin DVR records from going live to going offline, separated by commas or line breaks; * records every channel. Names and addresses as in the channel field, but no discovery rules. Needs the URL and API key above and a recording folder in the media server. A short stream drop does not end the recording; a longer one continues in a new file. A recording you cancel in the media server is not restarted until the next stream."
+      "description": "Twitch names whose streams the Emby/Jellyfin DVR records from going live to going offline, separated by commas or line breaks; * records every channel. Names and addresses as in the channel field, but no discovery rules; a name that is not among the channels is not recorded. Needs the URL and API key above and a recording folder in the media server. A short stream drop does not end the recording; a longer one continues in a new file. A recording you cancel in the media server is not restarted until the next stream."
     }
   ],
   "actions": [
     {
       "id": "setup",
       "label": "Sync now",
-      "description": "Runs the complete refresh flow in the background: update ttv.lol if needed, refresh Twitch data, write the guide, sync channels and have the media server read the new guide.",
+      "description": "Brings everything up to date at once: channels, guide, StreamProfile and ttv.lol, then has the media server read the new guide. Afterwards Twitcharr keeps it current by itself.",
       "button_label": "Sync now",
       "button_variant": "filled",
       "button_color": "blue",
       "async": true
     },
     {
-      "id": "refresh_epg",
-      "label": "Refresh guide",
-      "description": "Refreshes Twitch live status, writes XMLTV guide data and updates Dispatcharr EPG rows before refreshing clients.",
-      "button_label": "Refresh guide",
-      "button_variant": "outline",
-      "button_color": "blue",
-      "async": true
-    },
-    {
-      "id": "sync_channels",
-      "label": "Sync channels",
-      "description": "Writes the current guide, creates or updates channels, links them to fresh EPG rows immediately and refreshes the media server.",
-      "button_label": "Sync channels",
-      "button_variant": "outline",
-      "button_color": "blue",
-      "async": true
-    },
-    {
-      "id": "run_all",
-      "label": "Full refresh",
-      "description": "Runs the ttv.lol check, refreshes Twitch metadata, writes the guide, syncs channels and refreshes the media server in one pass.",
-      "button_label": "Full refresh",
-      "button_variant": "outline",
-      "button_color": "blue",
-      "async": true
-    },
-    {
       "id": "measure_bandwidth",
       "label": "Measure bandwidth",
-      "description": "Measures the connection for at most 2 seconds, saves the Mbps value and updates the automatic Streamlink quality.",
+      "description": "Measures the connection for at most 2 seconds, shows the result and remembers it for the automatic quality.",
       "button_label": "Measure bandwidth",
       "button_variant": "outline",
       "button_color": "blue"
@@ -268,7 +241,7 @@
       "confirm": {
         "required": true,
         "title": "Remove all managed objects?",
-        "message": "Deletes the Twitch StreamProfile, OutputProfile, EPG source and every channel or stream created by Twitcharr, and ends its running recordings. The plugin and its settings stay in place, automatic updates are paused until you press Sync now. Emby/Jellyfin Refresh Guide is triggered afterwards if configured."
+        "message": "Deletes the Twitch StreamProfile, OutputProfile, EPG source and every channel or stream created by Twitcharr, and ends its running recordings. Dispatcharr's own recordings and recording rules of these channels are deleted with them. The plugin and its settings stay in place, automatic updates are paused until you press Sync now. Emby/Jellyfin Refresh Guide is triggered afterwards if configured."
       }
     }
   ]

@@ -21,7 +21,6 @@ import re
 import time
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -61,8 +60,6 @@ query Twitcharr($login: String!) {
       title
       createdAt
       viewersCount
-      type
-      previewImageURL(width: 640, height: 360)
       game {
         id
         name
@@ -134,15 +131,11 @@ class TwitchUser:
 @dataclass
 class TwitchStream:
     user_id: str
-    user_login: str
-    user_name: str
     title: str = ""
     game_id: str = ""
     game_name: str = ""
     started_at: str = ""
     viewer_count: int = 0
-    thumbnail_url: str = ""
-    is_live: bool = True
 
 
 @dataclass
@@ -163,8 +156,7 @@ class _Throttled(RuntimeError):
 class TwitchClient:
     """What Twitch says right now. One client per check: everything is asked once and then remembered."""
 
-    def __init__(self, *, session: requests.Session | None = None):
-        self._session = session
+    def __init__(self):
         self._sessions = web.SessionPool()
         self._users: dict[str, TwitchUser] = {}
         self._streams: dict[str, TwitchStream] = {}
@@ -180,11 +172,6 @@ class TwitchClient:
         self.failed_rules: set[str] = set()
         self.missing_rules: set[str] = set()
         self.rule_logins: dict[str, list[str]] = {}
-
-    @property
-    def lookup_failed(self) -> set[str]:
-        """Everything Twitch left unanswered; true if anything is missing."""
-        return self.failed_logins | self.failed_rules
 
     def _headers(self) -> dict:
         return {
@@ -249,7 +236,7 @@ class TwitchClient:
                 results[index] = stop[0]
                 return
             try:
-                with nullcontext(self._session) if self._session else self._sessions.session() as session:
+                with self._sessions.session() as session:
                     results[index] = self._post_gql(payloads[index], session=session, deadline=deadline)
                 answered.append(index)
             except Exception as exc:  # noqa: BLE001 - handed to the caller, the other requests go on
@@ -261,9 +248,8 @@ class TwitchClient:
         # Start anywhere: when time or Twitch's patience runs out, it must not hit the same channels in every check.
         first = random.randrange(len(payloads))
         order = [*range(first, len(payloads)), *range(first)]
-        if len(payloads) == 1 or self._session is not None:
-            for index in order:
-                send(index)
+        if len(payloads) == 1:
+            send(0)
         else:
             with ThreadPoolExecutor(max_workers=min(PARALLEL, len(payloads))) as pool:
                 list(pool.map(send, order))
@@ -278,7 +264,7 @@ class TwitchClient:
         unclear = self._ask_channels(todo, deadline)
         if unclear and not self._unreached:
             # Skipped by Twitch, or an error for this one channel: most of these are gone a moment later.
-            unclear = self._ask_channels(list(unclear), deadline)
+            unclear = self._ask_channels(list(unclear), deadline, details=False)
         for login, why in unclear.items():
             self.failed_logins.add(login)
             warn_rarely(f"failed:{login}", 3600, "No valid Twitch answer for %s: %s", login, why)
@@ -286,8 +272,11 @@ class TwitchClient:
         if self._outage and wanted and self._unreached.issuperset(wanted):
             raise self._outage
 
-    def _ask_channels(self, logins: list[str], deadline: float) -> dict[str, str]:
-        """Look up `logins`. Returns those Twitch answered, but not validly, with the reason."""
+    def _ask_channels(self, logins: list[str], deadline: float, *, details: bool = True) -> dict[str, str]:
+        """Look up `logins`. Returns those Twitch answered, but not validly, with the reason.
+
+        Without `details` an answer also counts when Twitch could not look up the category or a picture.
+        """
         if not logins:
             return {}
         batches = list(_chunks(logins, GQL_BATCH))
@@ -303,13 +292,13 @@ class TwitchClient:
                 continue
             for index, login in enumerate(batch):
                 try:
-                    self._read_channel(login, answer[index] if index < len(answer) else None)
+                    self._read_channel(login, answer[index] if index < len(answer) else None, details)
                 except _NoAnswer as exc:
                     unclear[login] = str(exc)
         return unclear
 
-    def _read_channel(self, login: str, item: Any) -> None:
-        data = _answer_data(item)
+    def _read_channel(self, login: str, item: Any, details: bool) -> None:
+        data = _answer_data(item if details else _without_detail_errors(item))
         user = data.get("user")
         if user is None and "user" in data:
             self.missing_logins.add(login)
@@ -340,15 +329,11 @@ class TwitchClient:
             viewers = stream.get("viewersCount")
             self._streams[login] = TwitchStream(
                 user_id=twitch_user.id,
-                user_login=login,
-                user_name=twitch_user.display_name,
                 title=_text(stream.get("title"), 255),
                 game_id=game_id,
                 game_name=game_name,
                 started_at=_text(stream.get("createdAt")),
                 viewer_count=viewers if isinstance(viewers, int) else 0,
-                thumbnail_url=_text(stream.get("previewImageURL")),
-                is_live=True,
             )
 
     def get_users(self, logins: Sequence[str]) -> dict[str, TwitchUser]:
@@ -405,22 +390,25 @@ class TwitchClient:
             raise _NoAnswer("no channel in the answer")
         return logins
 
-    def _found_by(self, item: dict) -> list[str]:
+    def top_streams(self, limit: int) -> list[str]:
+        """The channels with the most viewers on Twitch."""
+        item = {"type": "top", "languages": [], "limit": limit}
         self.find_channels([item])
         return list(self.rule_logins.get(rule_key(item), []))
 
-    def streams_in_game(self, name: str, *, limit: int = 10) -> list[str]:
-        """Return logins of the top-`limit` live streams in a Twitch category."""
-        return self._found_by({"type": "game", "value": name, "limit": limit}) if name else []
 
-    def top_streams(self, *, languages: Sequence[str] = (), limit: int = 25) -> list[str]:
-        """Top live streams globally, optionally filtered by language code (de/en/...)."""
-        codes = [code.lower() for code in languages if code]
-        return self._found_by({"type": "top", "languages": codes, "limit": limit})
+_DETAILS = {"description", "profileImageURL", "offlineImageURL", "viewersCount", "game"}
 
-    def search_channels(self, query: str, *, limit: int = 10) -> list[str]:
-        """Smooth-typing search: maps a free-text query to the best matching logins."""
-        return self._found_by({"type": "search", "value": query, "limit": limit}) if query else []
+
+def _without_detail_errors(item: Any) -> Any:
+    """The answer about a channel without the errors that only leave a gap in its details."""
+    if not isinstance(item, dict) or not isinstance(item.get("errors"), list):
+        return item
+
+    def matters(error: Any) -> bool:
+        path = error.get("path") if isinstance(error, dict) else None
+        return not (isinstance(path, list) and path[:1] == ["user"] and any(step in _DETAILS for step in map(str, path)))
+    return {**item, "errors": [error for error in item["errors"] if matters(error)]}
 
 
 def _answer_data(item: Any) -> dict:

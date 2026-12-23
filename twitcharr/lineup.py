@@ -37,8 +37,11 @@ OFFLINE_CONFIRM_SECONDS = 25
 # Channels found by a rule stay this long after the rule stopped listing them,
 # so two streamers swapping places do not swap channels in Dispatcharr.
 RULE_GRACE_SECONDS = 30 * 60
-# Twitch also answers "no such user" during hiccups and short suspensions.
-MISSING_CONFIRM_SECONDS = 6 * 3600
+# Twitch also answers "no such user" during hiccups and while a streamer is suspended, often for days.
+# A deleted channel would come back as a new one, without anything that was set up for it in Dispatcharr.
+MISSING_CONFIRM_SECONDS = 14 * 24 * 3600
+# Until then it counts as offline. Where offline channels are hidden, it stays visible only for a hiccup.
+MISSING_HICCUP_SECONDS = 6 * 3600
 # Without any answer for this long, "live" is no longer believable.
 UNANSWERED_LIVE_SECONDS = 6 * 3600
 
@@ -141,7 +144,7 @@ def kept_by_rules(
     `found`: rule -> channels it lists right now. `named`: channels the user
     entered by name. `in_use`: channels playing or being recorded, None if
     unknown; only asked once a grace period is over. Channels of a rule the
-    user removed go at once.
+    user removed go as soon as Twitch has answered for every rule that is left.
     """
     rules = set(rules)
     listed_by: dict[str, list[str]] = {}
@@ -161,6 +164,9 @@ def kept_by_rules(
         if login in listed_by:
             continue
         sources = [r for r in rec.get("rules") or [] if r in rules]
+        if not sources and rec.get("rules") and failed_rules and login not in named:
+            kept.append(login)  # its rule was edited, and Twitch has not answered for the new one yet
+            continue
         if login in named or not sources:
             rec.pop("rules", None)
             rec.pop("left", None)
@@ -202,7 +208,8 @@ def settle(memory: dict[str, dict], logins: list[str], client, now: float) -> Li
         elif login in not_existing:
             rec.pop("failed", None)
             result.missing.append(login)
-            if _since(rec, "missing", now) >= MISSING_CONFIRM_SECONDS:
+            missing = _since(rec, "missing", now)
+            if missing >= MISSING_CONFIRM_SECONDS:
                 for key in ("user", "stream", "game", "offline"):
                     rec.pop(key, None)
                 continue
@@ -211,7 +218,7 @@ def settle(memory: dict[str, dict], logins: list[str], client, now: float) -> Li
                     result.untouched.add(login)
                 continue
             _apply_stream(rec, None, None, now)
-            if rec.get("shown"):
+            if rec.get("shown") and missing < MISSING_HICCUP_SECONDS:
                 result.always_shown.add(login)
         else:
             result.unanswered.append(login)
