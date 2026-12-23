@@ -38,6 +38,7 @@ REUSE_PATIENCE = 2.0
 # A server that is silent for so long after it took a connection comes last for the requests that begin now. This one
 # goes on waiting for it.
 DOUBT_SECONDS = 2.0
+DOUBT_AGAIN = 0.2  # the same after an open connection to it has just gone silent
 TICK = 0.2  # a waiting request looks this often whether it was cancelled
 NAME_FRESH = 300.0
 NAME_RETRY = 30.0  # after a failed lookup the old addresses are used this long before asking again
@@ -120,6 +121,7 @@ class _Limits:
         self.closed = closed
         self.asked = clock()  # when the server that is at work now got its first word
         self.doubt: Callable[[], None] | None = None  # called when it is silent for DOUBT_SECONDS
+        self.doubt_after = DOUBT_SECONDS
         self.step = "name lookup"
         self.until: float | None = None  # when this step is given up ...
         self.others: Callable[[], bool] = lambda: True  # ... if there is another way
@@ -130,7 +132,7 @@ class _Limits:
         now = self.clock()
         if now >= self.deadline:
             raise HttpTimeout(f"timed out ({self.step})")
-        if self.doubt is not None and now >= self.asked + DOUBT_SECONDS:
+        if self.doubt is not None and now >= self.asked + self.doubt_after:
             doubt, self.doubt = self.doubt, None
             doubt()
         if self.until is not None and now >= self.until and self.others():
@@ -220,6 +222,12 @@ class _Names:
         with self._changed:
             return self._bad(address)
 
+    def better(self, host: str, port: int) -> bool:
+        """One is known that did not fail."""
+        with self._changed:
+            address = self.next(host, port, [])
+            return address is not None and not self._bad(address)
+
     def silent(self, address: Address) -> bool:
         """It did not take a connection lately. If it does now, that is good news."""
         with self._changed:
@@ -237,10 +245,16 @@ class _Names:
             (self._worked if good else self._failed)[address] = self._clock()
             (self._useless.add if connected and not good else self._useless.discard)(address)
 
-    def unsure(self, address: Address) -> None:
-        """Those that are fine come before it, but not those that failed."""
+    def unsure(self, host: str, port: int, address: Address) -> None:
+        """Those that are fine come before it, but not those that failed. Perhaps the name server knows another one."""
         with self._changed:
-            self._worked[address] = -1.0
+            self._worked[address] = -self._clock()  # negative = when it fell silent
+        self.again(host, port, self._clock())
+
+    def hushed(self, address: Address) -> bool:
+        """unsure() was the last thing that was said about it."""
+        with self._changed:
+            return self._worked.get(address, 0.0) < 0
 
     def doubt(self, host: str, port: int, address: Address) -> None:
         """It has taken a connection and is silent. Perhaps the name server knows another one."""
@@ -286,7 +300,8 @@ class _Names:
                     del name.addresses[address]
                 name.until = now + NAME_FRESH
                 for known in (name.addresses, self._worked, self._failed):
-                    for address in [address for address, moment in known.items() if now - moment >= ADDRESS_SECONDS]:
+                    for address in [address for address, moment in known.items()
+                                    if now - abs(moment) >= ADDRESS_SECONDS]:
                         del known[address]
                 self._useless &= self._failed.keys()
             else:
@@ -617,8 +632,8 @@ class Http:
                     explanation = self._explanation(response)
                     if response.status < 500:
                         keep = _finished(response)
-                    else:
-                        self._blame(limits, link.address)
+                    elif route.proxy is None or not route.secure:  # what comes through a tunnel is not the proxy's
+                        self._leave(limits, route, link.address)
                     raise HttpStatus(response.status, explanation)
                 if size > limit:
                     raise HttpError("the answer is too large")
@@ -639,7 +654,7 @@ class Http:
                 pass
             finally:
                 self._give_back(route, link, keep)
-            self._blame(limits, link.address)
+            self._leave(limits, route, link.address)
             limits.left()  # the connection broke: load the rest, if there is time
             if text or first or _coding(response) != "identity":
                 have = bytearray()  # a playlist may have moved on, and a range counts compressed bytes
@@ -727,13 +742,14 @@ class Http:
                     continue
                 link = self._connect(limits, route)
             limits.step = "answer"
-            limits.asked = self._clock()
-            if not kept:
+            if kept:
+                limits.asked = self._clock()
+            else:
                 limits.doubt = partial(self._names.doubt, *route.server, link.address)
             try:
                 response = link.ask(limits, method, target, headers, body, kept)
-                if not kept and limits.doubt is None:
-                    self._names.rate(link.address, good=True)  # slow, but not dead
+                if not kept:
+                    self._names.rate(link.address, good=True)  # not before: some take connections and are silent
                 return link, response
             except HttpError:
                 link.close()
@@ -747,7 +763,7 @@ class Http:
                 else:
                     self._drop(route)  # most likely the network has lost them all
                     if isinstance(error, _Dead):  # or its server hangs
-                        self._names.unsure(link.address)
+                        self._names.unsure(*route.server, link.address)
                 link = None
                 limits.left()
             finally:
@@ -760,6 +776,12 @@ class Http:
         cancelled = limits.progress is not None and limits.progress.cancelled or self._closed.is_set()
         if not (cancelled and self._clock() - limits.asked < REUSE_PATIENCE):
             self._names.rate(address, good=False, connected=True)
+
+    def _leave(self, limits: _Limits, route: _Route, address: Address) -> None:
+        """Blame it, and use no other open connection to it either when a server is known that is fine."""
+        self._blame(limits, address)
+        if self._names.bad(address) and self._names.better(*route.server):
+            self._drop(route, address)
 
     def _take(self, route: _Route) -> _Link | None:
         with self._lock:
@@ -775,11 +797,16 @@ class Http:
             old.close()
         return link
 
-    def _drop(self, route: _Route) -> None:
+    def _drop(self, route: _Route, address: Address | None = None) -> None:
+        """Close the open connections, all of them or those to this address."""
         with self._lock:
-            links = self._idle.pop(route, [])
-        for link in links:
-            link.close()
+            idle = self._idle.pop(route, [])
+            kept = [link for link in idle if address not in (None, link.address)]
+            if kept:
+                self._idle[route] = kept
+        for link in idle:
+            if link not in kept:
+                link.close()
 
     def _give_back(self, route: _Route, link: _Link, keep: bool) -> None:
         with self._lock:
@@ -820,6 +847,7 @@ class Http:
                     raise failed
                 limits.asked = limits.clock()
                 limits.doubt = partial(self._names.doubt, host, port, found[1])
+                limits.doubt_after = DOUBT_AGAIN if self._names.hushed(found[1]) else DOUBT_SECONDS
                 limits.until = limits.asked + max(self._names.patience(host, port), (limits.deadline - limits.asked) / 2)
                 limits.others = lambda: dials.others
                 try:
@@ -845,7 +873,6 @@ class Http:
                 limits.step = "TLS"
                 sock = self._encrypt(limits, sock, route.host)
             link = _Link(sock, limits, address)
-            self._names.rate(address, good=True)
             self._names.took(*route.server, self._clock() - limits.asked)
             return link
         except (OSError, ValueError, http.client.HTTPException) as error:
