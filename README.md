@@ -432,7 +432,7 @@ without a new version of Twitcharr. It then downloads once a day:
 
 The setting is off until you switch it on, because Twitcharr does not ask GitHub
 without your consent. GitHub sees your address and the name Twitcharr, nothing else
-is sent. While the setting is off, all three are renewed when you press "Sync now".
+is sent. "Sync now" renews all three at once, whether the setting is on or off.
 
 New versions of Twitcharr itself come through Dispatcharr's plugin page.
 

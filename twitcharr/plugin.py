@@ -1274,19 +1274,23 @@ def _update_ttvlol_for_action(settings: dict) -> dict:
         usable = ttvlol.usable(_data_dir(settings))
         return {
             "status": "error",
+            "unreachable": isinstance(exc, ttvlol.Unreachable),
             "message": f"The ttv.lol check failed ({exc}); "
                        + ("the installed version stays in use." if usable else "streams start without it for now."),
         }
 
 
-def _renew_lists(settings: dict) -> None:
-    """The lists of player types and of public proxies, each at most once a day. A failed download keeps the old one."""
+def _renew_lists(settings: dict, *, force: bool = False) -> None:
+    """The lists of player types and of public proxies, each once a day or with `force`.
+
+    A failed download keeps the old one.
+    """
     from . import player_types, ttvlol
 
-    if player_types.refresh(_data_dir(settings)):
+    if player_types.refresh(_data_dir(settings), force=force):
         logger.info("Twitcharr has a new list of player types for its streams")
     if _uses_ttvlol(settings):
-        ttvlol.project_proxies(_data_dir(settings))
+        ttvlol.project_proxies(_data_dir(settings), force=force)
 
 
 # "Sync now" is called "setup". The others were buttons of their own up to 1.4.5; scripts may still use them.
@@ -1301,9 +1305,9 @@ def _run_setup(settings: dict, progress: Callable[[int, str], None] = _no_progre
     os.makedirs(data_dir, exist_ok=True)
     progress(5, "Checking ttv.lol")
     ttv_result = _update_ttvlol_for_action(settings)
-    if ttv_result["status"] != "error":  # without an answer from GitHub this would only take longer
+    if not ttv_result.get("unreachable"):  # it would only take longer
         try:
-            _renew_lists(settings)
+            _renew_lists(settings, force=True)
         except OSError as exc:
             logger.warning("Twitcharr could not save its lists from GitHub: %s", exc)
     info: dict[str, Any] = {

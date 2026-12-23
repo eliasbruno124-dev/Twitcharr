@@ -49,6 +49,10 @@ RETRY_SECONDS = 3600
 RETRY_WITHOUT_FILE_SECONDS = 300
 
 
+class Unreachable(RuntimeError):
+    """GitHub gave no answer at all."""
+
+
 class UnsuitableRelease(RuntimeError):
     """The newest release does not work with the installed Streamlink, and nothing older is installed that does."""
 
@@ -98,8 +102,8 @@ def listed_proxies(data_dir: str) -> list[str]:
         return []
 
 
-def project_proxies(data_dir: str, *, now: float | None = None) -> list[str]:
-    """The streamlink-ttvlol project's public proxy list, refreshed daily.
+def project_proxies(data_dir: str, *, now: float | None = None, force: bool = False) -> list[str]:
+    """The streamlink-ttvlol project's public proxy list, refreshed daily, or at once with `force`.
 
     Same project as the Streamlink plugin Twitcharr installs. The list is
     cached in the data directory; a failed download keeps the cached copy.
@@ -111,7 +115,7 @@ def project_proxies(data_dir: str, *, now: float | None = None) -> list[str]:
         fresh = 0 <= now - os.path.getmtime(path) < PROXY_LIST_MAX_AGE_SECONDS
     except OSError:
         fresh = False
-    if not fresh and not _is_pause(_load_state(data_dir).get("proxy_list_retry_at"), now):
+    if force or not fresh and not _is_pause(_load_state(data_dir).get("proxy_list_retry_at"), now):
         try:
             resp = web.request("GET", PROXY_LIST_URL, seconds=DEFAULT_TIMEOUT, max_bytes=MAX_PROXY_LIST_BYTES,
                                headers={"User-Agent": "Twitcharr"}, allow_redirects=True)
@@ -191,7 +195,7 @@ def _download(url: str, timeout: float, max_bytes: int, **headers: str) -> reque
         resp = web.request("GET", url, seconds=timeout, max_bytes=max_bytes, allow_redirects=True,
                            headers={"User-Agent": "Twitcharr", **headers})
     except requests.RequestException as exc:
-        raise RuntimeError(f"GitHub: {web.reason(exc)}") from None
+        raise Unreachable(f"GitHub: {web.reason(exc)}") from None
     if resp.status_code in (403, 429):
         raise RuntimeError(f"GitHub accepts no more requests from this address for now ({resp.status_code})")
     if resp.status_code != 200:

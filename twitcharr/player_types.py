@@ -66,15 +66,15 @@ def read(data_dir: str) -> PlayerTypes:
         return PlayerTypes()
 
 
-def refresh(data_dir: str, now: float | None = None) -> bool:
-    """Download the list when a day has passed. True = it has changed."""
+def refresh(data_dir: str, now: float | None = None, *, force: bool = False) -> bool:
+    """Download the list when a day has passed, or at once with `force`. True = it has changed."""
     import requests
 
     from . import web
 
     path, now = os.path.join(data_dir, FILENAME), time.time() if now is None else now
     try:
-        if 0 <= now - os.path.getmtime(path) < MAX_AGE_SECONDS:
+        if not force and 0 <= now - os.path.getmtime(path) < MAX_AGE_SECONDS:
             return False
     except OSError:
         pass
