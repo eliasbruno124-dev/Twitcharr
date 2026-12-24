@@ -1,13 +1,14 @@
 """The sessions at Twitch: open them, read their playlists, keep the one that delivers in front."""
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from . import play_quality
 from .play_hls import Segment, Variant
 from .play_http import Progress
 from .play_sources import NotAvailable, Offline, Session
-from .play_state import JOIN, SEGMENT_SECONDS, EdgeClock, Feed, Job, Source, reason
+from .play_state import JOIN, NEW_SECONDS, SEGMENT_SECONDS, EdgeClock, Feed, Job, Source, reason
 
 if TYPE_CHECKING:
     from .play_engine import Engine
@@ -48,8 +49,6 @@ OPEN_LONGEST_SECONDS = 15.0
 OPEN_LONGEST_WATCHED_SECONDS = 5.0
 # A break that does not end: something else is wrong, look for a new session.
 LONG_BREAK_SECONDS = 180.0
-# Live numbers start again with each broadcast. The dates of two sessions differ by about a second.
-NEW_SECONDS = 10.0
 
 
 class Sessions:
@@ -73,15 +72,36 @@ class Sessions:
         self.remember_at = engine.now
         self.remembered: dict = {}  # picture formats
         self.dates = EdgeClock()  # date in the playlist -> clock
+        self.past: list[Feed] = []  # sessions that still list the broadcast before the one that plays
+        self.current_at = engine.now  # when one last listed something else
 
     def plan(self) -> None:
         now = self.engine.now
         self.spares = [feed for feed in self.spares if not feed.ended
                        and now - (feed.answered or feed.opened) < SPARE_SECONDS][-MAX_SPARES:]
+        self._find_past()
         self._choose_main()
         self._open_if_needed()
         self._read_playlists()
         self._probe()
+
+    def _find_past(self) -> None:
+        """A new broadcast does not begin in all sessions at once. Next to its small numbers the large ones of the last one
+        would look like what comes next."""
+        feeds = [feed for feed in [*self.feeds(), *self.engine.bridge.feeds] if feed.dated is not None]
+        self.past = [feed for feed in feeds if self.is_past(feed, *feed.dated)]
+        if len(self.past) < len(feeds) or not feeds:
+            self.current_at = self.engine.now
+        elif self.engine.now - self.current_at >= STALE_SECONDS:
+            self.past = []  # nothing else comes: the dates are wrong
+        else:
+            self.engine.later(self.current_at + STALE_SECONDS)
+
+    def is_past(self, feed: Feed, number: int, date: float | None) -> bool:
+        """This segment of `feed` is of a broadcast before the one that plays, or at first before the newest one listed."""
+        last = self.engine.live.latest
+        newest = [last] if last else [other.latest for other in [*self.feeds(), *self.engine.bridge.feeds] if other.latest]
+        return date is not None and any(feed.is_past(number, date, other) for other in newest)
 
     # --- which session is in front ----------------------------------------------------
 
@@ -123,7 +143,8 @@ class Sessions:
 
     def delivers(self, feed: Feed) -> bool:
         """It lists content, and no ad comes next."""
-        return feed.answered is not None and not feed.ahead and not feed.ended and not self.trouble(feed)
+        return (feed.answered is not None and not feed.ahead and not feed.ended and feed not in self.past
+                and not self.trouble(feed))
 
     @property
     def any_delivers(self) -> bool:
@@ -156,8 +177,10 @@ class Sessions:
         if anew is not None and not self._old_content():
             if anew.kind is None:
                 self.main = anew  # the next start goes on with it
+            # Otherwise the one in front may list the old broadcast for some time to come, and its numbers would get mixed
+            # up with the new ones.
             self.engine.restart(f"the channel has begun a new broadcast (segment {anew.newest} is newer than segment "
-                                f"{self.engine.live.dated[0]})")
+                                f"{self.engine.live.dated[0]})", same_session=anew.kind is None)
             return
         if main is None or self.delivers(main):
             return
@@ -196,8 +219,8 @@ class Sessions:
     def _old_content(self) -> bool:
         """There is still something of the old broadcast to go out."""
         live = self.engine.live
-        return (any(piece.state in ("loading", "loaded", "scaling", "ready") for piece in live.pieces.values())
-                or bool(self.listed(live.num)) or self.engine.has_next())
+        return self.engine.has_next() or any(
+            number not in live.pieces or not live.lost(live.pieces[number]) for number in [*live.pieces, *self.listed(live.num)])
 
     # --- open sessions --------------------------------------------------------------------
 
@@ -383,11 +406,12 @@ class Sessions:
                 now >= self.remember_at or engine.quality.pictures != self.remembered):
             self.remember(feed)
 
-    def remember(self, feed: Feed, mbps: float | None = None) -> Job:
+    def remember(self, feed: Feed, mbps: float | None = None, same_session: bool = True) -> Job:
         """For the next stream of this channel: it starts faster, and without another ad."""
         self.remember_at = self.engine.now + REMEMBER_SECONDS
         self.remembered = dict(self.engine.quality.pictures)
-        return self.engine.start("remember", feed.session, self.remembered, mbps, self.engine.recording.delay, limit=5.0,
+        session = feed.session if same_session else replace(feed.session, variants=[])  # there is nothing to play in it
+        return self.engine.start("remember", session, self.remembered, mbps, self.engine.recording.delay, limit=5.0,
                                  done=lambda job: None)
 
     # --- their segments ---------------------------------------------------------------------------
@@ -433,7 +457,8 @@ class Sessions:
     def suppliers(self) -> list[Feed]:
         """Sessions whose segments may be loaded, best first."""
         feeds = [feed for feed in [*self.feeds(), *self.engine.bridge.feeds] if feed.answered is not None and (
-            feed is self.main or self.engine.now - feed.answered < 10.0 and (feed.works or not self.fails(feed)))]
+            feed is self.main or self.engine.now - feed.answered < 10.0 and (feed.works or not self.fails(feed)))
+            and feed not in self.past]
         return sorted(feeds, key=lambda feed: feed.failing is not None)
 
     def listed(self, after: int | None) -> list[int]:

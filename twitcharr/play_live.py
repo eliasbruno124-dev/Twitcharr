@@ -1,6 +1,7 @@
 """The live segments: which one comes next, its download, and where it continues what went out."""
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from .play_http import Progress
@@ -23,6 +24,8 @@ REPEAT_SECONDS = 45.0
 RECORDED_SECONDS = 1.0
 # Time stamps that jump by more than this belong to a new start of the encoder.
 AXIS_SECONDS = 10.0
+# A date that is so much earlier than the numbers say was set back.
+SET_BACK_SECONDS = 1.0
 
 
 class Downloads:
@@ -174,6 +177,7 @@ class Live:
         self.crossed = False  # and in there the encoder was started again
         self.anchor: tuple[int, float] | None = None  # number and time stamp of the last segment that went out
         self.dated: tuple[int, float, float] | None = None  # its number, date and duration
+        self.latest: tuple[int, float, float] | None = None  # its number, date and when it was published
         self.offset: float | None = None  # time stamp minus broadcast time
         self.pieces: dict[int, Piece] = {}
 
@@ -184,6 +188,8 @@ class Live:
         sessions = engine.sessions
         if not engine.quality.chosen:
             return
+        if self.num is not None and engine.pos is None and max(sessions.listed(None), default=self.num) < self.num:
+            self.begin_again()  # that was a number of the broadcast before this one
         if self.num is None:
             first = sessions.first_number(engine.options.edge * SEGMENT_SECONDS if engine.pos is None else None)
             if first is None:
@@ -193,8 +199,10 @@ class Live:
         numbers = sessions.listed(self.num)
         while numbers and self._recorded_already(numbers[0]):
             self._pass(numbers.pop(0))
-        for number in [n for n, piece in self.pieces.items() if piece.state == "new" and n not in numbers]:
-            del self.pieces[number]  # no session lists it any more
+        for number, piece in list(self.pieces.items()):
+            if piece.state == "new" and number not in numbers or (
+                    piece.feed in sessions.past and sessions.is_past(piece.feed, number, piece.segment.date)):
+                self.drop(piece)  # no session lists it any more, or only one that still has the broadcast before this one
         for number in numbers:
             if number not in self.pieces:
                 self.pieces[number] = Piece(None, engine.quality.wanted(), number)
@@ -236,7 +244,7 @@ class Live:
         return engine.now > engine.release_at(self.guess(number + 1)) - 1.5
 
     def begin_again(self) -> None:
-        """Nothing that the first session listed could be loaded, and nothing went out yet."""
+        """Nothing of what the first session listed can be played, and nothing went out yet."""
         for piece in list(self.pieces.values()):
             self.drop(piece)
         self.num = None
@@ -272,7 +280,12 @@ class Live:
         end, certain = self._place(number + 1)
         # The numbers go on during the ads as well. When the date says much less than they do, it was set back.
         known, start = self.anchor
-        end = max(end, start + (number + 1 - known) * self.engine.sessions.step)
+        lengths = self.engine.sessions.durations().values()
+        if lengths:
+            count = number + 1 - known
+            counted = start + count * sum(lengths) / len(lengths)
+            if counted - end > SET_BACK_SECONDS + (max(lengths) - min(lengths)) * math.sqrt(count):  # so exact are they
+                end = counted
         return certain and end < self.engine.pos - RECORDED_SECONDS
 
     def _pass(self, number: int) -> None:
@@ -313,12 +326,12 @@ class Live:
         end, last = engine.pos, self.num
         for number in engine.sessions.listed(self.num):
             piece = self.pieces.get(number)
-            if number != last + 1 or piece is not None and self._lost(piece):
+            if number != last + 1 or piece is not None and self.lost(piece):
                 return end
             end, last = self.guess(number + 1), number
         return end if engine.sessions.ahead or last == self.num else None
 
-    def _lost(self, piece: Piece) -> bool:
+    def lost(self, piece: Piece) -> bool:
         """It did not load, or does not while nothing else of its session does."""
         return piece.state == "failed" or piece.state in ("new", "loading") and piece.feed is not None and (
             self.engine.sessions.fails(piece.feed))
@@ -420,6 +433,7 @@ class Live:
         self.anchor = (piece.num, start)
         if piece.segment.date is not None:
             self.dated = (piece.num, piece.segment.date, piece.segment.duration)
+            self.latest = (piece.num, piece.segment.date, piece.seen)
         position = piece.feed.times.get(piece.num)
         self.offset = start - position if position is not None else None
         self.num, self.source, self.recorded, self.crossed = piece.num, piece.feed, 0.0, False

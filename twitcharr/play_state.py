@@ -20,6 +20,8 @@ SEGMENT_SECONDS = 2.0
 STEP_SEGMENTS = 15
 # Twitch keeps segments loadable for a while after they left the playlist.
 KEEP_NUMBERS = 30
+# Live numbers start again with each broadcast. The dates of two sessions differ by about a second.
+NEW_SECONDS = 10.0
 
 
 def near(time_stamp: float, reference: float | None) -> float:
@@ -225,6 +227,8 @@ class Feed:
     known: dict[str, dict[int, Segment]] = field(default_factory=dict)  # quality -> live number -> segment
     read: str = ""  # quality of the playlist that was read last
     seen: dict[int, float] = field(default_factory=dict)  # live number -> when Twitch published it
+    dated: tuple[int, float] | None = None  # number and date of its newest content
+    latest: tuple[int, float, float] | None = None  # and when it was published; an old playlist in between does not count
     times: dict[int, float] = field(default_factory=dict)  # live number -> broadcast time at its start
     after_ads: int | None = None  # first content number after the last ad in the playlist
     polls: list[Job] = field(default_factory=list)
@@ -255,6 +259,16 @@ class Feed:
     @property
     def newest(self) -> int | None:
         return max(self.seen, default=None)
+
+    def is_past(self, number: int, date: float, than: tuple[int, float, float]) -> bool:
+        """This segment of the session is of the broadcast before the one with `than` (number, date, when it was published): a
+        larger number with an earlier date. When it is as much larger as time has passed, only the clock was set back."""
+        other, since, moment = than
+        if number <= other or date >= since:
+            return False
+        lengths = [segment.duration for table in self.known.values() for segment in table.values()]
+        ahead = (number - other) * sum(lengths) / max(1, len(lengths))
+        return ahead + min(since - date, moment - self.seen.get(number, moment)) >= NEW_SECONDS
 
     def detour(self, via: str) -> None:
         """Nothing comes over `via`: the next request takes the next proxy."""
@@ -287,7 +301,11 @@ class Feed:
         for table in (known, self.seen, self.times):
             for number in sorted(table)[:-KEEP_NUMBERS]:
                 del table[number]
+        segment = next((table[self.newest] for table in self.known.values() if self.newest in table), None)
+        self.dated = (self.newest, segment.date) if segment is not None and segment.date is not None else None
         self.step = max((known[number].duration for number in sorted(known)[-STEP_SEGMENTS:]), default=self.step)
+        if self.dated is not None and (self.latest is None or not self.is_past(*self.dated, self.latest)):
+            self.latest = *self.dated, self.seen[self.newest]
         newest = playlist.segments[-1] if playlist.segments else None
         if fresh or newest is not None and newest.ad and newest.url != self.last or ads and not self.ahead:
             # Ads are listed up to 4 s early. So nothing new comes for up to 8 s when they end, which is no trouble.
@@ -331,7 +349,8 @@ class Feed:
                 number = other + round((segment.date - date) / max(0.5, duration))
             if number is None:
                 number = segment.seq  # the same as the live number until the first ad
-            if segment.num is not None and number < min((other for other, _ in numbers), default=0):
+            if segment.num is not None and numbers and (
+                    number < min(other for other, _ in numbers) or number < numbers[-1][0] - 2):
                 # They begin again: what is listed before this belongs to a broadcast that is over.
                 numbers, times, self.after_ads = [], {}, None
             if self.after_ads is None:

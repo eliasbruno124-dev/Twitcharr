@@ -52,6 +52,8 @@ OFFLINE_SECONDS = 6.0
 REFUSED_ANSWERS = 4
 GIVE_UP_START_SECONDS = 90.0
 GIVE_UP_SECONDS = 300.0
+# New content for so long, and none of it follows what went out: a new stream begins with the newest.
+STUCK_SECONDS = 10.0
 # An ad marker may vanish for a moment: a break is over when none was there for this long.
 QUIET_SECONDS = 3.0
 # Time stamps further apart than this belong to different starts of the encoder.
@@ -137,6 +139,7 @@ class Engine:
         self.last_content = self.now
         self.latest: Piece | None = None
         self.pause: Pause | None = None
+        self.idle: float | None = None  # since when a session delivers, and nothing of it is at hand
         # parts
         self.downloads = Downloads(self)
         self.sessions = Sessions(self)
@@ -393,11 +396,11 @@ class Engine:
 
     # --- the end ---------------------------------------------------------------------------------------------
 
-    def restart(self, why: str, mbps: float | None = None) -> None:
+    def restart(self, why: str, mbps: float | None = None, same_session: bool = True) -> None:
         """Only a new stream helps. Dispatcharr starts it at once."""
         self.log(f"the stream starts again: {why}")
         if self.sessions.main is not None:
-            self.sessions.remember(self.sessions.main, mbps)
+            self.sessions.remember(self.sessions.main, mbps, same_session)
         self.code = 0
 
     def _check_end(self) -> None:
@@ -419,6 +422,12 @@ class Engine:
         elif main is None and self.sessions.refused >= REFUSED_ANSWERS:
             self.log(f"Twitch does not give out this stream ({self.sessions.why_refused})")
             self.code = 1
+        if not self.played or waiting or main is None or not self.sessions.delivers(main):
+            self.idle = None
+        elif self.idle is None:
+            self.idle = self.now
+        elif main.fresh - self.idle >= STUCK_SECONDS:
+            self.restart("nothing that Twitch lists goes on where it stopped")
         limit = GIVE_UP_SECONDS if self.played or self.card.running else GIVE_UP_START_SECONDS
         self.later(self.last_content + limit)
         if self.now - self.last_content >= limit and self.code is None:
