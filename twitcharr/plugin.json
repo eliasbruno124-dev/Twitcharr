@@ -74,7 +74,7 @@
         {"value": "720p", "label": "720p"},
         {"value": "480p", "label": "480p"}
       ],
-      "description": "Automatic measures your internet connection with Cloudflare's speed test for up to 2 seconds, once after the installation and then before each stream starts, and plays the best quality it can carry, 50 and 60 fps included; the stream keeps that resolution, and on a slow line a lower quality is scaled up to it. A fixed maximum helps when a device on weak Wi-Fi stutters. Streams without that exact quality fall back to the next lower one; a channel that offers nothing smaller plays in its only quality."
+      "description": "Automatic measures your internet connection with Cloudflare's speed test for up to 2 seconds, once after the first channels are set up and then before each stream starts, and plays the best quality it can carry, 50 and 60 fps included; the stream keeps that resolution, and on a slow line a lower quality is scaled up to it. A fixed maximum helps when a device on weak Wi-Fi stutters. Streams without that exact quality fall back to the next lower one; a channel that offers nothing smaller plays in its only quality."
     },
     {
       "id": "include_offline",
@@ -159,7 +159,7 @@
       "label": "Public ttv.lol proxies in ad breaks",
       "type": "boolean",
       "default": true,
-      "description": "While the ad blocker is on, a second session of every stream runs through a public HTTP proxy of the ttv.lol project, in a country where Twitch shows few ads, and takes over during an ad break. With an HTTP proxy of your own there is no such session. It asks for a small playlist every 20 seconds, and every 2 seconds during a break. The video always comes straight from Twitch. Once an hour, while one of your channels is live, Twitcharr tests which servers of the project answer. Volunteers run them, and Twitcharr does not belong to that project. Turned off, streams that start after that ask none of them, and there is no test."
+      "description": "While the ad blocker is on, a second session of every stream runs through a public HTTP proxy of the ttv.lol project, in a country where Twitch shows few ads, and takes over during an ad break. With an HTTP proxy of your own there is no such session. It asks for a small playlist every 20 seconds, and every 2 seconds during a break. The video always comes straight from Twitch. Once an hour, sooner again as long as none has answered, Twitcharr tests which servers of the project work, but only while one of your channels is live. Volunteers run them, and Twitcharr does not belong to that project. Turned off, the player learns about it within about 30 seconds: streams that start after that ask none of them, and there is no test."
     },
     {
       "id": "http_proxies",
@@ -232,7 +232,7 @@
       "id": "refresh_media_server",
       "label": "Refresh Emby / Jellyfin",
       "description": "Triggers Refresh Guide on the configured Emby or Jellyfin server so channel and EPG changes appear there after sync.",
-      "button_label": "Refresh server",
+      "button_label": "Refresh Emby / Jellyfin",
       "button_variant": "outline",
       "button_color": "blue",
       "async": true
@@ -241,7 +241,7 @@
       "id": "update_ttvlol",
       "label": "Update ttv.lol",
       "description": "Checks GitHub for the newest stable ttv.lol release and installs it only after its published SHA-256 digest validates and the installed Streamlink can load it.",
-      "button_label": "Verify ttv.lol",
+      "button_label": "Update ttv.lol",
       "button_variant": "outline",
       "button_color": "blue"
     },

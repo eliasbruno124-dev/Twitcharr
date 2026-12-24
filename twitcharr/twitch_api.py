@@ -506,6 +506,10 @@ _INVISIBLE = dict.fromkeys([0xAD, *range(0x200B, 0x2010), *range(0x202A, 0x202F)
 _BULLET = re.compile(r"(?:[-*\u2022\u00b7\u2013]|\d{1,3}[.)])\s+")
 _QUOTES = "\"'`\u201c\u201d\u201e\u201a\u2018\u2019\u00ab\u00bb"
 _REMARK = re.compile(r"\s+[-\u2013\u2014]\s+")
+# "user:password@" in front of a host, and words that announce a secret.
+_ADDRESS_LOGIN = re.compile(r"(?<=//)[^/\s]*@|(?<!\S)[^\s/@:(]+:[^\s/]+@(?=[\w-]+[.:]\w)")
+_SECRET = re.compile(
+    r"\b(\w*?(?:oauth|bearer|client[\s_-]?(?:id|secret)|api[\s_-]?key|passwor[dt]|token))\b\W*\S+", re.IGNORECASE)
 
 # Category names with a comma or semicolon that nobody should have to put in quotes.
 _TITLES = ("papers, please", "pools, hot tubs, and beaches", "yes, your grace", "cook, serve, delicious!",
@@ -824,8 +828,8 @@ def _login_from_address(address: str) -> tuple[str, str]:
 
 def _shown(text: str) -> str:
     """User input for a message: short, and without what can be secret, such as address parameters or a token."""
-    text = re.sub(r"(\S*/\S*?)[?#]\S*", r"\1", " ".join(text.split()))
-    text = re.sub(r"(?i)\b(oauth|client[\s_-]?id|client[\s_-]?secret|password|token)\b\W*\S+", r"\1 ...", text)
+    text = re.sub(r"(?<!\S)([^\s/]*/[^\s?#]*)[?#]\S*", r"\1", " ".join(text.split()))
+    text = _SECRET.sub(r"\1 ...", _ADDRESS_LOGIN.sub("", text))
     # No name at Twitch is that long, but tokens are.
     return clean_text(re.sub(r"\w{26,}", lambda word: f"{word[0][:4]}...", text), 60)
 

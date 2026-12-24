@@ -427,7 +427,7 @@ def _public_proxies(settings: dict) -> list[str]:
     """
     proxies = [url for url in _candidate_proxies(settings) if _is_http_proxy(url)]
     results = _load_schedule_state(settings).get("last_proxy_rank_result")
-    places = {result.get("url"): (0 if result.get("status") == "ok" else 2, place)
+    places = {str(result.get("url")): (0 if result.get("status") == "ok" else 2, place)
               for place, result in enumerate(results if isinstance(results, list) else []) if isinstance(result, dict)}
     proxies.sort(key=lambda url: places.get(_redact_proxy(url), (1, 0)))
     return [f"http://{url.partition('://')[2]}" for url in proxies[:MAX_PUBLIC_PROXIES]]
@@ -538,15 +538,15 @@ def _rank_proxies(settings: dict) -> dict:
         r["source"] = "built-in" if r["url"] in base else "ttv.lol list"
     with _schedule_state(settings) as state:
         state["last_proxy_rank_result"] = [_public_proxy_result(r) for r in results]
-        if any(r.get("status") == "ok" for r in results):
+        working = [r["url"] for r in results if r.get("status") == "ok"]
+        if working:
             state["proxy_order"] = [_redact_proxy(url) for url in _proxy_order(base, results)]
             state["proxy_rank_key"] = _proxy_rank_key(settings)
+        if not all(_is_http_proxy(url) for url in working):  # they answer whatever the channel is
             state.pop("proxy_rank_failed", None)
     after = _effective_proxy_servers(settings)
     order = [_redact_proxy(url) for url in _proxy_list(after)]
-    config = _enabled_config()  # a switch may have been turned while the servers were tested
-    if config:
-        _write_player_files(config[1])
+    _write_player_files_anew()
     if after != before:
         logger.info("Twitcharr ttv.lol proxy order: %s", ", ".join(order))
     return {"status": "ok", "order": order, "changed": after != before}
@@ -578,6 +578,13 @@ def _write_player_files(settings: dict) -> None:
         public_proxies=_public_proxies(settings),
         behind=streamlink_setup.new_viewers_behind(),
     )
+
+
+def _write_player_files_anew() -> None:
+    """After a download or a test that took a while: a switch may have been turned meanwhile."""
+    config = _enabled_config()
+    if config:
+        _write_player_files(config[1])
 
 
 def _artwork_url(address: str) -> str:
@@ -709,7 +716,7 @@ def _copy_legacy_data(source: str, target: str) -> None:
         if os.path.isfile(old):
             os.makedirs(os.path.dirname(new), exist_ok=True)
             partial = f"{new}.{os.getpid()}.tmp"
-            shutil.copyfile(old, partial)
+            shutil.copy2(old, partial)  # with its date: that of the proxy list says how old it is
             os.chmod(partial, 0o644)
             os.replace(partial, new)
     state = read_json(os.path.join(source, STATE_FILENAME))
@@ -1200,7 +1207,7 @@ def _run_update_ttvlol(settings: dict, *, force: bool = False) -> dict:
 
     data_dir = _data_dir(settings)
     result = ttvlol.update_ttvlol(data_dir, force=force)
-    _write_player_files(settings)  # its options may only be used once it is there
+    _write_player_files_anew()  # its options may only be used once it is there
     # A release the installed Streamlink cannot load is left out; the reason starts with its name.
     left_out = result.skipped_reason.startswith("ttv.lol release")
     if result.updated:
@@ -1358,7 +1365,7 @@ def _run_setup(
     if _settings_have_twitch_inputs(settings):
         result = _run_sync_channels(settings, progress)
         if result["status"] == "error":
-            return {**info, **result}
+            return {**info, **_with_notes(result, notes)}
     else:
         _write_player_files(settings)
         profile = _update_stream_profile(settings)
@@ -2451,6 +2458,8 @@ def _live_check(settings: dict) -> _Check | None:
         return check
     except Exception as e:
         _warn_of_failure("Twitcharr check", e)
+        with contextlib.suppress(Exception):
+            _write_player_files(settings)  # the switches count for the next stream, also while Twitch does not answer
         with contextlib.suppress(OSError), _schedule_state(settings) as state:  # full disk: nothing to note it in
             state.update({
                 "last_epg_status": "error",

@@ -89,18 +89,21 @@ def refresh(data_dir: str, now: float | None = None, *, force: bool = False) -> 
     except OSError:
         pass
     before = read(data_dir)
+    # The date of the file says when to ask again: in an hour, until a download has worked and was saved.
+    with open(path, "a", encoding="utf-8"):
+        pass
+    os.utime(path, (now, now - MAX_AGE_SECONDS + RETRY_SECONDS))
     try:
         answer = web.request("GET", URL, seconds=REQUEST_SECONDS, max_bytes=MAX_BYTES,
                              headers={"User-Agent": "Twitcharr"}, allow_redirects=True)
+        if answer.status_code == 404:  # none is published, which is no failure
+            return False
         if answer.status_code != 200:
             raise ValueError(f"HTTP {answer.status_code}")
         text = answer.content.decode("utf-8")
         parse(text)
     except (requests.RequestException, ValueError) as exc:
         logger.info("Could not download the list of player types: %s", exc)
-        with open(path, "a", encoding="utf-8"):  # its date says when to try again
-            pass
-        os.utime(path, (now, now - MAX_AGE_SECONDS + RETRY_SECONDS))
         return None
     write_text(path, text)
     os.utime(path, (now, now))

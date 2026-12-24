@@ -165,7 +165,8 @@ tolkin = {name} | TTV
 ```
 
 Do not enter OAuth tokens, client IDs or passwords. Twitcharr has no use for them.
-The buttons stop with an error when they find an OAuth token or a client ID.
+The buttons stop with an error when the field contains the word `oauth` or a line
+that starts with `client-id` or `client-secret`.
 
 ## Settings
 
@@ -182,7 +183,7 @@ The buttons stop with an error when they find an OAuth token or a client ID.
 | Offline programmes in the guide | on | Fills offline time in the guide. Off: offline channels stay, but "On Now" in Emby and Jellyfin lists only those that are live. |
 | Show stream schedule | on | Planned streams of the next 7 days, see [Guide](#guide). |
 | Coming up lead time (minutes) | `30` | From when on the guide says `⏰ Coming up at 19:00`. With offline channels hidden, the channel appears this early. |
-| Time zone for guide texts | empty | For clock times in titles and descriptions. Empty: Dispatcharr's time zone, otherwise the container's `TZ`, otherwise the one the streamer planned the stream in. An IANA name such as `Europe/Berlin` overrides that. |
+| Time zone for guide texts | empty | For clock times in titles and descriptions. Empty: Dispatcharr's time zone, otherwise the container's `TZ`. If both are UTC, the one the streamer planned the stream in. An IANA name such as `Europe/Berlin` overrides that. |
 | Live indicator | XMLTV `<live />` tag | How live programmes are marked: the tag, a red dot in the title, both or nothing. |
 | Channel logo | Twitch channel avatar | Or the picture of the current category. |
 | Programme artwork | Category artwork | Or a fresh preview picture of the stream. |
@@ -211,7 +212,7 @@ Dispatcharr starts one player per channel, the StreamProfile "Twitcharr
 without an account, loads the segments and hands them on as MPEG-TS. If that
 stops working because Twitch has changed something, the player tries the same
 through Streamlink. With the public proxies on, it uses the ttv.lol plugin for
-that, once "Sync now" or the daily updates have loaded it.
+that, once "Sync now", "Update ttv.lol" or the daily updates have loaded it.
 
 ### Start
 
@@ -307,12 +308,14 @@ Volunteers run these proxies, and Twitcharr does not belong to their project. Th
 see your address and that it talks to Twitch. The connection to Twitch is
 encrypted from end to end, so these proxies do not see which channel it is about.
 Other servers of the project are asked for a channel by name: once an hour in a
-test, which takes one of the biggest channels on Twitch whatever channels you
-have, and in the fallback with Streamlink.
+test, sooner again as long as none of them has answered, and in the fallback with
+Streamlink. The test takes one of the biggest channels on Twitch, whatever
+channels you have.
 
-To do without all of them, switch off "Public ttv.lol proxies in ad breaks".
-Streams that start after that ask no server of the project any more, also not in
-the fallback with Streamlink. A running stream keeps its proxies until it ends.
+To do without all of them, switch off "Public ttv.lol proxies in ad breaks". The
+player learns about it with the next check, within about 30 seconds. Streams that
+start after that ask no server of the project any more, also not in the fallback
+with Streamlink. A running stream keeps its proxies until it ends.
 
 #### An HTTP proxy of your own
 
@@ -339,7 +342,7 @@ With "Maximum quality" set to `Automatic`, the player downloads a test file from
 Cloudflare before each start, for at most 2 seconds. It stops after about half a
 second when the line is clearly fast enough. The stream gets the best quality
 whose bitrate plus 50 % fits, 50 and 60 fps included. One more measurement is made
-right after the installation.
+once, after the first check with channels.
 
 The resolution and frame rate a stream starts with stay until it ends, again
 because of the transcoding in Emby and Jellyfin. They follow what the line
@@ -425,10 +428,10 @@ this runs in the web server, so the interface stays responsive.
 | Ask Twitch who is live | Every 30 seconds, all channels together. Twitch offers no notifications without an account. |
 | Write channels and guide | When something visible has changed, otherwise every 10 minutes for the viewer counts. Going live counts at once, going offline after it was confirmed about 30 seconds later. |
 | Have Emby/Jellyfin read the guide | When the guide has visibly changed, at most once a minute, and at the latest after 20 hours. Viewer counts are no reason. |
-| Channel logos in Emby/Jellyfin | After each guide refresh, only those that changed. |
+| Channel logos in Emby/Jellyfin | When one has changed, and checked after each guide refresh. |
 | Stream schedules | About once an hour per channel. |
 | Measure the line | Once, while there is no measurement yet and "Maximum quality" is `Automatic`. After that only when a stream starts. |
-| ttv.lol | Once an hour a test which servers of the project answer, only while one of your channels is live and the public proxies are on. |
+| ttv.lol | Once an hour a test which servers of the project answer, sooner again as long as none has. Only while one of your channels is live and the public proxies are on. |
 | Updates from GitHub | Once a day, only when you have switched them on, see the next section. |
 
 If Twitch does not answer for a channel or a rule, everything stays as it was. A
