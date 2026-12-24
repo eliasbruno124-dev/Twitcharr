@@ -620,11 +620,15 @@ def _settings_of(cfg) -> dict:
 def _enabled_config() -> tuple[int, dict] | None:
     """(row id, settings) for the scheduler; None while the plugin is disabled or once it is deleted.
 
+    Dispatcharr deletes its files first, then its data, and other processes see the row until the very end. A check in
+    between would write the data again, passwords included.
     Database errors are raised: default settings would look like an emptied
     channel list.
     """
     from apps.plugins.models import PluginConfig
 
+    if not os.path.exists(__file__):
+        return None
     cfg = PluginConfig.objects.filter(key=PLUGIN_KEY, enabled=True).first()
     return (cfg.id, _settings_of(cfg)) if cfg else None
 
@@ -1782,8 +1786,9 @@ def _run_test_proxies(settings: dict) -> dict:
     if not own and not candidates:
         return {"status": "skipped", "message": "The public proxies are turned off, no proxy is used.", "proxies": []}
     results = diagnostics.test_proxies(",".join(candidates), timeout=5.0)
-    kind = player_types.read(_data_dir(settings)).proxy  # the player opens this one, too
-    tested = diagnostics.test_http_proxies([*own, *public], kind) if own or public else []
+    types = player_types.read(_data_dir(settings))  # the player opens the same ones
+    tested = diagnostics.test_http_proxies([(proxy, types.stream[0]) for proxy in own]
+                                           + [(proxy, types.proxy) for proxy in public])
     own_results, public_results = tested[:len(own)], tested[len(own):]
     # Several servers stand behind one name. The first test asks a single one, the player the next one when it is dead.
     opened = {f"httpproxy://{r.get('proxy')}": r for r in public_results if r.get("ok")}
@@ -2771,6 +2776,7 @@ ACTION_WAIT_SECONDS = 45
 @contextlib.contextmanager
 def _sync_action(settings: dict) -> Iterator[None]:
     """Run one sync action at a time and never next to a scheduled check. Lifts the pause after Uninstall."""
+    installed = _automatic_work_allowed(settings)
     action_lock = _job_lock(settings, "action")
     if not action_lock:
         raise _Busy("Twitcharr is already busy with a sync or refresh that was started before. Wait until it is done.")
@@ -2779,6 +2785,8 @@ def _sync_action(settings: dict) -> Iterator[None]:
         check_lock = _wait_for_job_lock(settings, "epg_refresh", ACTION_WAIT_SECONDS)
         if not check_lock:
             raise _Busy("The automatic Twitch check is still running. Try again in a minute.")
+        if installed:
+            _stop_after_uninstall(settings)  # pressed while this one was waiting
         _set_paused(settings, False)
         yield
     finally:

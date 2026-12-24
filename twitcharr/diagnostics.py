@@ -19,6 +19,7 @@ from urllib.parse import quote, urlencode
 import requests
 
 from . import web
+from .player_types import Kind
 from .twitch_api import TwitchClient
 
 PROBE_TIMEOUT_S = 4.0
@@ -135,10 +136,10 @@ def rank_playlist_proxies(proxy_servers_csv: str, login: str, *,
     return results
 
 
-def test_http_proxies(proxies: list[str], kind: tuple[str, str], login: str = "") -> list[dict]:
+def test_http_proxies(proxies: list[tuple[str, Kind]], login: str = "") -> list[dict]:
     """Open a live session through each of these HTTP proxies, with the code the player uses.
 
-    `kind` is the player type and the platform it claims to be.
+    `proxies` are addresses, each with the player that the session claims to be.
     Returns for each proxy {"proxy": "host:port", "ok", "country", "seconds", "message"}.
     `country` is where Twitch saw the request coming from, which decides about
     the ads. `login` should be live; otherwise the channel with the most
@@ -151,7 +152,6 @@ def test_http_proxies(proxies: list[str], kind: tuple[str, str], login: str = ""
 
     http = Http()
     twitch = Twitch(http)
-    player_type, platform = kind
 
     def candidates() -> Iterator[str]:
         if login:
@@ -160,6 +160,7 @@ def test_http_proxies(proxies: list[str], kind: tuple[str, str], login: str = ""
 
     def live_channel() -> tuple[str, str]:
         """A channel that can be opened without a proxy, so that a later failure is the proxy's. Or "" and why not."""
+        player_type, platform = proxies[0][1]
         problem = "it named no live channel"
         try:
             for name in candidates():
@@ -172,7 +173,8 @@ def test_http_proxies(proxies: list[str], kind: tuple[str, str], login: str = ""
             problem = str(exc)
         return "", f"Not tested, because Twitch gives no stream without a proxy either: {problem}"
 
-    def probe(proxy: str) -> dict:
+    def probe(entry: tuple[str, Kind]) -> dict:
+        proxy, (player_type, platform) = entry
         result = {"proxy": _without_login(proxy).split("://", 1)[-1].strip("/"),
                   "ok": False, "country": "", "seconds": 0.0, "message": problem}
         if channel:

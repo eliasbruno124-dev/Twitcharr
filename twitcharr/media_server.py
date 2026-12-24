@@ -551,8 +551,12 @@ def sync_channel_logos(
             continue
         if url in files:
             content_type = "image/png"
-            with open(files[url], "rb") as file:
-                picture = file.read()
+            try:
+                with open(files[url], "rb") as file:
+                    picture = file.read()
+            except OSError:  # its folder is replaced right now by an update
+                failed.append(name)
+                continue
         else:
             try:
                 image = web.request("GET", url, seconds=LOGO_TIMEOUT, max_bytes=LOGO_MAX_BYTES, session=images,
