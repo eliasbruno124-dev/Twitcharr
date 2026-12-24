@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import time
 from array import array
+from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
@@ -43,6 +44,7 @@ EARLY = 0.2
 BACKGROUND = (0x18, 0x18, 0x1B)  # Twitch's dark theme
 VIOLET = "0xbf94ff"
 BAR = "0x9147ff"
+SPEED_SEGMENTS = 15  # so many of them tell how fast this machine scales
 STILL_SIDE = 192  # longer side of the background picture that is kept during a break
 FONT_FOLDERS = ("/usr/share/fonts", "/usr/local/share/fonts", "~/.fonts", "~/.local/share/fonts")
 LAYOUTS = {1: "mono", 2: "stereo", 3: "3.0", 4: "4.0", 5: "5.0", 6: "5.1", 8: "7.1"}
@@ -114,6 +116,7 @@ class Encoder:
     def __init__(self, ffmpeg: str, *, run=subprocess.run, clock=time.monotonic):
         self.ffmpeg = ffmpeg
         self.speed: dict[str, float] = {}
+        self._shares: dict[str, deque[float]] = {}
         self.trouble = "unusable input"  # why a job failed last
         self._start = run
         self._clock = clock
@@ -198,11 +201,13 @@ class Encoder:
     def _remember(self, target: Target, half_rate: bool, share: float | None) -> None:
         """`share` = None: it did not work. That is not fast, and the next stream should know it from the start."""
         key = f"{target.picture.width}x{target.picture.height}@{round(target.fps)}{'/2' if half_rate else ''}"
-        before = self.speed.get(key, FAILED_SHARE)
         if share is None:
-            self.speed[key] = before  # what worked before says more than a single broken segment
-        else:
-            self.speed[key] = share if before >= FAILED_SHARE else 0.6 * before + 0.4 * share
+            self.speed.setdefault(key, FAILED_SHARE)  # what worked before says more than a single broken segment
+            return
+        shares = self._shares.setdefault(key, deque(maxlen=SPEED_SEGMENTS))
+        shares.append(share)
+        # The one in the middle: that the machine was busy for a moment does not count for the next streams.
+        self.speed[key] = sorted(shares)[(len(shares) - 1) // 2]
 
     @staticmethod
     def _audio_for(info: TsInfo, target: Target) -> tuple[list[str], list[str]]:

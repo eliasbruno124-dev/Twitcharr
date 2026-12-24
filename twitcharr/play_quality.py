@@ -47,6 +47,12 @@ CPU_SLOW_SHARE = 0.8
 # Stands for "does not work" among the speeds: half the frame rate would not help either.
 FAILED_SHARE = 2.0
 CPU_RETRY_SECONDS = 600.0
+# On a line that does not carry the best quality the picture would stand still without scaling. There it is given up only
+# after so long, because a machine may be busy for some seconds.
+CPU_SLOW_SECONDS = 15.0
+# After so many segments in a row that took less than this at half the frame rate, all of the pictures are back.
+CPU_FAST_SHARE = 0.3
+CPU_FAST_COUNT = 10
 
 
 @dataclass(frozen=True)
@@ -285,6 +291,9 @@ class Cpu:
     off_until: float | None = None
     shares: list[float] = field(default_factory=list)
     failures: int = 0
+    slow_since: float | None = None
+    fast: int = 0
+    patience: int = CPU_FAST_COUNT
 
     @classmethod
     def remembered(cls, full: float | None, half: float | None, now: float) -> Cpu:
@@ -298,7 +307,7 @@ class Cpu:
 
     def usable(self, now: float) -> bool:
         if self.off_until is not None and now >= self.off_until:
-            self.off_until, self.shares, self.failures = None, [], 0
+            self.off_until, self.shares, self.failures, self.slow_since = None, [], 0, None
         return self.off_until is None
 
     def was_usable(self, moment: float) -> bool:
@@ -310,8 +319,9 @@ class Cpu:
         """Scaling is not slow, it does not work at all."""
         return self.failures >= 2
 
-    def note(self, now: float, share: float | None) -> str:
-        """`share` = seconds of work per second of video, None = did not work. Returns a line for the log."""
+    def note(self, now: float, share: float | None, began: float | None = None, needed: bool = False) -> str:
+        """`share` = seconds of work per second of video, None = did not work, `began` = when that was, `needed` = the line
+        does not carry the best quality. Returns a line for the log."""
         if share is None:
             self.failures += 1
             if self.broken and self.off_until is None:
@@ -321,11 +331,22 @@ class Cpu:
         self.failures = 0
         self.shares = (self.shares + [share])[-3:]
         slow = sum(1 for s in self.shares if s > CPU_SLOW_SHARE)
-        if self.off_until is not None or slow < 2 and share < FAILED_SHARE:
+        if not slow:
+            self.slow_since = None
+        elif self.slow_since is None:
+            self.slow_since = now if began is None else began
+        self.fast = self.fast + 1 if self.half and share < CPU_FAST_SHARE else 0
+        if self.off_until is not None:
             return ""
-        self.shares = []
+        if self.fast == self.patience:
+            self.half, self.fast, self.patience = False, 0, 2 * self.patience
+            return "the CPU has room again, scaling continues with the full frame rate"
+        if slow < 2 and share < FAILED_SHARE:
+            return ""
         if not self.half:
-            self.half = True
+            self.half, self.shares = True, []
             return "the CPU is too slow for the full frame rate, scaling continues with half of it"
-        self.off_until = now + CPU_RETRY_SECONDS
+        if needed and now - self.slow_since < CPU_SLOW_SECONDS:
+            return ""
+        self.off_until, self.shares = now + CPU_RETRY_SECONDS, []
         return "the CPU is too slow for scaling, it is off for the next 10 minutes"

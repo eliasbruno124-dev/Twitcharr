@@ -26,6 +26,8 @@ AGAIN_SECONDS = 1.0
 MOST_FAILURES = 5  # in one break
 # So many failed requests for its playlist in a row are the end of a session.
 GIVE_UP_ERRORS = 5
+# After content for this long the next ads are a new break, although the stream has not come that far yet.
+BACK_SECONDS = 3.0
 # Less than this of a break from one kind of session is no help: many have some content first, and then the ads.
 HELP_SECONDS = 10.0
 
@@ -67,6 +69,8 @@ class Bridge:
         self.count = 0  # sessions opened, or about to
         self.failures = 0  # those that did not open
         self.open_at = 0.0
+        self.began = 0.0  # its ads, or those that came after content again
+        self.back: float | None = None  # since when the first session has content after them
 
     @property
     def feed(self) -> Feed | None:
@@ -97,7 +101,7 @@ class Bridge:
         if feed is not None and feed.after_ads is not None:  # not only the end of its ads
             # When nothing loads from one of them, that may be the servers' fault. The recording has others.
             return feed.works or not any(self.engine.sessions.fails(other) for other in self.feeds)
-        until = self.engine.pause.began + ANSWER_SECONDS
+        until = self.began + ANSWER_SECONDS
         if not self.trying or any(feed.ahead for feed in self.feeds) or self.engine.now >= until:
             return False
         self.engine.later(until)
@@ -119,19 +123,34 @@ class Bridge:
             return
         if engine.pause is not self.pause:
             self.pause, self.count, self.failures, self.open_at = engine.pause, 0, 0, 0.0
+            self.began, self.back = self.pause.began, None
             self.feeds = self.standby.join(self.pause)
+        self._next_ads()
         if engine.sessions.back and not engine.live.gap_ahead and not engine.live.borrowed:
             return  # the break is over
         feed, enough = self.feed, self.enough
         # The ads of this one are over, but nothing follows.
         stuck = feed is not None and feed.after_ads is None and engine.now - feed.fresh > feed.step + 1.0
+        # One that lists what is still to be loaded, too: without an answer for a while it counts as dead.
+        lenders = [piece.feed for piece in engine.live.pieces.values() if piece.state in ("new", "loading")] \
+            if engine.live.borrowed else []
         for other in self.feeds:
-            helps = other is feed or feed is None or stuck or not enough and other.answered is None
+            helps = other is feed or feed is None or stuck or other in lenders or not enough and other.answered is None
             if helps and self._worth_asking(other):
                 engine.sessions.ask(other, engine.quality.wanted())
         while not enough and self._open_next():
             pass
         self.standby.plan()
+
+    def _next_ads(self) -> None:
+        """The next ads may come before the content after the last ones went out. They need sessions of their own."""
+        engine = self.engine
+        if engine.sessions.back:
+            self.back = self.back or engine.now
+        elif engine.sessions.ahead:
+            if self.back is not None and engine.now - self.back >= BACK_SECONDS and not engine.recording.helps:
+                self.count, self.failures, self.open_at, self.began = 0, 0, 0.0, engine.now
+            self.back = None
 
     def _learn(self) -> None:
         """The next break begins with the kind that helped most in this one, or else with the next ones of a longer
@@ -153,10 +172,10 @@ class Bridge:
             return False
         if moments[self.count] and self.answer_due:
             return False
-        if self._first_answer() and not self.count and engine.now < pause.began + ANSWER_SECONDS:
-            engine.later(pause.began + ANSWER_SECONDS)
+        if self._first_answer() and not self.count and engine.now < self.began + ANSWER_SECONDS:
+            engine.later(self.began + ANSWER_SECONDS)
             return False  # the standby comes first
-        moment = max(self.open_at, pause.began + moments[self.count])
+        moment = max(self.open_at, self.began + moments[self.count])
         if (moments[self.count] or self.failures) and engine.recording.helps:
             return False  # it has the same content
         if engine.now < moment:

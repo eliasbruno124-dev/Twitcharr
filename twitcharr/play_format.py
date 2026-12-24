@@ -244,12 +244,14 @@ class Quality:
 
     def _in_order(self) -> list[Piece]:
         """The pieces at hand as they go out: what is left from before an ad, the recording, the content after it."""
-        live = self.engine.live
-        numbers = sorted(live.pieces)
-        # While the output comes from the recording, its next part goes out first, also at the start of a stream.
-        joined = 0 if self.engine.recording.at is not None else sum(
+        live, recording = self.engine.live, self.engine.recording
+        numbers, parts = sorted(live.pieces), recording.parts.values()
+        # While the output comes from the recording, its next part goes out first. At the start of a stream only once one of
+        # them is converted: that takes several times as long as a live segment.
+        joined = 0 if recording.at is not None and (
+            self.engine.played or any(part.state in ("scaling", "ready") for part in parts)) else sum(
             number == (live.num or 0) + place for place, number in enumerate(numbers, 1))
-        return [*(live.pieces[number] for number in numbers[:joined]), *self.engine.recording.parts.values(),
+        return [*(live.pieces[number] for number in numbers[:joined]), *parts,
                 *(live.pieces[number] for number in numbers[joined:])]
 
     def _scale(self, piece: Piece) -> None:
@@ -264,7 +266,9 @@ class Quality:
         if not done:
             piece.tries += 1
             share = max(1.0, share) if isinstance(job.error, TimeoutError) else None
-        note = self.cpu.note(self.engine.now, share)
+        # A line that carries the best quality can do without scaling.
+        needed = self.adapter is None or self.adapter.rate() < self.top.mbps
+        note = self.cpu.note(self.engine.now, share, job.started, needed)
         if done:
             piece.data, piece.info = job.result
             piece.state = "ready"

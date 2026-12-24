@@ -241,6 +241,7 @@ class Feed:
     probe: Job | None = None  # a single segment that is tried after all of them failed
     probe_at: float = 0.0
     ended: bool = False
+    anew: bool = False  # its live numbers have started again
     step: float = SEGMENT_SECONDS  # length of its segments, the longest of the last ones
 
     def __post_init__(self) -> None:
@@ -271,6 +272,13 @@ class Feed:
         self.read, self.ended = quality, playlist.ended
         known = self.known.setdefault(quality, {})
         numbers, times = self._numbers(playlist, known, reference)
+        if self._starts_again(numbers):
+            # Next to the old numbers, which are larger, nothing would ever count as new.
+            self.anew = True
+            for table in (*self.known.values(), self.seen, self.times, times):
+                table.clear()
+            first = max((n for n in range(1, len(numbers)) if numbers[n][0] < numbers[n - 1][0]), default=0)
+            numbers = numbers[first:]
         self.times.update(times)
         fresh = [number for number, _ in numbers if number not in self.seen]
         # Only the newest one was published just now, the ones before it that much earlier.
@@ -290,6 +298,14 @@ class Feed:
             self.failing = None  # what failed before the ads says nothing about what comes now
         self.last = newest.url if newest is not None else ""
         return bool(fresh)
+
+    def _starts_again(self, numbers: list[tuple[int, Segment]]) -> bool:
+        """The live numbers begin at the start again, as with a new broadcast. An old playlist has no later date."""
+        if not numbers or not self.seen or numbers[-1][0] >= min(self.seen):
+            return False
+        dates = [segment.date for table in self.known.values() for segment in table.values() if segment.date is not None]
+        newest = numbers[-1][1].date
+        return newest is not None and bool(dates) and newest > max(dates)
 
     def _numbers(self, playlist: Playlist, known: dict[int, Segment], reference: tuple[int, float, float] | None
                  ) -> tuple[list[tuple[int, Segment]], dict[int, float]]:

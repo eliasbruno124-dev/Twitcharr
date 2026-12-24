@@ -18,6 +18,8 @@ GONE_TRIES = 2  # when Twitch says that there is no such segment
 WATCH_SECONDS = 0.5
 # Another session may repeat content this far back.
 REPEAT_SECONDS = 45.0
+# What ends this long before the output went out with the recording. It may end up to so much later than its date says.
+RECORDED_SECONDS = 1.0
 # Time stamps that jump by more than this belong to a new start of the encoder.
 AXIS_SECONDS = 10.0
 
@@ -188,6 +190,8 @@ class Live:
             self.num = first - 1
         self._skip_old()
         numbers = sessions.listed(self.num)
+        while numbers and self._recorded_already(numbers[0]):
+            self._pass(numbers.pop(0))
         for number in [n for n, piece in self.pieces.items() if piece.state == "new" and n not in numbers]:
             del self.pieces[number]  # no session lists it any more
         for number in numbers:
@@ -253,6 +257,13 @@ class Live:
                 break
             self._pass(number)
 
+    def _recorded_already(self, number: int) -> bool:
+        """The recording had all of the segment, so nobody has to load it."""
+        if not self.recorded or self.crossed:
+            return False
+        end, certain = self._place(number + 1)
+        return certain and end < self.engine.pos - RECORDED_SECONDS
+
     def _pass(self, number: int) -> None:
         """Count a segment as done without playing it."""
         self.num, self.source = number, None
@@ -263,11 +274,15 @@ class Live:
 
     def guess(self, number: int) -> float:
         """Time stamp at the start of a segment that is not loaded."""
+        return self._place(number)[0]
+
+    def _place(self, number: int) -> tuple[float, bool]:
+        """The same, and whether that is more than a guess."""
         if self.anchor is None:
-            return self.engine.pos or 0.0
+            return self.engine.pos or 0.0, False
         known, start = self.anchor
         if number <= known:
-            return start
+            return start, number == known
         listed = self.engine.sessions.segments()
         missing = next((n for n in reversed(range(known, number)) if n not in listed), None)
         if missing is not None and self.dated is not None and self.dated[0] == known:
@@ -275,9 +290,9 @@ class Live:
             again = listed.get(missing + 1)
             if again is not None and again.date is not None:
                 start += again.date - self.dated[1]
-                known = missing + 1
+                known, missing = missing + 1, None
         usual = listed[number].duration if number in listed else self.engine.sessions.step
-        return start + sum(listed[n].duration if n in listed else usual for n in range(known, number))
+        return start + sum(listed[n].duration if n in listed else usual for n in range(known, number)), missing is None
 
     def end_of_content(self) -> float | None:
         """Time stamp where the content at hand ends because of an ad. None = it goes on."""

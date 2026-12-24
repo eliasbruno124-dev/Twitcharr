@@ -184,6 +184,8 @@ class Sessions:
     def _counts_anew(self, feed: Feed) -> bool:
         """A later date with a smaller live number: the old broadcast is over, and this is the next one."""
         last, newest = self.engine.live.dated, feed.newest
+        if feed.anew:
+            return last is not None
         segment = next((table[newest] for table in feed.known.values() if newest in table), None)
         return (last is not None and segment is not None and segment.num is not None and segment.date is not None
                 and segment.num <= last[0] and segment.date > last[1] + NEW_SECONDS)
