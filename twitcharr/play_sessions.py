@@ -153,10 +153,11 @@ class Sessions:
         main = self.main
         anew = next((feed for feed in [*self.feeds(), *self.engine.bridge.feeds]
                      if self.delivers(feed) and self._counts_anew(feed)), None)
-        if anew is not None:
+        if anew is not None and not self._old_content():
             if anew.kind is None:
                 self.main = anew  # the next start goes on with it
-            self.engine.restart("the channel has begun a new broadcast")
+            self.engine.restart(f"the channel has begun a new broadcast (segment {anew.newest} is newer than segment "
+                                f"{self.engine.live.dated[0]})")
             return
         if main is None or self.delivers(main):
             return
@@ -184,11 +185,19 @@ class Sessions:
     def _counts_anew(self, feed: Feed) -> bool:
         """A later date with a smaller live number: the old broadcast is over, and this is the next one."""
         last, newest = self.engine.live.dated, feed.newest
-        if feed.anew:
-            return last is not None
         segment = next((table[newest] for table in feed.known.values() if newest in table), None)
-        return (last is not None and segment is not None and segment.num is not None and segment.date is not None
-                and segment.num <= last[0] and segment.date > last[1] + NEW_SECONDS)
+        if last is None or segment is None or segment.num is None or segment.date is None:
+            return False
+        later = segment.date - last[1]
+        if feed.anew:  # not when what went out last has the new numbers already: then its date fits to them
+            feed.anew = abs(later - (segment.num - last[0]) * feed.step) >= NEW_SECONDS
+        return feed.anew or segment.num <= last[0] and later > NEW_SECONDS
+
+    def _old_content(self) -> bool:
+        """There is still something of the old broadcast to go out."""
+        live = self.engine.live
+        return (any(piece.state in ("loading", "loaded", "scaling", "ready") for piece in live.pieces.values())
+                or bool(self.listed(live.num)) or self.engine.has_next())
 
     # --- open sessions --------------------------------------------------------------------
 

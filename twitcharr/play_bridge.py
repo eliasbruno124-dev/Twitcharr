@@ -200,7 +200,7 @@ class Bridge:
             engine.sessions.offline.append(engine.now)
         self.open_at = engine.now + AGAIN_SECONDS * 2.0 ** self.failures
         self.failures += 1
-        self.count -= 1
+        self.count = max(0, self.count - 1)  # it may be from before the next ads (`_next_ads`)
         engine.log(f"another session against the ad in this stream did not open ({reason(job.error)})")
 
 

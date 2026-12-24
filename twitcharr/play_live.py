@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from .play_hls import Variant
 
 SEGMENT_LIMIT = 12.0
+SEGMENT_SHARE = 4.0  # ... or so many times its own length: on a slow line two long ones may load at once
 SEGMENT_TRIES = 4
 GONE_TRIES = 2  # when Twitch says that there is no such segment
 # How often running downloads are looked at: nobody tells when one begins or slows down.
@@ -214,7 +215,7 @@ class Live:
     def _load(self, piece: Piece) -> bool:
         if not self.find(piece):
             return False
-        self.engine.downloads.load(piece, SEGMENT_LIMIT)
+        self.engine.downloads.load(piece, max(SEGMENT_LIMIT, SEGMENT_SHARE * piece.segment.duration))
         return True
 
     def find(self, piece: Piece) -> bool:
@@ -253,15 +254,25 @@ class Live:
         keep = max(1, int((self.engine.hold + self.engine.MAX_LATE) / self.engine.sessions.step))
         numbers = self.engine.sessions.listed(self.num)
         for number in numbers[:-keep]:
-            if self.guess(number + 1) > floor + JOIN:
+            if self.guess(number + 1) > floor + JOIN or self._coming(number):
                 break
             self._pass(number)
 
+    def _coming(self, number: int) -> bool:
+        """It is there, or data of it arrives. A line that is slower than the stream would never finish one if each was
+        skipped shortly before its end."""
+        piece = self.pieces.get(number)
+        return piece is not None and (piece.state in ("loaded", "scaling", "ready")
+                                      or piece.state == "loading" and piece.job.progress.first is not None)
+
     def _recorded_already(self, number: int) -> bool:
         """The recording had all of the segment, so nobody has to load it."""
-        if not self.recorded or self.crossed:
+        if not self.recorded or self.crossed or self.anchor is None:
             return False
         end, certain = self._place(number + 1)
+        # The numbers go on during the ads as well. When the date says much less than they do, it was set back.
+        known, start = self.anchor
+        end = max(end, start + (number + 1 - known) * self.engine.sessions.step)
         return certain and end < self.engine.pos - RECORDED_SECONDS
 
     def _pass(self, number: int) -> None:

@@ -66,6 +66,7 @@ class Quality:
         self.codec = ""
         self.pictures = dict(options.known.pictures)
         self.mbps = options.known.mbps
+        self.carried = 0.0  # what the line carried when the CPU was too slow for scaling
         self.measuring = False
         self.heading = False
         self.heads = 0  # how often the beginning of a segment was loaded
@@ -129,7 +130,8 @@ class Quality:
             top = play_quality.choose(variants, self.cap, usual, options.margin)
             playing = play_quality.choose(variants, self.cap, now, options.margin)
         ladder = play_quality.ladder(variants, top)
-        if playing not in ladder or not self.cpu.usable(self.engine.now):
+        # A stream that had to start again because the CPU is too slow for scaling has left `mbps`.
+        if playing not in ladder or options.known.mbps or not self.cpu.usable(self.engine.now):
             ladder = play_quality.ladder(variants, playing)
         self.adapter = Adapter(ladder, playing, self.engine.now, options.pid)
         self.engine.again()  # its playlist is needed now
@@ -234,7 +236,8 @@ class Quality:
             elif not self.cpu.usable(engine.now) and not self.cpu.was_usable(piece.job.started):
                 piece.state = "failed"
                 if engine.now - engine.last_content > STUCK_SECONDS and engine.played:
-                    engine.restart("the picture has another format and this machine is too slow to convert it")
+                    engine.restart("the picture has another format and this machine is too slow to convert it",
+                                   mbps=self.adapter.rate() or self.carried or None)
             elif self.cpu.broken:  # load it again, in the quality that plays now
                 (engine.live if piece.num is not None else engine.recording).drop(piece)
                 engine.again()
@@ -289,9 +292,14 @@ class Quality:
             self.sharing = True
             engine.start("share", adapter.playing, adapter.is_slow, adapter.can_up, limit=2.0, done=self._shared)
         if not self.cpu.usable(engine.now):
-            if adapter.can_up:
+            too_much = adapter.is_slow and bool(adapter.lower())
+            if too_much and self.target is None:
+                self._change(Step(adapter.fit(adapter.rate()), f"loads too slowly ({adapter.rate():.1f} Mbit/s)"))
+            elif adapter.can_up:
+                self.carried = adapter.rate()
                 self._change(Step(self.top, "nothing smaller can be scaled up right now", up=True))
-            elif adapter.is_slow and adapter.lower() and engine.played and engine.now > engine.reserve.dry + 10.0:
+            elif too_much and engine.played and adapter.rate() and (  # without any data the line is gone, and that ends
+                    engine.now > engine.reserve.dry + 10.0 or engine.too_late()):
                 engine.restart("the line does not carry this quality and this machine is too slow to scale a smaller "
                                "one", mbps=adapter.rate())
             return
@@ -309,6 +317,9 @@ class Quality:
         engine, adapter = self.engine, self.adapter
         engine.log(f"stream quality {adapter.playing.name} -> {step.variant.name}: {step.reason}")
         adapter.apply(step, engine.now)
+        if self.target is None and not self.cpu.usable(engine.now):
+            # Nothing has gone out yet: the stream gets the format of this quality, for nothing can be scaled.
+            adapter.ladder = adapter.ladder[adapter.ladder.index(step.variant):]
         self.errors, self.worked = 0, -1e9
         self.share_at = engine.now
         engine.again()  # the playlist of the new quality is needed now
@@ -352,7 +363,8 @@ class Quality:
                 engine.later(progress.first + 1.0)
                 continue
             engine.later(engine.now + WATCH_SECONDS)
-            if piece.variant.name != adapter.playing.name or not adapter.lower() or not self.cpu.usable(engine.now):
+            scales = self.cpu.usable(engine.now)
+            if piece.variant.name != adapter.playing.name or not adapter.lower() or not scales and self.target is not None:
                 continue
             rate = progress.bytes * 8e-6 / waited
             size = progress.size or piece.variant.mbps * piece.segment.duration * 125000
@@ -361,10 +373,12 @@ class Quality:
             slow = piece.num is not None or left > 0.5 * piece.segment.duration
             if slow and engine.now + left > self._last_moment(piece) and not piece.nearly_there:
                 line = rate * len(engine.downloads.active)
+                if not scales and adapter.playing.mbps <= play_quality.DOWN_LOAD * line:
+                    continue  # only the first picture is late, and this quality stays for the whole stream
                 adapter.note(Load(engine.now, engine.now - job.started, progress.first - job.started,
                                   progress.bytes * 8e-6, piece.segment.duration, done=False))
                 # At the start there is only time for one such change, so the next quality has to load for sure.
-                self._change(Step(adapter.fit(line if engine.played else 0.6 * line),
+                self._change(Step(adapter.fit(0.6 * line if scales and not engine.played else line),
                                   f"the download would come too late ({line:.1f} Mbit/s)"))
                 return
 

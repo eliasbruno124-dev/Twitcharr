@@ -204,10 +204,17 @@ class Encoder:
         if share is None:
             self.speed.setdefault(key, FAILED_SHARE)  # what worked before says more than a single broken segment
             return
-        shares = self._shares.setdefault(key, deque(maxlen=SPEED_SEGMENTS))
-        shares.append(share)
-        # The one in the middle: that the machine was busy for a moment does not count for the next streams.
-        self.speed[key] = sorted(shares)[(len(shares) - 1) // 2]
+        self._shares.setdefault(key, deque(maxlen=SPEED_SEGMENTS)).append(share)
+        self.speed[key] = self._usual(key)
+        full = key.removesuffix("/2")
+        if half_rate and full in self._shares:
+            # From here on nobody measures how long all of the pictures take. It is no less than half of them do.
+            self.speed[full] = max(self._usual(full), self.speed[key])
+
+    def _usual(self, key: str) -> float:
+        """The one in the middle: that the machine was busy for a moment does not count for the next streams."""
+        shares = sorted(self._shares[key])
+        return shares[(len(shares) - 1) // 2]
 
     @staticmethod
     def _audio_for(info: TsInfo, target: Target) -> tuple[list[str], list[str]]:

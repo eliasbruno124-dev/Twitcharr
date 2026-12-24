@@ -275,10 +275,8 @@ class Feed:
         if self._starts_again(numbers):
             # Next to the old numbers, which are larger, nothing would ever count as new.
             self.anew = True
-            for table in (*self.known.values(), self.seen, self.times, times):
+            for table in (*self.known.values(), self.seen, self.times):
                 table.clear()
-            first = max((n for n in range(1, len(numbers)) if numbers[n][0] < numbers[n - 1][0]), default=0)
-            numbers = numbers[first:]
         self.times.update(times)
         fresh = [number for number, _ in numbers if number not in self.seen]
         # Only the newest one was published just now, the ones before it that much earlier.
@@ -330,6 +328,9 @@ class Feed:
                 number = other + round((segment.date - date) / max(0.5, duration))
             if number is None:
                 number = segment.seq  # the same as the live number until the first ad
+            if segment.num is not None and number < min((other for other, _ in numbers), default=0):
+                # They begin again: what is listed before this belongs to a broadcast that is over.
+                numbers, times, self.after_ads = [], {}, None
             if self.after_ads is None:
                 self.after_ads = number
             numbers.append((number, segment))

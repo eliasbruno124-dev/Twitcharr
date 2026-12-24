@@ -53,6 +53,8 @@ CPU_SLOW_SECONDS = 15.0
 # After so many segments in a row that took less than this at half the frame rate, all of the pictures are back.
 CPU_FAST_SHARE = 0.3
 CPU_FAST_COUNT = 10
+# When that did not last this long, the next time it takes twice as many.
+CPU_HOLD_SECONDS = 120.0
 
 
 @dataclass(frozen=True)
@@ -294,6 +296,7 @@ class Cpu:
     slow_since: float | None = None
     fast: int = 0
     patience: int = CPU_FAST_COUNT
+    full_since: float | None = None  # when all of the pictures came back last
 
     @classmethod
     def remembered(cls, full: float | None, half: float | None, now: float) -> Cpu:
@@ -339,12 +342,14 @@ class Cpu:
         if self.off_until is not None:
             return ""
         if self.fast == self.patience:
-            self.half, self.fast, self.patience = False, 0, 2 * self.patience
+            self.half, self.fast, self.full_since = False, 0, now
             return "the CPU has room again, scaling continues with the full frame rate"
         if slow < 2 and share < FAILED_SHARE:
             return ""
         if not self.half:
             self.half, self.shares = True, []
+            in_vain = self.full_since is not None and now - self.full_since < CPU_HOLD_SECONDS
+            self.patience = 2 * self.patience if in_vain else CPU_FAST_COUNT
             return "the CPU is too slow for the full frame rate, scaling continues with half of it"
         if needed and now - self.slow_since < CPU_SLOW_SECONDS:
             return ""
