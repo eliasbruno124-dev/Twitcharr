@@ -298,8 +298,11 @@ class Feed:
         return bool(fresh)
 
     def _starts_again(self, numbers: list[tuple[int, Segment]]) -> bool:
-        """The live numbers begin at the start again, as with a new broadcast. An old playlist has no later date."""
-        if not numbers or not self.seen or numbers[-1][0] >= min(self.seen):
+        """The live numbers begin at the start again, as with a new broadcast. An old playlist has no later date.
+
+        Not all that is known has to be of the old broadcast: a server may still deliver its playlist in between.
+        """
+        if not numbers or not self.seen or numbers[-1][0] >= max(self.seen):
             return False
         dates = [segment.date for table in self.known.values() for segment in table.values() if segment.date is not None]
         newest = numbers[-1][1].date
