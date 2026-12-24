@@ -1,8 +1,9 @@
 """Which player a session at Twitch claims to be.
 
 Twitch puts ads into the sessions of some players and not into those of others, and that changes from time to time. So
-the list can be renewed without a new version of the plugin: once a day Twitcharr reads `player-types.json` from its
-repository. It holds nothing but names. Without a usable file the list below applies.
+the list can be renewed without a new version of the plugin: Twitcharr reads `player-types.json` from its repository,
+once a day or with "Sync now". It holds nothing but names and its date. The list below applies until then, and again
+when a new version of the plugin brings a newer one. Whoever changes one of them changes the other, and the date.
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ MAX_ENTRIES = 10
 REQUEST_SECONDS = 10
 MAX_AGE_SECONDS = 24 * 3600
 RETRY_SECONDS = 3600
+_DATE = re.compile(r"\d{4}-\d\d-\d\d")
 _ENTRY = re.compile(r"([A-Za-z0-9_-]{1,40})(?:/([A-Za-z0-9_-]{1,40}))?")
 
 Kind = tuple[str, str]  # player type, platform
@@ -35,6 +37,7 @@ class PlayerTypes:
     against_ads: tuple[Kind, ...] = (("popout", "web"), ("site", "ps4"), ("embed", "web"))
     # The session over a public proxy.
     proxy: Kind = ("embed", "web")
+    date: str = "2026-12-23"
 
 
 def parse(text: str) -> PlayerTypes:
@@ -45,7 +48,11 @@ def parse(text: str) -> PlayerTypes:
         raise ValueError("not a list of player types") from None
     if not isinstance(stored, dict) or stored.get("version") != 1:
         raise ValueError("not a list of player types")
-    return PlayerTypes(_kinds(stored.get("stream")), _kinds(stored.get("against_ads")), _kinds([stored.get("proxy")])[0])
+    date = stored.get("date")
+    if not isinstance(date, str) or not _DATE.fullmatch(date):
+        raise ValueError("the date is missing")
+    return PlayerTypes(_kinds(stored.get("stream")), _kinds(stored.get("against_ads")), _kinds([stored.get("proxy")])[0],
+                       date)
 
 
 def _kinds(entries: object) -> tuple[Kind, ...]:
@@ -59,18 +66,21 @@ def _kinds(entries: object) -> tuple[Kind, ...]:
 
 def read(data_dir: str) -> PlayerTypes:
     """The newest list there is. Never raises."""
+    built_in = PlayerTypes()
     try:
         with open(os.path.join(data_dir, FILENAME), encoding="utf-8") as file:
-            return parse(file.read(MAX_BYTES))
+            downloaded = parse(file.read(MAX_BYTES))
     except (OSError, ValueError):
-        return PlayerTypes()
+        return built_in
+    return downloaded if downloaded.date >= built_in.date else built_in
 
 
-def refresh(data_dir: str, now: float | None = None, *, force: bool = False) -> bool:
-    """Download the list when a day has passed, or at once with `force`. True = it has changed."""
+def refresh(data_dir: str, now: float | None = None, *, force: bool = False) -> bool | None:
+    """Download the list when a day has passed, or at once with `force`. True = it has changed, None = that failed."""
     import requests
 
     from . import web
+    from .files import write_text
 
     path, now = os.path.join(data_dir, FILENAME), time.time() if now is None else now
     try:
@@ -91,10 +101,7 @@ def refresh(data_dir: str, now: float | None = None, *, force: bool = False) -> 
         with open(path, "a", encoding="utf-8"):  # its date says when to try again
             pass
         os.utime(path, (now, now - MAX_AGE_SECONDS + RETRY_SECONDS))
-        return False
-    temporary = f"{path}.{os.getpid()}.tmp"
-    with open(temporary, "w", encoding="utf-8") as file:
-        file.write(text)
-    os.replace(temporary, path)
+        return None
+    write_text(path, text)
     os.utime(path, (now, now))
     return read(data_dir) != before

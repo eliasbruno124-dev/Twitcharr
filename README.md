@@ -73,7 +73,7 @@ Twitcharr is in the official Dispatcharr plugin catalog:
 1. Download [`twitcharr.zip`](https://github.com/eliasbruno124-dev/Twitcharr/releases/latest/download/twitcharr.zip)
    from the [latest release](https://github.com/eliasbruno124-dev/Twitcharr/releases/latest).
    Do not unpack it.
-2. In Dispatcharr, open "Plugins", then "My Plugins", and click "Import Plugin".
+2. In Dispatcharr, open "Plugins", then "My Plugins", and click "Install Plugin".
 3. Choose the ZIP and click "Upload".
 4. Switch Twitcharr on.
 
@@ -84,8 +84,9 @@ container; Dispatcharr's own images have both. Version 1.5.0 was tested with
 Dispatcharr 0.35.
 
 To remove Twitcharr, delete the plugin while it is switched on. It then cleans
-up by itself. Dispatcharr does not tell a plugin that is switched off that it is
-being deleted, so run "Uninstall" first in that case.
+up by itself, as with [Uninstall](#actions). Dispatcharr does not tell a plugin
+that is switched off that it is being deleted, and its buttons do not work then.
+So switch Twitcharr on again first, then delete it.
 
 ## Quick setup
 
@@ -147,8 +148,8 @@ contains a comma, put it in quotes: `game:"Papers, Please":5`.
 
 Twitcharr says what it could not use: names nobody has on Twitch, unknown
 categories, searches without a result, entries it does not understand. As long as
-one of them may be a typo, the channels that are no longer in the list stay. An
-empty field removes nothing either.
+one of them may be a typo, the channels that are no longer in the list stay. If
+nothing is found at all, or the field is empty, all channels stay as they are.
 
 Channels found by a rule stay for 30 minutes after the rule stopped listing them,
 and as long as somebody watches or records them. Otherwise two streamers who keep
@@ -163,8 +164,8 @@ handofblood = TTV | {name}
 tolkin = {name} | TTV
 ```
 
-Do not enter OAuth tokens, client IDs or passwords. Twitcharr has no use for them
-and stops with an error when it finds such a line.
+Do not enter OAuth tokens, client IDs or passwords. Twitcharr has no use for them.
+The buttons stop with an error when they find an OAuth token or a client ID.
 
 ## Settings
 
@@ -175,7 +176,7 @@ and stops with an error when it finds such a line.
 | Channel group | `Twitch` | The channel group in Dispatcharr. |
 | Channel name prefix, suffix | empty | Text before or after every name, for example `TTV \| `. |
 | Per-channel name templates | empty | `login = template` lines that replace prefix and suffix for one channel. |
-| Starting channel number | `9000` | First number for new channels. A channel keeps its number, also when it comes back later. Numbers of other channels are skipped. |
+| Starting channel number | `9000` | First number for new channels. Numbers of other channels are skipped. A channel keeps its number, also while it is hidden. One that was removed because its rule no longer listed it gets the next free number when it comes back. |
 | Maximum quality | `Automatic` | Automatic measures the line before each start, see [Quality](#quality). `1080p`, `720p` and `480p` are upper limits, for example for a device on weak Wi-Fi. |
 | Show offline channels | on | Offline streamers stay in the channel list, so Emby and Jellyfin always see the same channels. Off: only live channels exist. |
 | Offline programmes in the guide | on | Fills offline time in the guide. Off: offline channels stay, but "On Now" in Emby and Jellyfin lists only those that are live. |
@@ -196,12 +197,12 @@ and stops with an error when it finds such a line.
 
 | Action | What it does |
 |---|---|
-| Sync now | Brings channels, guide and StreamProfile up to date, and from GitHub the ttv.lol plugin and the lists against ads. Then the media server reads the guide. You need it after a change of the settings only if you do not want to wait 30 seconds. |
+| Sync now | Brings channels, guide and StreamProfile up to date, and from GitHub the ttv.lol plugin and the lists against ads. Then the media server reads the guide. You need it after a change of the settings only if you do not want to wait 30 seconds. Settings for the playback count from the next start of a stream. |
 | Measure bandwidth | Measures the line for at most 2 seconds and says which quality it carries. With Maximum quality `Automatic` every start measures anyway; this value is the fallback. |
 | Test proxies | Opens a live stream through each HTTP proxy, your own and the public ones, and names the country Twitch sees. Also tests the ttv.lol servers. |
 | Refresh Emby / Jellyfin | Has the media server read the guide now and uploads the channel logos. |
 | Update ttv.lol | Installs the newest stable streamlink-ttvlol release, once its SHA-256 digest matches and the installed Streamlink can load it. |
-| Uninstall | Deletes everything Twitcharr created in Dispatcharr: channels, streams, profiles, guide source and logos. Recordings Twitcharr started end, their files stay. Your own channels and the streams they play, the channel group and the data folder stay too. Nothing comes back until you press "Sync now". |
+| Uninstall | Deletes everything Twitcharr created in Dispatcharr: channels, streams, profiles, guide source and logos. Recordings Twitcharr started in the media server end, their files stay. Dispatcharr's own recordings and recording rules of these channels are deleted with them. Your own channels and the streams they play, the channel group and the data folder stay. Nothing comes back until you press "Sync now". |
 
 ## Playback
 
@@ -209,7 +210,8 @@ Dispatcharr starts one player per channel, the StreamProfile "Twitcharr
 (ad-free, low-latency)". It opens the stream like a website does for a visitor
 without an account, loads the segments and hands them on as MPEG-TS. If that
 stops working because Twitch has changed something, the player tries the same
-through Streamlink, with the ttv.lol plugin.
+through Streamlink. With the public proxies on, it uses the ttv.lol plugin for
+that, once "Sync now" or the daily updates have loaded it.
 
 ### Start
 
@@ -267,18 +269,21 @@ nobody gets to see it.
 A stream that begins with an ad is treated the same way, only that two more
 sessions are opened at once. When the channel has never been played before, the
 format of its picture is not known yet. The card then comes after 5 to 7 seconds,
-in the format most channels have. If this channel names another aspect ratio or
-colour range (13 of 64 did), the format changes once when its stream begins, which
-can end the playback in Emby and Jellyfin.
+in the format most channels have. If less than 10 seconds of the ad are left, the
+player waits up to 20 seconds for the stream instead. If this channel names
+another aspect ratio or colour range (13 of 64 did), the format changes once when
+its stream begins, which can end the playback in Emby and Jellyfin.
 
 "Ad blocker" off means: no recording, no other sessions, no proxy, only the card.
 The ads themselves are never handed on. Their picture has another format than the
 stream, and the hardware transcoding of Emby and Jellyfin ends the playback when
 the format changes.
 
-Which kinds of players get no ads changes from time to time. The list Twitcharr
-uses is [`player-types.json`](player-types.json) in this repository, so a change
-needs no new version, see [Updates from GitHub](#updates-from-github).
+Which kinds of players get no ads changes from time to time. Twitcharr comes with
+a list of them. The newest one is [`player-types.json`](player-types.json) in this
+repository, so a change needs no new version: "Sync now" loads it, and "Daily
+updates from GitHub" does so once a day, see [Updates from
+GitHub](#updates-from-github).
 
 #### Public proxies
 
@@ -299,10 +304,15 @@ The video always comes straight from Twitch. If all of these sessions had the ad
 three breaks in a row, the stream does without them for half an hour.
 
 Volunteers run these proxies, and Twitcharr does not belong to their project. They
-see your address and that it talks to Twitch. The connection to Twitch is encrypted
-from end to end, so they do not see which channel it is about. To do without them,
-switch off "Public ttv.lol proxies in ad breaks". Then no server of the project is
-asked any more, also not by the fallback with Streamlink.
+see your address and that it talks to Twitch. The connection to Twitch is
+encrypted from end to end, so these proxies do not see which channel it is about.
+Other servers of the project are asked for a channel by name: once an hour in a
+test, which takes one of the biggest channels on Twitch whatever channels you
+have, and in the fallback with Streamlink.
+
+To do without all of them, switch off "Public ttv.lol proxies in ad breaks".
+Streams that start after that ask no server of the project any more, also not in
+the fallback with Streamlink. A running stream keeps its proxies until it ends.
 
 #### An HTTP proxy of your own
 
@@ -315,16 +325,21 @@ must support `CONNECT`; SOCKS does not work.
 
 Opening the stream and its playlists go through it, a few kilobytes about every 2
 seconds. The video comes straight from Twitch. The proxy has to be reachable as
-long as the stream runs; when it is not, Twitcharr goes on without it. Password and
-address appear in no log and no message. With a proxy of your own the public ones
-are not used.
+long as the stream runs; when it is not, Twitcharr goes on without it. The
+password appears in no log and no message, the address only in the result of "Test
+proxies".
+
+With a proxy of your own there is no second session over the public ones. The
+hourly test and the fallback with Streamlink still ask the servers of the ttv.lol
+project, unless "Public ttv.lol proxies in ad breaks" is off.
 
 ### Quality
 
 With "Maximum quality" set to `Automatic`, the player downloads a test file from
 Cloudflare before each start, for at most 2 seconds. It stops after about half a
 second when the line is clearly fast enough. The stream gets the best quality
-whose bitrate plus 50 % fits, 50 and 60 fps included.
+whose bitrate plus 50 % fits, 50 and 60 fps included. One more measurement is made
+right after the installation.
 
 The resolution and frame rate a stream starts with stay until it ends, again
 because of the transcoding in Emby and Jellyfin. They follow what the line
@@ -342,8 +357,10 @@ The same happens when the line gets slow in between:
   the next try waits twice as long, up to 16 minutes.
 - Several Twitch streams share the line. The one with the highest bitrate gives
   way first, the one with the lowest goes up first.
-- If the CPU is too slow for scaling, half the frame rate is used, and if that is
-  still too much, scaling is off for 10 minutes.
+- If the CPU is too slow for scaling, half the frame rate is used until there is
+  room again. If that is still too much for 15 seconds, scaling is off for 10
+  minutes. The stream then starts again in a smaller quality if the line does not
+  carry the full one.
 
 Scaling two seconds of 720p60 to 1080p60 took 0.7 seconds on a test machine with
 four cores. It runs only while it is needed.
@@ -359,9 +376,10 @@ reports errors is avoided for 5 minutes, as long as there is another one. A
 session whose video does not load is replaced.
 
 When the internet line is gone, the picture stops as soon as the reserve is used
-up, but the stream stays open. In tests with outages of up to 80 seconds it went
-on 0 to 2 seconds after the line was back. What would come more than 12 seconds
-late is skipped, so the stream does not fall further and further behind live.
+up, but the stream stays open for up to 5 minutes. In tests with outages of up to
+80 seconds it went on 0 to 2 seconds after the line was back. What would come more
+than 12 seconds late is skipped, so the stream does not fall further and further
+behind live.
 
 ### Unusual streams
 
@@ -375,7 +393,7 @@ middle of a stream.
 
 | Programme | When |
 |---|---|
-| `Gronkh • Minecraft • 12,345 viewers` | The channel is live. The description has the title, link, category, viewers, uptime and bio. |
+| `Gronkh • Minecraft • 12,345 viewers` | The channel is live. The description has the title, link, category, viewers, uptime and bio. For channels under "Record automatically" the title has no viewers, because the recording is named after it. |
 | `⚫ Offline` | The channel is offline. The picture is the streamer's own offline picture, otherwise the avatar. |
 | `⏰ Coming up at 19:00 • <title>` | A planned stream starts within the lead time. |
 | `⏰ Scheduled since 19:00 • <title>` | It should have started less than an hour ago. |
@@ -399,8 +417,8 @@ folder.
 
 ## What happens in the background
 
-One of Dispatcharr's Celery processes checks every 30 seconds what is due. Nothing
-runs in the web server, so the interface stays responsive.
+One of Dispatcharr's Celery processes checks every 30 seconds what is due. None of
+this runs in the web server, so the interface stays responsive.
 
 | What | When |
 |---|---|
@@ -409,10 +427,12 @@ runs in the web server, so the interface stays responsive.
 | Have Emby/Jellyfin read the guide | When the guide has visibly changed, at most once a minute, and at the latest after 20 hours. Viewer counts are no reason. |
 | Channel logos in Emby/Jellyfin | After each guide refresh, only those that changed. |
 | Stream schedules | About once an hour per channel. |
-| ttv.lol | Once an hour a test which servers of the project answer. |
+| Measure the line | Once, while there is no measurement yet and "Maximum quality" is `Automatic`. After that only when a stream starts. |
+| ttv.lol | Once an hour a test which servers of the project answer, only while one of your channels is live and the public proxies are on. |
 | Updates from GitHub | Once a day, only when you have switched them on, see the next section. |
 
 If Twitch does not answer for a channel or a rule, everything stays as it was. A
+channel that was live counts as offline after 6 hours without an answer. A
 suspended or renamed streamer counts as offline, and the channel is removed only
 after 14 days. A channel with a recording or a recording rule in Dispatcharr's own
 DVR is not removed at all, because Dispatcharr would delete the recordings with
@@ -431,8 +451,13 @@ without a new version of Twitcharr. It then downloads once a day:
 - a new release of its plugin, once the SHA-256 digest matches
 
 The setting is off until you switch it on, because Twitcharr does not ask GitHub
-without your consent. GitHub sees your address and the name Twitcharr, nothing else
-is sent. "Sync now" renews all three at once, whether the setting is on or off.
+without your consent. GitHub sees your address and the name Twitcharr, nothing
+else is sent. "Sync now" renews them at once, whether the setting is on or off.
+The list of proxies is left out when the ad blocker or the public proxies are off.
+
+Two pictures of the guide are in this repository, too: the one for "Coming up" and
+the one for channels without an avatar. Whatever shows the guide loads them from
+GitHub, and so does the upload of the channel logos.
 
 New versions of Twitcharr itself come through Dispatcharr's plugin page.
 
@@ -478,7 +503,9 @@ Dispatcharr's `/data` volume.
 |---|---|
 | `twitch.xmltv` | The guide. |
 | `lineup.json` | What is known about each channel, so an outage at Twitch changes nothing. |
-| `player.json`, `twitcharr.streamlinkrc` | Settings for the player. `player.json` holds the address of your own proxy. If there is a password in it, only the user the streams run as can read the file. |
+| `player.json`, `twitcharr.streamlinkrc` | Settings for the player. `player.json` holds the address of your own proxy. With a password in it, only the owner of the data folder can read the file. If the folder belongs to root, everyone in the container can. |
+| `schedule_cache.json` | The planned streams of each channel. |
+| `.scheduler_state.json` | When what was done last, and with what result. |
 | `auto_quality.json` | The last bandwidth measurements. |
 | `player/` | Per channel: the last session and picture format, for a faster start. |
 | `running/` | One small file per running stream. |

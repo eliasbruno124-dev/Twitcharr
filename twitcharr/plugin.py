@@ -10,6 +10,7 @@ Combines:
 
 from __future__ import annotations
 
+import calendar
 import contextlib
 import fcntl
 import hashlib
@@ -96,11 +97,12 @@ DEFAULT_TTVLOL_PROXY_SERVERS = (
     "https://lb-eu.cdn-perfprod.com,"
     "https://lb-eu2.cdn-perfprod.com"
 )
-# HTTP proxies of the same project for ad breaks, until its list has been downloaded.
+# HTTP proxies of the same project for ad breaks, and when that was looked up. A list that was downloaded later knows better.
 DEFAULT_PUBLIC_PROXIES = (
     "httpproxy://chromium.api.cdn-perfprod.com:2023",
     "httpproxy://firefox.api.cdn-perfprod.com:2023",
 )
+DEFAULT_PUBLIC_PROXIES_AT = calendar.timegm((2026, 12, 23, 0, 0, 0))
 # Headroom above Twitch's advertised bitrate for adaptive quality.
 BANDWIDTH_SAFETY_MARGIN_PCT = 50
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -459,11 +461,18 @@ def _effective_proxy_servers(settings: dict) -> str:
 
 
 def _proxy_rank_due(settings: dict, state: dict, now: float) -> bool:
+    """Once an hour. Sooner while there is no order yet, but less and less often when no server answers."""
     if not _uses_ttvlol(settings):
         return False
+    wait = PROXY_RANK_INTERVAL_SECONDS
     if state.get("proxy_rank_key") != _proxy_rank_key(settings):
-        return _due(state.get("last_proxy_rank"), SCHEDULER_POLL_SECONDS * 2, now)
-    return _due(state.get("last_proxy_rank"), PROXY_RANK_INTERVAL_SECONDS, now)
+        wait = min(wait, SCHEDULER_POLL_SECONDS * 2 ** (1 + min(_failed_rankings(state), 10)))
+    return _due(state.get("last_proxy_rank"), wait, now)
+
+
+def _failed_rankings(state: dict) -> int:
+    failed = state.get("proxy_rank_failed")
+    return failed if isinstance(failed, int) and failed > 0 else 0
 
 
 def _proxy_order(base: list[str], results: list[dict]) -> list[str]:
@@ -495,27 +504,36 @@ def _candidate_proxies(settings: dict) -> list[str]:
 
     if not _uses_ttvlol(settings):
         return []
-    listed = ttvlol.listed_proxies(_data_dir(settings)) or DEFAULT_PUBLIC_PROXIES
+    data_dir = _data_dir(settings)
+    listed = ttvlol.listed_proxies(data_dir)
+    if not listed or ttvlol.proxies_listed_at(data_dir) < DEFAULT_PUBLIC_PROXIES_AT:
+        listed += DEFAULT_PUBLIC_PROXIES
     return list(dict.fromkeys([*_base_proxies(settings), *listed]))
 
 
-def _rank_proxies(settings: dict, live_logins: list[str]) -> dict:
+def _rank_proxies(settings: dict) -> dict:
     """Measure the ttv.lol proxies against a live channel, best first.
 
-    Rewrites only the Streamlink config file, which is read at every stream
-    start; running streams keep their proxy. Without a live channel, or when no
-    proxy works (network trouble), the order stays as it is.
+    They belong to strangers, so the channel is one of the biggest at Twitch
+    and none of the user's. Rewrites only the files that are read at every
+    stream start; running streams keep their proxy. When no proxy works
+    (network trouble), the order stays as it is.
     """
     from . import diagnostics
 
-    if not live_logins:
-        return {"status": "skipped", "reason": "no live channel to probe"}
     with _schedule_state(settings) as state:
         state["last_proxy_rank"] = int(time.time())  # also after an error: no attempt on every tick
+        failed = _failed_rankings(state)
+        state["proxy_rank_failed"] = failed + 1  # until it has worked
+    channels = _twitch_client(settings).top_streams(3)
+    if not channels:
+        return {"status": "skipped", "reason": "Twitch names no live channel"}
     base = _base_proxies(settings)
     candidates = _candidate_proxies(settings)
     before = _effective_proxy_servers(settings)
-    results = diagnostics.rank_playlist_proxies(",".join(candidates), live_logins[0], timeout=5.0)
+    # Another one after a failure: this one may be blocked in the country of the proxies.
+    channel = channels[failed % len(channels)]
+    results = diagnostics.rank_playlist_proxies(",".join(candidates), channel, timeout=5.0)
     for r in results:
         r["source"] = "built-in" if r["url"] in base else "ttv.lol list"
     with _schedule_state(settings) as state:
@@ -523,9 +541,12 @@ def _rank_proxies(settings: dict, live_logins: list[str]) -> dict:
         if any(r.get("status") == "ok" for r in results):
             state["proxy_order"] = [_redact_proxy(url) for url in _proxy_order(base, results)]
             state["proxy_rank_key"] = _proxy_rank_key(settings)
+            state.pop("proxy_rank_failed", None)
     after = _effective_proxy_servers(settings)
     order = [_redact_proxy(url) for url in _proxy_list(after)]
-    _write_player_files(settings)  # the HTTP proxies may have changed as well
+    config = _enabled_config()  # a switch may have been turned while the servers were tested
+    if config:
+        _write_player_files(config[1])
     if after != before:
         logger.info("Twitcharr ttv.lol proxy order: %s", ", ".join(order))
     return {"status": "ok", "order": order, "changed": after != before}
@@ -1280,41 +1301,59 @@ def _update_ttvlol_for_action(settings: dict) -> dict:
         }
 
 
-def _renew_lists(settings: dict, *, force: bool = False) -> None:
-    """The lists of player types and of public proxies, each once a day or with `force`.
+def _renew_lists(settings: dict, *, force: bool = False) -> bool:
+    """The lists of player types and of public proxies, each once a day or with `force`. False = one did not load.
 
     A failed download keeps the old one.
     """
     from . import player_types, ttvlol
 
-    if player_types.refresh(_data_dir(settings), force=force):
+    changed = player_types.refresh(_data_dir(settings), force=force)
+    if changed:
         logger.info("Twitcharr has a new list of player types for its streams")
-    if _uses_ttvlol(settings):
-        ttvlol.project_proxies(_data_dir(settings), force=force)
+    renewed = not _uses_ttvlol(settings) or ttvlol.refresh_proxies(_data_dir(settings), force=force)
+    return renewed and changed is not None
+
+
+def _renew_from_github(settings: dict) -> tuple[dict, list[str]]:
+    """The ttv.lol plugin and the lists, as one step of "Sync now": how the plugin fared, and what to tell the user."""
+    ttv_result = _update_ttvlol_for_action(settings)
+    notes = [ttv_result["message"]] if ttv_result["status"] == "error" else []
+    if ttv_result.get("unreachable"):
+        return ttv_result, notes  # the lists would only take longer
+    try:
+        renewed = _renew_lists(settings, force=True)
+    except OSError as exc:
+        logger.warning("Twitcharr could not save its lists from GitHub: %s", exc)
+        renewed = False
+    if not renewed:
+        notes.append("The lists for ad breaks could not be renewed from GitHub, the ones from before stay in use.")
+    return ttv_result, notes
 
 
 # "Sync now" is called "setup". The others were buttons of their own up to 1.4.5; scripts may still use them.
 SYNC_ACTIONS = {"setup", "sync_channels", "refresh_epg", "run_all"}
+# These two never had anything to do with GitHub, and a script may use them every few minutes.
+SYNC_WITHOUT_GITHUB = {"sync_channels", "refresh_epg"}
 
 
-def _run_setup(settings: dict, progress: Callable[[int, str], None] = _no_progress) -> dict:
+def _run_setup(
+    settings: dict, progress: Callable[[int, str], None] = _no_progress, *, github: bool = True,
+) -> dict:
     """Everything at once: ttv.lol first, so that playback works, then guide, channels and media server."""
     from . import epg, streamlink_setup
 
     data_dir = _data_dir(settings)
     os.makedirs(data_dir, exist_ok=True)
-    progress(5, "Checking ttv.lol")
-    ttv_result = _update_ttvlol_for_action(settings)
-    if not ttv_result.get("unreachable"):  # it would only take longer
-        try:
-            _renew_lists(settings, force=True)
-        except OSError as exc:
-            logger.warning("Twitcharr could not save its lists from GitHub: %s", exc)
+    ttv_result, notes = {}, []
+    if github:
+        progress(5, "Checking ttv.lol")
+        ttv_result, notes = _renew_from_github(settings)
     info: dict[str, Any] = {
         "data_dir": data_dir,
         "ttvlol_release_tag": ttv_result.get("release_tag", ""),
         "ttvlol_path": ttv_result.get("path", ""),
-        "schedule": _ensure_schedule_running(),
+        "schedule": _ensure_schedule_running(settings),
     }
     if _settings_have_twitch_inputs(settings):
         result = _run_sync_channels(settings, progress)
@@ -1330,8 +1369,7 @@ def _run_setup(settings: dict, progress: Callable[[int, str], None] = _no_progre
             "stream_profile_id": profile.id,
             **streamlink_setup.media_server_integration_info(output_profile.id),
         }
-    if ttv_result["status"] == "error":
-        _with_notes(result, [ttv_result["message"]])
+    _with_notes(result, notes)
     # "file" is the one field besides the message that Dispatcharr shows.
     return {
         **info, **result, "epg_source_id": epg.get_or_create_epg_source(data_dir).id,
@@ -2429,6 +2467,7 @@ def _skip_live_check(settings: dict, reasons: list[str]) -> None:
     """There is no usable lineup in the settings: leave Dispatcharr alone and say why."""
     if not _settings_have_twitch_inputs(settings):
         _release_recordings(settings)
+    _write_player_files(settings)  # the switches still count for the channels that are there
     _report_once_a_day(settings, {reason: reason for reason in reasons})
     with _schedule_state(settings) as state:
         state.pop("last_epg_error", None)
@@ -2531,8 +2570,9 @@ def _scheduled_ttvlol_update(settings: dict, _check: _Check) -> None:
 
 
 def _scheduled_proxy_ranking(settings: dict, check: _Check) -> None:
-    if _proxy_rank_due(settings, _load_schedule_state(settings), time.time()):
-        _rank_proxies(settings, _live_logins(check.entries))
+    """Only while there is something to watch."""
+    if _live_logins(check.entries) and _proxy_rank_due(settings, _load_schedule_state(settings), time.time()):
+        _rank_proxies(settings)
 
 
 def _download_schedules(settings: dict, check: _Check) -> None:
@@ -2685,7 +2725,7 @@ def _delete_legacy_celery_tasks() -> dict:
     }
 
 
-def _ensure_schedule_running() -> dict:
+def _ensure_schedule_running(settings: dict) -> dict:
     """Make sure the background scheduler is running and report its status."""
     started = _start_scheduler()
     return {
@@ -2694,7 +2734,8 @@ def _ensure_schedule_running() -> dict:
         "scheduler": "running" if _scheduler_is_running() else "running in background worker processes",
         "started_now": started,
         "epg_refresh": f"Twitch checked every {SCHEDULER_POLL_SECONDS} s; Dispatcharr and media server updated only on changes",
-        "ttvlol_update": "check newest verified release daily at midnight (server time)",
+        "ttvlol_update": "newest verified release, " + (
+            "checked daily at midnight (server time)" if _asks_github(settings) else "with Sync now or Update ttv.lol"),
         **_delete_legacy_celery_tasks(),
     }
 
@@ -2787,7 +2828,7 @@ class Plugin:
             result: dict
             if action in SYNC_ACTIONS:
                 with _sync_action(settings):
-                    result = _run_setup(settings, progress)
+                    result = _run_setup(settings, progress, github=action not in SYNC_WITHOUT_GITHUB)
             elif action == "update_ttvlol":
                 result = _run_update_ttvlol(settings, force=_bool_setting(params, "force", False))
             elif action == "refresh_media_server":

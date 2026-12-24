@@ -23,7 +23,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-import threading
 import time
 from dataclasses import dataclass
 from importlib import metadata
@@ -32,6 +31,7 @@ from typing import Any
 import requests
 
 from . import web
+from .files import write_text
 from .text_clean import clean_text
 
 logger = logging.getLogger(__name__)
@@ -102,12 +102,19 @@ def listed_proxies(data_dir: str) -> list[str]:
         return []
 
 
-def project_proxies(data_dir: str, *, now: float | None = None, force: bool = False) -> list[str]:
-    """The streamlink-ttvlol project's public proxy list, refreshed daily, or at once with `force`.
+def proxies_listed_at(data_dir: str) -> float:
+    """When the list was downloaded, 0 without one."""
+    try:
+        return os.path.getmtime(os.path.join(data_dir, PROXY_LIST_FILENAME))
+    except OSError:
+        return 0.0
 
-    Same project as the Streamlink plugin Twitcharr installs. The list is
-    cached in the data directory; a failed download keeps the cached copy.
-    Entries are validated (https:// or httpproxy://host:port only) and capped.
+
+def refresh_proxies(data_dir: str, *, now: float | None = None, force: bool = False) -> bool:
+    """Download the streamlink-ttvlol project's list of public proxies when a day has passed, or at once with `force`.
+
+    Same project as the Streamlink plugin Twitcharr installs. False = the
+    download failed, the copy from before stays. `listed_proxies` reads it.
     """
     path = os.path.join(data_dir, PROXY_LIST_FILENAME)
     now = time.time() if now is None else now
@@ -122,11 +129,12 @@ def project_proxies(data_dir: str, *, now: float | None = None, force: bool = Fa
             text = resp.content.decode("utf-8", errors="replace")
             if resp.status_code != 200 or not parse_proxy_list(text):
                 raise ValueError(f"no proxy list (HTTP {resp.status_code})")
-            _write_file(path, text)
+            write_text(path, text)
         except (requests.RequestException, OSError, ValueError) as exc:
             logger.info("Could not download the ttv.lol proxy list: %s", exc)
             _remember(data_dir, proxy_list_retry_at=int(now) + RETRY_SECONDS)
-    return listed_proxies(data_dir)
+            return False
+    return True
 
 
 def plugin_dir(data_dir: str) -> str:
@@ -150,24 +158,11 @@ def _load_state(data_dir: str) -> dict:
     return state if isinstance(state, dict) else {}
 
 
-def _write_file(path: str, text: str) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp, path)
-    except OSError:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
-
-
 def _remember(data_dir: str, **changes: Any) -> None:
     """Merge `changes` into the state file; None removes an entry."""
     state = {key: value for key, value in {**_load_state(data_dir), **changes}.items() if value is not None}
     try:
-        _write_file(_state_file(data_dir), json.dumps(state))
+        write_text(_state_file(data_dir), json.dumps(state))
     except OSError as exc:
         # With separate containers, the web process may only read here.
         logger.debug("Could not write %s: %s", _state_file(data_dir), exc)

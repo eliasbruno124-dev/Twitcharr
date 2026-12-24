@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "date": "2026-12-23",
   "stream": ["embed", "popout", "site"],
   "against_ads": ["popout", "site/ps4", "embed"],
   "proxy": "embed"

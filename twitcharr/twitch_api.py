@@ -823,8 +823,11 @@ def _login_from_address(address: str) -> tuple[str, str]:
 
 
 def _shown(text: str) -> str:
-    """User input for a message: short, and without address parameters, which can be secret."""
-    return clean_text(re.sub(r"(\S*/\S*?)[?#]\S*", r"\1", " ".join(text.split())), 60)
+    """User input for a message: short, and without what can be secret, such as address parameters or a token."""
+    text = re.sub(r"(\S*/\S*?)[?#]\S*", r"\1", " ".join(text.split()))
+    text = re.sub(r"(?i)\b(oauth|client[\s_-]?id|client[\s_-]?secret|password|token)\b\W*\S+", r"\1 ...", text)
+    # No name at Twitch is that long, but tokens are.
+    return clean_text(re.sub(r"\w{26,}", lambda word: f"{word[0][:4]}...", text), 60)
 
 
 def _parse_channels(text: str, report: Callable[[str], None]) -> list[dict]:
