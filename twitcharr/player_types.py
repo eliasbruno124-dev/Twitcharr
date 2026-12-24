@@ -89,9 +89,14 @@ def refresh(data_dir: str, now: float | None = None, *, force: bool = False) -> 
     except OSError:
         pass
     before = read(data_dir)
-    # The date of the file says when to ask again: in an hour, until a download has worked and was saved.
-    with open(path, "a", encoding="utf-8"):
-        pass
+    # The date of the file says when to ask again: in an hour, until a download has worked and was saved. It is written
+    # anew, because only its owner can set the date, and with separate containers that may be another user.
+    try:
+        with open(path, encoding="utf-8") as file:
+            kept = file.read(MAX_BYTES)
+    except (OSError, ValueError):
+        kept = ""
+    write_text(path, kept)
     os.utime(path, (now, now - MAX_AGE_SECONDS + RETRY_SECONDS))
     try:
         answer = web.request("GET", URL, seconds=REQUEST_SECONDS, max_bytes=MAX_BYTES,

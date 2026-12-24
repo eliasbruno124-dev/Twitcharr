@@ -121,20 +121,18 @@ def build_streamlink_config_lines(
     return lines
 
 
-def _write_streamlink_config(
-    *,
+def write_streamlink_config(
     data_dir: str,
+    *,
     proxy_servers: str,
     player_type: str = "site",
-) -> str:
-    path = streamlink_config_path(data_dir)
+) -> None:
     lines = build_streamlink_config_lines(
         plugin_dirs=ttvlol.plugin_dir(data_dir) if proxy_servers.strip() and ttvlol.usable(data_dir) else "",
         proxy_servers=proxy_servers,
         player_type=player_type,
     )
-    write_if_changed(path, "\n".join(lines) + "\n", secret="@" in proxy_servers)
-    return path
+    write_if_changed(streamlink_config_path(data_dir), "\n".join(lines) + "\n", secret="@" in proxy_servers)
 
 
 def new_viewers_behind() -> float:
@@ -189,9 +187,7 @@ def build_streamlink_parameters(
 def get_or_create_stream_profile(
     *,
     data_dir: str,
-    proxy_servers: str,
     quality: str,
-    player_type: str = "site",
     auto_mbps: float | None = None,
 ):
     """Create or update the Twitcharr StreamProfile.
@@ -205,14 +201,9 @@ def get_or_create_stream_profile(
 
     from . import bandwidth
 
-    config_path = _write_streamlink_config(
-        data_dir=data_dir,
-        proxy_servers=proxy_servers,
-        player_type=player_type,
-    )
-    parameters = build_streamlink_parameters(config_path=config_path, quality=quality)
+    parameters = build_streamlink_parameters(config_path=streamlink_config_path(data_dir), quality=quality)
     try:
-        bandwidth.ensure_auto_quality(os.path.dirname(config_path), auto_mbps)
+        bandwidth.ensure_auto_quality(data_dir, auto_mbps)
     except OSError:
         logger.warning("Could not write the automatic quality file", exc_info=True)
 
@@ -538,9 +529,7 @@ def sync_channels(
     data_dir: str,
     group_name: str,
     starting_channel_number: int,
-    proxy_servers: str,
     quality: str,
-    player_type: str = "site",
     profile_names: list[str] | None = None,
     keep: set[str] | frozenset[str] = frozenset(),
     removed: set[str] | frozenset[str] = frozenset(),
@@ -580,12 +569,8 @@ def sync_channels(
         data_dir=data_dir,
         group_name=group_name,
         starting_channel_number=starting_channel_number,
-        profile_options={
-            "proxy_servers": proxy_servers,
-            "quality": quality,
-            "player_type": player_type,
-            "auto_mbps": auto_mbps,
-        },
+        quality=quality,
+        auto_mbps=auto_mbps,
         profile_names=profile_names or [],
         stay=stay,
         removed=set(removed),
@@ -601,7 +586,8 @@ def _sync_channels(
     data_dir: str,
     group_name: str,
     starting_channel_number: int,
-    profile_options: dict,
+    quality: str,
+    auto_mbps: float | None,
     profile_names: list[str],
     stay: set[str],
     removed: set[str],
@@ -612,7 +598,7 @@ def _sync_channels(
     from apps.epg.models import EPGData
 
     lock_for_writing()
-    profile = get_or_create_stream_profile(data_dir=data_dir, **profile_options)
+    profile = get_or_create_stream_profile(data_dir=data_dir, quality=quality, auto_mbps=auto_mbps)
     output_profile = get_or_create_media_server_output_profile()
     group = _channel_group(group_name)
     custom_account = _custom_m3u_account()

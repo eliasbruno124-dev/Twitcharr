@@ -392,6 +392,10 @@ format it started with. Channels Twitch delivers as fragmented MP4 are repacked 
 MPEG-TS, and streams without sound get a silent track, so nothing changes in the
 middle of a stream.
 
+When a streamer begins a new broadcast, the old one is played to its end, and
+Dispatcharr then starts the player again for the new one. The same happens when
+Twitch lists new video for 10 seconds and none of it follows what was played last.
+
 ## Guide
 
 | Programme | When |
@@ -460,7 +464,7 @@ The list of proxies is left out when the ad blocker or the public proxies are of
 
 Two pictures of the guide are in this repository, too: the one for "Coming up" and
 the one for channels without an avatar. Whatever shows the guide loads them from
-GitHub, and so does the upload of the channel logos.
+GitHub.
 
 New versions of Twitcharr itself come through Dispatcharr's plugin page.
 

@@ -500,6 +500,7 @@ def sync_channel_logos(
     api_key: str,
     logos: dict[str, str],
     uploaded: dict[str, dict[str, str]],
+    files: dict[str, str],
 ) -> dict[str, Any]:
     """Push the current channel logos to Emby/Jellyfin Live TV channels.
 
@@ -508,8 +509,10 @@ def sync_channel_logos(
     (and Twitcharr's old Dispatcharr logo URLs disappear when the category
     changes). `logos` maps channel name -> image URL, `uploaded` is the
     previous result (name -> {"id", "url"}); only channels whose logo or
-    media-server item changed are uploaded. Emby clients prefer
-    LogoLightColor, then LogoLight; Jellyfin has only Primary.
+    media-server item changed are uploaded. `files` maps the image URLs of
+    PNGs that come with Twitcharr to their paths, they are not downloaded.
+    Emby clients prefer LogoLightColor, then LogoLight; Jellyfin has only
+    Primary.
     """
     if not _configured(base_url, api_key):
         return {"status": "skipped", "message": NOT_CONFIGURED, "uploaded": uploaded}
@@ -546,21 +549,27 @@ def sync_channel_logos(
         if len(problems) > 1:
             failed.append(name)
             continue
-        try:
-            image = web.request("GET", url, seconds=LOGO_TIMEOUT, max_bytes=LOGO_MAX_BYTES, session=images,
-                                allow_redirects=True)
-        except requests.RequestException as exc:
-            logger.info("Could not load the %s logo: %s", name, web.reason(exc))
-            failed.append(name)
-            continue
-        content_type = image.headers.get("Content-Type", "").split(";", 1)[0].strip()
-        if image.status_code != 200 or not content_type.startswith("image/") or content_type == "image/svg+xml":
-            failed.append(name)
-            continue
+        if url in files:
+            content_type = "image/png"
+            with open(files[url], "rb") as file:
+                picture = file.read()
+        else:
+            try:
+                image = web.request("GET", url, seconds=LOGO_TIMEOUT, max_bytes=LOGO_MAX_BYTES, session=images,
+                                    allow_redirects=True)
+            except requests.RequestException as exc:
+                logger.info("Could not load the %s logo: %s", name, web.reason(exc))
+                failed.append(name)
+                continue
+            content_type = image.headers.get("Content-Type", "").split(";", 1)[0].strip()
+            if image.status_code != 200 or not content_type.startswith("image/") or content_type == "image/svg+xml":
+                failed.append(name)
+                continue
+            picture = image.content
         try:
             for image_type in image_types:
                 resp = server.call("POST", f"/Items/{item_id}/Images/{image_type}", seconds=DEFAULT_TIMEOUT,
-                                   headers={"Content-Type": content_type}, data=base64.b64encode(image.content))
+                                   headers={"Content-Type": content_type}, data=base64.b64encode(picture))
                 if resp.status_code not in (200, 204):
                     logger.info("Could not update the %s logo in the media server: HTTP %s", name, resp.status_code)
                     failed.append(name)

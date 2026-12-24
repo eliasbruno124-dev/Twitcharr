@@ -135,9 +135,10 @@ def rank_playlist_proxies(proxy_servers_csv: str, login: str, *,
     return results
 
 
-def test_http_proxies(proxies: list[str], login: str = "") -> list[dict]:
+def test_http_proxies(proxies: list[str], kind: tuple[str, str], login: str = "") -> list[dict]:
     """Open a live session through each of these HTTP proxies, with the code the player uses.
 
+    `kind` is the player type and the platform it claims to be.
     Returns for each proxy {"proxy": "host:port", "ok", "country", "seconds", "message"}.
     `country` is where Twitch saw the request coming from, which decides about
     the ads. `login` should be live; otherwise the channel with the most
@@ -147,11 +148,10 @@ def test_http_proxies(proxies: list[str], login: str = "") -> list[dict]:
         return []
     from .play_http import Http, HttpError
     from .play_sources import NotAvailable, Offline, Temporary, Twitch
-    from .player_types import PlayerTypes
 
     http = Http()
     twitch = Twitch(http)
-    player_type, platform = PlayerTypes().proxy
+    player_type, platform = kind
 
     def candidates() -> Iterator[str]:
         if login:

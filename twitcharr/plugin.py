@@ -566,8 +566,8 @@ def _write_player_files(settings: dict) -> None:
     from . import streamlink_setup
 
     data_dir = _data_dir(settings)
-    streamlink_setup._write_streamlink_config(
-        data_dir=data_dir,
+    streamlink_setup.write_streamlink_config(
+        data_dir,
         proxy_servers=_effective_proxy_servers(settings),
         player_type=_player_type(settings),
     )
@@ -581,7 +581,7 @@ def _write_player_files(settings: dict) -> None:
 
 
 def _write_player_files_anew() -> None:
-    """After a download or a test that took a while: a switch may have been turned meanwhile."""
+    """After a wait for Twitch or a download: a switch may have been turned meanwhile."""
     config = _enabled_config()
     if config:
         _write_player_files(config[1])
@@ -1098,7 +1098,7 @@ def _sync_channels_from_entries(
 ) -> dict:
     from . import lineup, streamlink_setup
 
-    _write_player_files(settings)
+    _write_player_files_anew()
     result = streamlink_setup.sync_channels(
         entries,
         data_dir=_data_dir(settings),
@@ -1114,10 +1114,8 @@ def _sync_channels_from_entries(
             DEFAULT_SETTINGS["starting_channel_number"],
             min_value=1,
         ),
-        proxy_servers=_effective_proxy_servers(settings),
         quality=_resolve_stream_quality(settings),
         auto_mbps=_auto_quality_mbps(settings),
-        player_type=_player_type(settings),
         profile_names=_profile_names(settings),
         keep=keep,
         removed=removed,
@@ -1277,12 +1275,19 @@ def _with_notes(result: dict, notes: list[str]) -> dict:
     return result
 
 
+def _stop_after_uninstall(settings: dict) -> None:
+    """GitHub or Twitch may have taken so long that Uninstall was pressed meanwhile."""
+    if not _automatic_work_allowed(settings):
+        raise _Busy("Uninstall was pressed or the plugin was switched off meanwhile, so nothing was synced.")
+
+
 def _run_sync_channels(settings: dict, progress: Callable[[int, str], None] = _no_progress) -> dict:
     progress(20, "Asking Twitch")
     check = _gather_entries(settings, fresh_schedules=True)
     nothing = _why_nothing_to_sync(settings, check)
     if nothing:
         return {"status": "error", "message": " ".join(nothing)}
+    _stop_after_uninstall(settings)
     progress(60, f"Updating {len(check.entries)} channels and their guide")
     result = _write_lineup(settings, check)
     _remember_sync(settings, check, result)
@@ -1356,6 +1361,7 @@ def _run_setup(
     if github:
         progress(5, "Checking ttv.lol")
         ttv_result, notes = _renew_from_github(settings)
+        _stop_after_uninstall(settings)
     info: dict[str, Any] = {
         "data_dir": data_dir,
         "ttvlol_release_tag": ttv_result.get("release_tag", ""),
@@ -1367,7 +1373,7 @@ def _run_setup(
         if result["status"] == "error":
             return {**info, **_with_notes(result, notes)}
     else:
-        _write_player_files(settings)
+        _write_player_files_anew()
         profile = _update_stream_profile(settings)
         output_profile = streamlink_setup.get_or_create_media_server_output_profile()
         result = {
@@ -1389,9 +1395,7 @@ def _update_stream_profile(settings: dict):
 
     return streamlink_setup.get_or_create_stream_profile(
         data_dir=_data_dir(settings),
-        proxy_servers=_effective_proxy_servers(settings),
         quality=_resolve_stream_quality(settings),
-        player_type=_player_type(settings),
         auto_mbps=_auto_quality_mbps(settings),
     )
 
@@ -1542,7 +1546,10 @@ def _sync_media_logos(settings: dict, *, force: bool = False) -> dict:
     recheck = _due(state.get("media_logos_checked"), MEDIA_LOGO_RECHECK_SECONDS, now)
     if not force and unchanged and not (pending and recheck):
         return {"status": "unchanged", "message": "Channel logos are up to date"}
-    result = media_server.sync_channel_logos(base_url=url, api_key=key, logos=logos, uploaded=previous)
+    result = media_server.sync_channel_logos(
+        base_url=url, api_key=key, logos=logos, uploaded=previous,
+        files={_artwork_url(OFFLINE_ARTWORK_URL): os.path.join(os.path.dirname(__file__), "assets", "offline.png")},
+    )
     with _schedule_state(settings) as state:
         state["media_logos"] = result.pop("uploaded", previous)
         state["media_logos_pending"] = {
@@ -1766,7 +1773,7 @@ def _scheduler_is_running() -> bool:
 
 def _run_test_proxies(settings: dict) -> dict:
     """Probe every ttv.lol proxy URL, and open a stream through each HTTP proxy that the player uses."""
-    from . import diagnostics
+    from . import diagnostics, player_types
 
     if not _adblock(settings):
         return {"status": "skipped", "message": "The ad blocker is turned off, no proxy is used.", "proxies": []}
@@ -1775,7 +1782,8 @@ def _run_test_proxies(settings: dict) -> dict:
     if not own and not candidates:
         return {"status": "skipped", "message": "The public proxies are turned off, no proxy is used.", "proxies": []}
     results = diagnostics.test_proxies(",".join(candidates), timeout=5.0)
-    tested = diagnostics.test_http_proxies([*own, *public]) if own or public else []
+    kind = player_types.read(_data_dir(settings)).proxy  # the player opens this one, too
+    tested = diagnostics.test_http_proxies([*own, *public], kind) if own or public else []
     own_results, public_results = tested[:len(own)], tested[len(own):]
     # Several servers stand behind one name. The first test asks a single one, the player the next one when it is dead.
     opened = {f"httpproxy://{r.get('proxy')}": r for r in public_results if r.get("ok")}
@@ -2392,6 +2400,10 @@ def _run_scheduled_tick() -> None:
     if config is None or _load_schedule_state(config[1]).get("paused") == str(config[0]):
         return
     settings = config[1]
+    try:
+        _write_player_files(settings)  # the switches count for the next stream, also while Twitch does not answer
+    except Exception as e:
+        _warn_of_failure("Writing the player's settings", e)
     check = _live_check(settings)
     if check is None:
         return
@@ -2459,7 +2471,7 @@ def _live_check(settings: dict) -> _Check | None:
     except Exception as e:
         _warn_of_failure("Twitcharr check", e)
         with contextlib.suppress(Exception):
-            _write_player_files(settings)  # the switches count for the next stream, also while Twitch does not answer
+            _write_player_files_anew()
         with contextlib.suppress(OSError), _schedule_state(settings) as state:  # full disk: nothing to note it in
             state.update({
                 "last_epg_status": "error",
@@ -2476,7 +2488,6 @@ def _skip_live_check(settings: dict, reasons: list[str]) -> None:
     """There is no usable lineup in the settings: leave Dispatcharr alone and say why."""
     if not _settings_have_twitch_inputs(settings):
         _release_recordings(settings)
-    _write_player_files(settings)  # the switches still count for the channels that are there
     _report_once_a_day(settings, {reason: reason for reason in reasons})
     with _schedule_state(settings) as state:
         state.pop("last_epg_error", None)
