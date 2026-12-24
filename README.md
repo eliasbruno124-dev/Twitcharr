@@ -81,7 +81,7 @@ Twitcharr is in the official Dispatcharr plugin catalog:
 
 Twitcharr needs `ffmpeg` with `libx264` and the DejaVu fonts in the Dispatcharr
 container; Dispatcharr's own images have both. Version 1.5.0 was tested with
-Dispatcharr 0.35.
+Dispatcharr 0.35.0 and 0.35.1.
 
 To remove Twitcharr, delete the plugin while it is switched on. It then cleans
 up by itself, as with [Uninstall](#actions). Dispatcharr does not tell a plugin
@@ -262,10 +262,10 @@ so that is enough time to get the same content without the ad:
 
 With another session or the recording nothing is missing: the stream simply goes
 on, and after the break it returns to its own session. On the evening of 23
-December 2026 the player went through 30 real ad breaks. 27 of them passed without
-a card or a missing picture, two showed the card for 2 and 6 seconds, and once 4
-seconds were missing. With the card, what happened during the ad is lost, because
-nobody gets to see it.
+December 2026 and in the night after it the player went through 169 real ad
+breaks. 165 of them passed without a card or a missing picture, three showed the
+card for 2, 2 and 6 seconds, and once 4 seconds were missing. With the card, what
+happened during the ad is lost, because nobody gets to see it.
 
 A stream that begins with an ad is treated the same way, only that two more
 sessions are opened at once. When the channel has never been played before, the
@@ -291,10 +291,10 @@ GitHub](#updates-from-github).
 The ttv.lol project runs HTTP proxies in countries where Twitch shows few ads.
 15 seconds after the start of a stream Twitcharr opens a second session of it over
 such a proxy, and that one takes over when the first one gets an ad. How it is
-opened matters. On 23 December 2026, 8 of 9 sessions that were opened as an
-embedded player had no ad in a break, but none of 69 that were opened as the
-website. That was before noon. In the evening 16 of 25 had none, which is why
-several are tried.
+opened matters. Before noon on 23 December 2026, 8 of 9 sessions that were opened
+as an embedded player had no ad in a break, but none of 69 that were opened as the
+website. It also changes over the day: of the embedded ones 16 of 25 had none in
+the evening, which is why several are tried, and 108 of 114 in the night.
 
 Not every server behind these proxies works all the time: on that day one of three
 did not answer. Twitcharr then takes the next one after 0.4 seconds, and it keeps
