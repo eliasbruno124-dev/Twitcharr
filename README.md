@@ -225,10 +225,13 @@ after 1.9 seconds (median), and after 1 to 1.5 seconds when the channel had been
 played in the last 5 minutes. Version 1.4.5 needed 6.6 seconds.
 
 In Dispatcharr's proxy settings, "New Client Buffer (seconds)" decides how much
-of this has to be there before a viewer gets the picture. Leave it at the default
-of 6: measured through Dispatcharr, the picture then came after 2.1 seconds. With
-12 it took 4.7 seconds and with 30 it took 5.5, because Dispatcharr waits for
-video that does not exist yet.
+of this has to be there before a viewer gets the picture. Measured through
+Dispatcharr 0.35.1, the picture came after 2.2 seconds with the default of 6,
+after 2.9 with 12 and after 5.1 with 30, because Dispatcharr then waits for video
+that does not exist yet. "Stream Ready Buffer Wait (seconds)", an advanced
+setting, limits this wait. With 1 instead of 3, a start with a buffer of 30 took
+3.3 seconds. A large buffer has a use as well: whoever joins a channel that is
+already running starts with that many seconds in reserve.
 
 ### Ads
 
@@ -528,7 +531,7 @@ when the container is replaced. It is copied once; the old folder can be deleted
 |---|---|
 | No channels appear | Press "Sync now" and read the message. It names every entry that could not be used. |
 | Channels do not come back after "Uninstall" | Press "Sync now". Until then automatic updates are paused. |
-| Every start takes 4 seconds and more | Set "New Client Buffer (seconds)" in Dispatcharr's proxy settings to 6, its default. |
+| Every start takes 4 seconds and more | In Dispatcharr's proxy settings, set "New Client Buffer (seconds)" to 6, its default, or "Stream Ready Buffer Wait (seconds)" to 1. |
 | The ad break card appears often | The channel has no public recording, and Twitch puts the ads into every other session as well. "Test proxies" shows whether the proxies answer. |
 | The picture is small or soft | The line was slow when the stream started, or something else is using it. The full quality comes back when there is room. The log says which quality is playing and why. |
 | Emby or Jellyfin shows an old guide | Enter URL and API key, then press "Refresh Emby / Jellyfin". |
