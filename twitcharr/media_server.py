@@ -193,11 +193,12 @@ def _safe_m3u_url(existing_url: str, safe_m3u_path: str) -> str:
     try:
         current = urlsplit((existing_url or "").strip())
         safe = urlsplit((safe_m3u_path or "").strip())
+        _ = current.port  # validates malformed ports as well as IPv6 syntax
+        if current.scheme not in {"http", "https"} or not current.hostname or not safe.path:
+            return ""
+        return urlunsplit((current.scheme, current.netloc, safe.path, safe.query, safe.fragment))
     except ValueError:
         return ""
-    if not current.scheme or not current.netloc or not safe.path:
-        return ""
-    return urlunsplit((current.scheme, current.netloc, safe.path, safe.query, safe.fragment))
 
 
 def _update_tuners(server: Server, path: str) -> dict[str, Any]:

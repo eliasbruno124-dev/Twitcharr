@@ -25,6 +25,7 @@ twitcharr.zip
 .idea/
 .DS_Store
 Thumbs.db
-tests/
+tests/*
+!tests/test_offline_regressions.py
 .github/workflows/
 MD/

@@ -95,12 +95,7 @@ def _parse_time(value: Any) -> datetime | None:
     if not value:
         return None
     text = str(value).strip().replace("Z", "+00:00")
-    # .NET writes 7 fractional digits; Python accepts at most 6.
-    if "." in text:
-        head, _, tail = text.partition(".")
-        digits = "".join(ch for ch in tail if ch.isdigit())
-        rest = tail[len(digits):]
-        text = f"{head}.{digits[:6]}{rest}" if digits else f"{head}{rest}"
+    # Python 3.11+ accepts .NET's extra fractional digit, preserving offsets.
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:
@@ -324,12 +319,18 @@ def sync_recordings(
                     actions.append({"login": login, "action": "cancelled-in-media-server"})
                     continue
                 status = _status(timer) if timer else "completed"
+                if status in {"cancelled", "canceled"}:
+                    # Some media servers retain user-cancelled timers.
+                    rec["stopped_by_user"] = True
+                    rec["active"] = False
+                    actions.append({"login": login, "action": "cancelled-in-media-server"})
+                    continue
                 if status == "inprogress" and playing is not None and login in playing:
                     rec.pop("idle_since", None)
                     continue
                 if status == "new" or (status == "inprogress" and playing is None):
                     continue
-                # Stalled, or Completed, Error or Cancelled while the stream still runs: the connection dropped.
+                # Stalled, or Completed or Error while the stream still runs: the connection dropped.
                 idle_since = float(rec.setdefault("idle_since", now))
                 if idle_since - float(rec.get("started_at") or 0) < SHORT_RECORDING_SECONDS:
                     restarts = int(rec.get("restarts") or 0)

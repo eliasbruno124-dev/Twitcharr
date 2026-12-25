@@ -715,7 +715,7 @@ def _programme_window(e: dict, now: datetime) -> tuple[datetime, datetime]:
         # no longer be stopped (Jellyfin DefaultLiveTvService.RefreshTimers).
         if stream_start.tzinfo is None:
             stream_start = stream_start.replace(tzinfo=timezone.utc)
-        started = min(stream_start, now - timedelta(minutes=LIVE_PROGRAMME_START_BACKDATE_MINUTES))
+        started = stream_start
         end = now + timedelta(hours=LIVE_PROGRAMME_HOURS)
     elif e["live"]:
         # Emby keys current guide items primarily by channel and start time.
