@@ -41,7 +41,7 @@ Twitcharr is in the official Dispatcharr plugin catalog:
 
 Twitcharr needs `ffmpeg` with `libx264` and the DejaVu fonts in the Dispatcharr
 container; Dispatcharr's own images have both. Version 1.5.0 was tested with
-Dispatcharr 0.35.0 and 0.35.1.
+Dispatcharr 0.35.0 and 0.35.1. Version 1.5.1 was verified in an isolated Dispatcharr 0.35.1 installation, including safe cleanup lock handling and the real frontend confirmation.
 
 ## Update and cleanup
 
