@@ -102,15 +102,9 @@ query TwitcharrTopStreams($limit: Int!, $languages: [Language!]) {
 
 SEARCH_CHANNELS_QUERY = """
 query TwitcharrSearchChannels($query: String!, $limit: Int!) {
-  searchFor(userQuery: $query, platform: "web", target: {limit: $limit}) {
-    channels {
-      edges {
-        item {
-          login
-          displayName
-          followers { totalCount }
-        }
-      }
+  searchUsers(userQuery: $query, first: $limit) {
+    edges {
+      node { login }
     }
   }
 }
@@ -363,24 +357,34 @@ class TwitchClient:
         """Ask all discovery rules in `items` at once. Fills `rule_logins`, `failed_rules` and `missing_rules`."""
         rules = {rule_key(item): item for item in items if item["type"] != "login"}
         rules = {key: item for key, item in rules.items() if key not in self.failed_rules | self.rule_logins.keys()}
-        if not rules:
-            return
-        answers = self._ask([[_rule_request(item)] for item in rules.values()], time.monotonic() + TOTAL_SECONDS)
-        for (key, item), answer in zip(rules.items(), answers, strict=True):
-            try:
-                if isinstance(answer, Exception):
-                    raise _NoAnswer(answer)
-                self.rule_logins[key] = self._read_rule(item, _answer_data(answer[0] if answer else None))
-            except _NoAnswer as exc:
-                self.failed_rules.add(key)
-                warn_rarely(f"failed:{key}", 3600, "No valid Twitch answer for %s: %s", key, exc)
+        deadline, most = time.monotonic() + TOTAL_SECONDS, dict(_HIGHEST)
+        while rules:
+            requests = [_rule_request(item, most[item["type"]]) for item in rules.values()]
+            answers = self._ask([[request] for request in requests], deadline)
+            once_more = {}
+            for (key, item), request, answer in zip(rules.items(), requests, answers, strict=True):
+                try:
+                    if isinstance(answer, Exception):
+                        raise _NoAnswer(answer)
+                    self.rule_logins[key] = self._read_rule(item, _answer_data(answer[0] if answer else None))
+                except _NoAnswer as exc:
+                    fewer = _TOO_MANY.search(str(exc))
+                    if fewer and 0 < int(fewer[1]) < request["variables"]["limit"]:
+                        most[item["type"]] = min(int(fewer[1]), most[item["type"]])
+                        once_more[key] = item
+                        warn_rarely(f"fewer:{item['type']}", 24 * 3600, "Twitch names at most %s channels for a %s: rule now",
+                                    fewer[1], item["type"])
+                        continue
+                    self.failed_rules.add(key)
+                    warn_rarely(f"failed:{key}", 3600, "No valid Twitch answer for %s: %s", key, exc)
+            rules = once_more
 
     def _read_rule(self, item: dict, data: dict) -> list[str]:
         if item["type"] == "game" and "game" in data and data["game"] is None:
             self._note_missing(item, "category")
             return []
         found: Any = data
-        path = {"game": ("game", "streams"), "top": ("streams",), "search": ("searchFor", "channels")}
+        path = {"game": ("game", "streams"), "top": ("streams",), "search": ("searchUsers",)}
         for name in path[item["type"]]:
             found = found.get(name) if isinstance(found, dict) else None
         edges = found.get("edges") if isinstance(found, dict) else None
@@ -388,7 +392,7 @@ class TwitchClient:
             raise _NoAnswer("incomplete answer")
         logins: list[str] = []
         for edge in edges:
-            channel = edge.get("item" if item["type"] == "search" else "node") if isinstance(edge, dict) else None
+            channel = edge.get("node") if isinstance(edge, dict) else None
             if item["type"] != "search":
                 channel = channel.get("broadcaster") if isinstance(channel, dict) else None
             login = _login(_text(channel.get("login"))) if isinstance(channel, dict) else ""
@@ -496,7 +500,10 @@ _LOGIN = re.compile(r"[a-z0-9_]{1,25}")
 _RULE = re.compile(r"(game|search)\s*:\s*", re.IGNORECASE)
 _TOP = re.compile(r"top(?=[\s:]|$)[\s:]*", re.IGNORECASE)
 _LIST_LANGUAGE = re.compile(r"([a-z]{2}(?:[-_][a-z]{2})?)|([a-z_-]+)\s*:\s*\d+", re.IGNORECASE)
-_HIGHEST = {"game": 100, "top": 100, "search": 50}
+# The highest number of channels for each kind of rule. When Twitch allows fewer, as for `top` since December 2026 (30, it was
+# 100), its answer names no channel but says how many it allows. Then find_channels asks once more.
+_HIGHEST = {"game": 100, "top": 30, "search": 50}
+_TOO_MANY = re.compile(r"value must be between 1 and (\d{1,4})\b")
 # One step through a line: a closed (group), a "quoted text" at the start of an entry or after a colon, or a character.
 _PIECE = re.compile(r'\([^()]*\)|(?<![^\s,;:])"[^"]*"|.', re.DOTALL)
 # Trailing "(profile1, profile2)" assigns the channels of an entry to those Dispatcharr channel profiles.
@@ -561,8 +568,8 @@ def rule_key(item: dict) -> str:
     return ":".join(part for part in (item["type"], subject, str(item["limit"])) if part)
 
 
-def _rule_request(item: dict) -> dict:
-    limit = max(1, min(_HIGHEST[item["type"]], int(item["limit"])))
+def _rule_request(item: dict, most: int) -> dict:
+    limit = max(1, min(most, int(item["limit"])))
     if item["type"] == "game":
         return {"operationName": "TwitcharrGameStreams", "query": GAME_STREAMS_QUERY,
                 "variables": {"name": item["value"], "limit": limit}}
@@ -604,8 +611,8 @@ def parse_login_list(raw: str, problems: list[str] | None = None) -> list[dict]:
         top                          -> 10 globally
         top:25                       -> 25 globally
         top:de:25                    -> top 25 German
-        search:gronkh                -> first 10 search hits
-        search:gronkh:5              -> first 5 hits
+        search:gronkh                -> first 10 channels with a name like that
+        search:gronkh:5              -> first 5
 
     Channel-profile suffix (after `game:` and `search:` names without a space
     before the parenthesis, so "game:Tomb Raider (2013)" survives):

@@ -133,14 +133,15 @@ Live TV in Emby needs Emby Premiere.
 | `top` | The 10 streams with the most viewers. |
 | `top:25` | The top 25. |
 | `top:de:25` | The top 25 in German. Languages are two-letter codes such as `de`, `en` or `pt`; `pt-br` counts as `pt`, because Twitch does not tell them apart. |
-| `top:de,en:50` | The top 50 in German or English. |
+| `top:de,en:30` | The top 30 in German or English. |
 | `game:Just Chatting:25` | The top 25 in a category. |
-| `search:cooking:5` | The first 5 results of the channel search. |
+| `search:cooking:5` | The first 5 channels with a name like that. |
 | `gronkh(family)` | Puts the channel into the Dispatcharr channel profile `family`. |
 | `top:de:25(Livestreams, TV)` | Puts all channels of the rule into both profiles. |
 
-Without a number a rule finds 10 channels. The highest number is 100, for
-`search:` 50.
+Without a number a rule finds 10 channels. The highest number is 30 for `top:`,
+50 for `search:` and 100 for `game:`. A higher one counts as the highest, and
+"Sync now" says so.
 
 Separate entries with commas, semicolons or line breaks; names can also be
 separated by spaces. Everything after `#` is a comment. If the name of a category
