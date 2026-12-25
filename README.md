@@ -4,7 +4,7 @@ Watch Twitch channels in your TV guide. Twitcharr is a plugin for [Dispatcharr](
 
 [Latest release](https://github.com/eliasbruno124-dev/Twitcharr/releases/latest) · [Download ZIP](https://github.com/eliasbruno124-dev/Twitcharr/releases/latest/download/twitcharr.zip) · [User guide](docs/usage.md) · [Report an issue](https://github.com/eliasbruno124-dev/Twitcharr/issues)
 
-**Current release:** 1.5.0 · Tested with Dispatcharr 0.35.1 · [MIT license](LICENSE)
+**Version:** 1.5.1 · Tested with Dispatcharr 0.35.1 · [MIT license](LICENSE)
 
 ## Inside Twitcharr
 
@@ -16,7 +16,7 @@ Control stream quality, whether offline channels stay in the lineup, and how upc
 
 ![Twitcharr quality and programme settings](docs/screenshots/quality-settings-v1.5.0.png)
 
-<sub>Real Twitcharr 1.5.0 default settings from an isolated installation, rendered in the Dispatcharr 0.35.1 frontend. No channels configured and no live playback or recording tested in these screenshots.</sub>
+<sub>Real Twitcharr 1.5.0 default settings (the channel-removal warning was clarified in 1.5.1) from an isolated installation, rendered in the Dispatcharr 0.35.1 frontend. No channels configured and no live playback or recording tested in these screenshots.</sub>
 
 ## Install
 
@@ -25,6 +25,12 @@ Control stream quality, whether offline channels stay in the lineup, and how upc
 3. Open its settings, enter your channels and click **Sync now**.
 
 If it is not in your plugin catalog yet, download `twitcharr.zip` from the release page and upload it under **My Plugins → Install Plugin**. Do not unpack it first.
+
+## Update and backup
+
+Before updating, back up your Dispatcharr configuration, plugin data and recordings. Use the plugin page's update action when available, or its supported ZIP upload. Keep the existing settings. If the installed version is not offered for update, do not delete the plugin or overwrite files manually; check the supported update path first.
+
+**Do not use Clean up managed channels to update.** Removing a named channel or running cleanup can delete the Dispatcharr recordings and recording rules of affected channels. Read the [update and cleanup guide](docs/usage.md#update-and-cleanup) before making these changes.
 
 ## What you get
 

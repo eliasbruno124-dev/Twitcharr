@@ -7,9 +7,9 @@
 - Creates channels from Twitch names, addresses or rules such as "the 25 biggest
   German streams", and keeps their number, name and logo in order.
 - Notices within about 30 seconds that somebody goes live and updates the guide
-  at once. Planned streams from the Twitch schedule are in the guide 7 days ahead.
-- Plays the picture as Twitch sends it, without re-encoding, 2 to 4 seconds after
-  you switch to the channel.
+  after a check. When available, planned streams from the Twitch schedule appear up to 7 days ahead.
+- Plays streams through Dispatcharr. Start-up time and quality depend on the stream,
+  server and connection; see the measured example below.
 - Shows a countdown card when the live picture is unavailable during an ad break.
   This is not a guarantee of uninterrupted or universally ad-free playback.
 - Measures the internet connection before each start and picks the best quality
@@ -43,10 +43,12 @@ Twitcharr needs `ffmpeg` with `libx264` and the DejaVu fonts in the Dispatcharr
 container; Dispatcharr's own images have both. Version 1.5.0 was tested with
 Dispatcharr 0.35.0 and 0.35.1.
 
-To remove Twitcharr, delete the plugin while it is switched on. It then cleans
-up by itself, as with [Uninstall](#actions). Dispatcharr does not tell a plugin
-that is switched off that it is being deleted, and its buttons do not work then.
-So switch Twitcharr on again first, then delete it.
+## Update and cleanup
+
+- Before an update, back up Dispatcharr's configuration/database, plugin data and recordings. Keep the previous ZIP and a verified recovery path. Wait until streams, recordings and background plugin jobs are idle.
+- Use the plugin's supported update action, or the supported ZIP upload under My Plugins if offered. Do not remove the plugin or overwrite its files to force an update. A locally installed build may have the same displayed version as a published one; verify the release and actual installed build rather than relying on the version label alone. If the host refuses the update, stop and check its supported update path. Check that the plugin loads and the existing lineup and settings remain afterwards.
+- **Clean up managed channels is destructive, not an update or a normal pause.** It removes Twitcharr-managed objects, including Dispatcharr recording rules and recordings for affected channels. It keeps the plugin and its settings, and pauses automatic updates until Sync now. Back up or export recordings first.
+- If you want to delete the plugin, perform cleanup first while the plugin is enabled. Wait for successful cleanup before deleting it. A busy result means cleanup did not start: the settings and lineup remain and no pause state was changed. Retry only after the current task ends. If Dispatcharr removes the disabled plugin, its cleanup hook cannot be relied on.
 
 ## Quick setup
 
@@ -60,8 +62,9 @@ top:de:25
 game:Just Chatting:10
 ```
 
-That is all Dispatcharr needs. From then on Twitcharr keeps channels and guide
-current by itself. Optional daily downloads are off by default; see
+If no channels are configured, Sync now reports an incomplete setup rather than a successful lineup. The existing channels are not removed. Invalid or unavailable entries are reported; correct the entries before retrying. Review the [cleanup warning](#update-and-cleanup) before removing a previously configured channel.
+
+From then on Twitcharr keeps channels and guide current by itself. Optional daily downloads are off by default; see
 [Updates from GitHub](#updates-from-github).
 
 ### Emby and Jellyfin
@@ -76,7 +79,7 @@ http://dispatcharr:9191/output/m3u?tvg_id_source=tvg_id&output_format=mpegts&out
 "Sync now" shows the path with the right `<output_profile_id>` as "Output". This
 output profile copies the picture, turns the sound into stereo AAC and always
 sends MPEG-TS, which is what both servers handle best. It gets a new id when it is
-created anew, for example after "Uninstall".
+created anew, for example after successful cleanup.
 
 With the URL and API key of your media server in the settings, Twitcharr also
 tells it when to read the guide. In Emby, give the tuner the tag `Twitch`, then
@@ -163,12 +166,11 @@ that starts with `client-id` or `client-secret`.
 | Test proxies | Opens a live stream through each HTTP proxy, your own and the public ones, and names the country Twitch sees. Also tests the ttv.lol servers. |
 | Refresh Emby / Jellyfin | Has the media server read the guide now and uploads the channel logos. |
 | Update ttv.lol | Installs the newest stable streamlink-ttvlol release, once its SHA-256 digest matches and the installed Streamlink can load it. |
-| Uninstall | Deletes everything Twitcharr created in Dispatcharr: channels, streams, profiles, guide source and logos. Recordings Twitcharr started in the media server end, their files stay. Dispatcharr's own recordings and recording rules of these channels are deleted with them. Your own channels and the streams they play, the channel group and the data folder stay. Nothing comes back until you press "Sync now". |
+| Clean up managed channels | Deletes everything Twitcharr created in Dispatcharr: channels, streams, profiles, guide source and logos. Recordings Twitcharr started in the media server end, their files stay. Dispatcharr's own recordings and recording rules of these channels are deleted with them. Your own channels and the streams they play, the channel group and the data folder stay. Nothing comes back until you press "Sync now". |
 
 ## Playback
 
-Dispatcharr starts one player per channel, the StreamProfile "Twitcharr
-(ad-free, low-latency)". It opens the stream like a website does for a visitor
+Dispatcharr starts one player per channel, the managed Twitcharr StreamProfile. It opens the stream like a website does for a visitor
 without an account, loads the segments and hands them on as MPEG-TS. If that
 stops working because Twitch has changed something, the player tries the same
 through Streamlink. With the public proxies on, it uses the ttv.lol plugin for
@@ -176,7 +178,7 @@ that, once "Sync now", "Update ttv.lol" or the daily updates have loaded it.
 
 ### Start
 
-A stream starts about 20 seconds behind live. The first 12 of them are there at
+In the previous measured setup, a stream started about 20 seconds behind live; this varies by provider and connection. The first 12 of them are there at
 once, which fills the buffer of the media server, and they are the reserve for a
 line that falters and for ads.
 
@@ -387,7 +389,7 @@ URL and API key and a recording folder in the media server. Tested with Jellyfin
 - If you cancel a recording in the media server, it is not started again until the
   next stream. If you started one yourself, Twitcharr takes it over and ends it
   when the streamer goes offline.
-- "Uninstall", switching the plugin off and emptying the field end the recordings.
+- "Clean up managed channels", switching the plugin off and emptying the field end the recordings.
   The files stay.
 
 ## Files
@@ -416,8 +418,8 @@ when the container is replaced. It is copied once; the old folder can be deleted
 | Problem | What to do |
 |---|---|
 | No channels appear | Press "Sync now" and read the message. It names every entry that could not be used. |
-| Channels do not come back after "Uninstall" | Press "Sync now". Until then automatic updates are paused. |
-| Every start takes 4 seconds and more | In Dispatcharr's proxy settings, set "New Client Buffer (seconds)" to 6, its default, or "Stream Ready Buffer Wait (seconds)" to 1. |
+| Channels do not come back after cleanup | Press "Sync now". Until then automatic updates are paused. |
+| Start-up is consistently slower than expected | In Dispatcharr's proxy settings, set "New Client Buffer (seconds)" to 6, its default, or "Stream Ready Buffer Wait (seconds)" to 1. |
 | The ad break card appears often | Twitch controls ad breaks. The card does not guarantee that all live content remains available. |
 | The picture is small or soft | The line was slow when the stream started, or something else is using it. The full quality comes back when there is room. The log says which quality is playing and why. |
 | Emby or Jellyfin shows an old guide | Enter URL and API key, then press "Refresh Emby / Jellyfin". |

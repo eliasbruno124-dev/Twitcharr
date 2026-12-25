@@ -1,6 +1,6 @@
 {
   "name": "Twitcharr",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "A polished Twitch Live TV lineup for Dispatcharr. Add channels or discovery rules, then sync channels, streams and XMLTV guide data using anonymous Twitch metadata only. No OAuth, Client ID, Client Secret or Twitch sign-in required.",
   "author": "eliasbruno124",
   "maintainers": ["eliasbruno124-dev"],
@@ -15,7 +15,7 @@
       "type": "text",
       "default": "",
       "placeholder": "gronkh, papaplatte(family), knossi\ntop:de:25\ngame:Just Chatting:10\nsearch:knossi",
-      "description": "Enter Twitch names or channel addresses, separated by commas, spaces or line breaks; # starts a comment. Discovery rules are supported: top, top:<lang>:<n>, game:<category>:<n>, search:<text>:<n>; put a name that contains a comma in quotes. Append (profile1, profile2) to any entry to add its channels to specific Dispatcharr channel profiles. Removing a name removes its channel, together with Dispatcharr's own recordings of it. Removing a rule removes its channels, except those with recordings or recording rules in Dispatcharr."
+      "description": "CAUTION: removing a named channel also removes its Dispatcharr recordings and recording rules. Back up before removing channels. Enter Twitch names or channel addresses, separated by commas, spaces or line breaks; # starts a comment. Discovery rules are supported: top, top:<lang>:<n>, game:<category>:<n>, search:<text>:<n>; put a name that contains a comma in quotes. Append (profile1, profile2) to any entry to add its channels to specific Dispatcharr channel profiles. Removing a rule removes its channels, except those with recordings or recording rules in Dispatcharr."
     },
     {
       "id": "channel_profiles",
@@ -247,15 +247,15 @@
     },
     {
       "id": "uninstall",
-      "label": "Uninstall",
-      "description": "Removes the managed StreamProfile, OutputProfile, EPG source, channels, streams and unused Twitcharr logos, then refreshes Emby/Jellyfin once if configured. A stream that one of your own channels plays stays. Automatic updates stay paused until the next sync.",
-      "button_label": "Uninstall",
+      "label": "Clean up managed channels",
+      "description": "Danger: removes managed channels, guide and profiles, including Dispatcharr recordings and rules of those channels. Does not remove the plugin or its settings. Back up first. Automatic updates pause until Sync now. Never use cleanup to update the plugin.",
+      "button_label": "Clean up managed channels",
       "button_variant": "outline",
       "button_color": "red",
       "confirm": {
         "required": true,
-        "title": "Remove all managed objects?",
-        "message": "Deletes the Twitch StreamProfile, OutputProfile, EPG source and every channel and stream created by Twitcharr, except streams that your own channels play, and ends its running recordings. Dispatcharr's own recordings and recording rules of these channels are deleted with them. The plugin and its settings stay in place, automatic updates are paused until you press Sync now. Emby/Jellyfin Refresh Guide is triggered afterwards if configured."
+        "title": "Delete managed channels and recordings?",
+        "message": "Back up before continuing. This is not a plugin update. Deletes the Twitch StreamProfile, OutputProfile, EPG source and every channel and stream created by Twitcharr, except streams that your own channels play, and ends its running recordings. Dispatcharr's own recordings and recording rules of these channels are deleted with them. The plugin and its settings stay in place, automatic updates are paused until you press Sync now. Emby/Jellyfin Refresh Guide is triggered afterwards if configured."
       }
     }
   ]

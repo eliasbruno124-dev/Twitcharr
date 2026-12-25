@@ -1,6 +1,6 @@
 [project]
 name = "twitcharr"
-version = "1.5.0"
+version = "1.5.1"
 description = "Twitch EPG and stream integration plugin for Dispatcharr"
 requires-python = ">=3.11"
 dependencies = [

@@ -1240,7 +1240,7 @@ def _why_nothing_to_sync(settings: dict, check: _Check | None) -> list[str]:
     An empty field or a typo must not delete the channels that exist.
     """
     if check is None or not _settings_have_twitch_inputs(settings):
-        return ["No Twitch channels configured. Existing Twitcharr channels stay until you run Uninstall."]
+        return ["No Twitch channels configured. Existing Twitcharr channels stay until you explicitly clean up managed channels."]
     if check.lineup.users:
         return []
     notes = list(_check_notes(check).values())
@@ -1282,7 +1282,7 @@ def _with_notes(result: dict, notes: list[str]) -> dict:
 def _stop_after_uninstall(settings: dict) -> None:
     """GitHub or Twitch may have taken so long that Uninstall was pressed meanwhile."""
     if not _automatic_work_allowed(settings):
-        raise _Busy("Uninstall was pressed or the plugin was switched off meanwhile, so nothing was synced.")
+        raise _Busy("Cleanup was requested or the plugin was switched off meanwhile, so nothing was synced.")
 
 
 def _run_sync_channels(settings: dict, progress: Callable[[int, str], None] = _no_progress) -> dict:
@@ -1381,8 +1381,8 @@ def _run_setup(
         profile = _update_stream_profile(settings)
         output_profile = streamlink_setup.get_or_create_media_server_output_profile()
         result = {
-            "status": "ok",
-            "message": "Twitcharr is ready. Add Twitch channels or a discovery rule, then press Sync now again.",
+            "status": "partial",
+            "message": "No channels configured. The existing channel lineup was not changed. Add Twitch channels or a discovery rule, then press Sync now again.",
             "stream_profile_id": profile.id,
             **streamlink_setup.media_server_integration_info(output_profile.id),
         }
@@ -1915,31 +1915,41 @@ def _run_uninstall(settings: dict, *, deleted: bool = False) -> dict:
     """
     from . import lineup, streamlink_setup
 
-    _stop_scheduler()
     data_dir = _data_dir(settings)
-    # Every other Dispatcharr process has its own scheduler. Tell all of them
-    # to stay away until the next sync, then let a running check finish.
-    # All waits together have to stay below the 55 s Dispatcharr gives an action.
-    _set_paused(settings, True)
-    locks = [_wait_for_job_lock(settings, "epg_refresh", 25)]
+    # Acquire every lock before pausing or deleting anything. In particular,
+    # a manual sync must not resume work halfway through a cleanup. If a lock
+    # is busy, preserve the existing paused/running state and allow a retry.
+    # The combined wait budget leaves room for the host's action timeout.
+    locks = []
     try:
-        _set_paused(settings, True)  # a sync action that finished meanwhile may have lifted it
-        locks += [_wait_for_job_lock(settings, name, 5) for name in ("media_server", "upkeep")]
+        for job, seconds in (("action", 3), ("epg_refresh", 20), ("media_server", 5), ("upkeep", 5)):
+            lock = _wait_for_job_lock(settings, job, seconds)
+            if not lock:
+                return {
+                    "status": "partial",
+                    "message": "Cleanup not started: Twitcharr is busy. No channels, recordings or settings were removed. Wait until the current task ends, then retry cleanup.",
+                    "cleanup_started": False,
+                    "busy_job": job,
+                }
+            locks.append(lock)
+        _set_paused(settings, True)
+        _stop_scheduler()
         still_recording = _release_recordings(settings)
         uninstall_result = streamlink_setup.uninstall_managed_objects(
             data_dir, lineup.channel_ids(_lineup_memory(settings, []))
         )
         lineup.forget(data_dir)
+        refresh = _trigger_media_server(
+            settings, ensure_tuner=False, warm_images=False, wait_seconds=0 if deleted else 10
+        )
     finally:
-        for lock in locks:
+        for lock in reversed(locks):
             _release_job_lock(lock)
-    refresh = _trigger_media_server(
-        settings, ensure_tuner=False, warm_images=False, wait_seconds=0 if deleted else 10
-    )
     return {
         "status": "partial" if still_recording or refresh.get("status") == "error" else "ok",
+        "cleanup_started": True,
         "message": (
-            f"Uninstall complete: {uninstall_result['channels_deleted']} channels, their guide and all other "
+            f"Cleanup complete: {uninstall_result['channels_deleted']} channels, their guide and all other "
             "managed objects were removed. Automatic updates are paused until the next sync."
             + (f" Emby/Jellyfin: {refresh.get('message')}." if refresh.get("status") == "error" else "")
             + (f" End these recordings there yourself: {', '.join(still_recording)}." if still_recording else "")
@@ -2434,6 +2444,8 @@ def _live_check(settings: dict) -> _Check | None:
     if not lock:
         return None
     try:
+        if not _automatic_work_allowed(settings):
+            return None
         # Every Celery worker process runs its own scheduler loop; the
         # shared state keeps Twitch at one check per tick overall.
         now = time.time()
@@ -2510,15 +2522,15 @@ RECORDING_GUIDE_WAIT_SECONDS = 20
 
 def _serve_media_server(settings: dict, check: _Check) -> None:
     """Bring Emby/Jellyfin in line with Dispatcharr: guide, recordings, channel logos."""
-    if not _media_server_configured(settings):
-        if _load_schedule_state(settings).get("recordings"):
-            _release_recordings(settings)
-        return
     lock = _job_lock(settings, "media_server")
     if not lock:
         return  # the previous pass is still waiting for the server
     try:
         if not _automatic_work_allowed(settings):
+            return
+        if not _media_server_configured(settings):
+            if _load_schedule_state(settings).get("recordings"):
+                _release_recordings(settings)
             return
         progress = _follow_guide_refresh(settings)
         state = _load_schedule_state(settings)
@@ -2554,6 +2566,8 @@ def _upkeep(settings: dict, check: _Check) -> None:
     if not lock:
         return
     try:
+        if not _automatic_work_allowed(settings):
+            return
         for name, job in (
             ("download of the lists", _scheduled_lists),
             ("ttv.lol update", _scheduled_ttvlol_update),
@@ -2811,7 +2825,7 @@ def _exclusive_action(settings: dict, name: str, seconds: float, message: str) -
 
 class Plugin:
     name = "Twitcharr"
-    version = str(_MANIFEST.get("version") or "1.5.0")
+    version = str(_MANIFEST.get("version") or "1.5.1")
     description = (
         "Twitch Live TV for Dispatcharr with anonymous metadata, Streamlink "
         "playback, XMLTV guide data and channel sync. No Twitch sign-in required."
@@ -2847,6 +2861,7 @@ class Plugin:
         try:
             validation = _validate_settings(settings)
             if validation["errors"] and action != "uninstall":
+                progress(100, "Action not completed: invalid settings")
                 return {
                     "status": "error",
                     "message": "Plugin settings are invalid: " + " ".join(validation["errors"]),
@@ -2877,11 +2892,19 @@ class Plugin:
             if validation["warnings"] and action != "uninstall":
                 result["validation"] = validation
                 _with_notes(result, validation["warnings"])
-            progress(100, "Finished")  # Dispatcharr keeps showing the last text
+            # Dispatcharr keeps the final progress text; it must match the outcome.
+            progress(100, {
+                "ok": "Completed",
+                "partial": "Not fully completed: see result",
+                "error": "Action failed: see result",
+                "skipped": "Skipped: see result",
+            }.get(result.get("status"), "See action result"))
             return result
         except _Busy as busy:
+            progress(100, "Not completed: another task is running")
             return {"status": "partial", "message": str(busy)}
         except Exception as e:
+            progress(100, "Action failed: see result")
             plugin_logger.exception("Action %s failed", action)
             return {"status": "error", "message": str(e)}
 
