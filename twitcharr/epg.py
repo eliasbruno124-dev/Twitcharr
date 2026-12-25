@@ -480,7 +480,7 @@ def build_entries(
 
             # Programme artwork: stable category box art by default, in its
             # native portrait ratio (~272x380) - forcing it into 640x360 would
-            # stretch it, and portrait tiles (Emby "Läuft gerade") would
+            # stretch it, and portrait tiles (Emby's "On Now") would
             # distort it a second time. The optional live preview frame shows
             # what the stream looks like right now.
             if use_live_thumbnails:

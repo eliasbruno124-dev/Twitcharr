@@ -275,9 +275,12 @@ A stream that begins with an ad is treated the same way, only that two more
 sessions are opened at once. When the channel has never been played before, the
 format of its picture is not known yet. The card then comes after 5 to 7 seconds,
 in the format most channels have. If less than 10 seconds of the ad are left, the
-player waits up to 20 seconds for the stream instead. If this channel names
-another aspect ratio or colour range (13 of 64 did), the format changes once when
-its stream begins, which can end the playback in Emby and Jellyfin.
+player waits up to 20 seconds for the stream instead. Some channels say nothing
+about their aspect ratio or colours. The player writes the usual values into their
+stream, without encoding it again, so nothing changes after the card. Only when a
+channel names other values, the format changes once when its stream begins, which
+can end the playback in Emby and Jellyfin. The same goes for a channel that has
+changed its format since the last time, if the CPU is too slow to scale it.
 
 "Ad blocker" off means: no recording, no other sessions, no proxy, only the card.
 The ads themselves are never handed on. Their picture has another format than the
@@ -359,9 +362,22 @@ The same happens when the line gets slow in between:
 - Three of the last five segments took more than 70 % of their playing time to
   load, or one is about to come too late: the next quality that fits is loaded and
   scaled up.
-- The better quality would have loaded in half the time for a minute, or in a
-  quarter of the time for 15 seconds: back up. If that fails within 10 minutes,
-  the next try waits twice as long, up to 16 minutes.
+- To get back, the player loads a segment that has a few seconds left a second
+  time, in the full quality. If that arrives in time, it replaces the small one and
+  the stream goes on in full quality. After a single slow download it does so at
+  once, after several slow ones it waits 15 seconds.
+- Each try in vain doubles the time until the next one, up to a minute. When the
+  small segments suddenly load twice as fast as during those tries, it does not
+  wait. If the full quality does not last 10 minutes, the 15 seconds double too, up
+  to 4 minutes.
+- A try that comes too late still shows what the line carries. If that is enough for
+  a quality in between, this one is tried right after it. The stream only goes up to
+  a quality in which a segment has arrived in time.
+- If a quality does not load, the player asks for the same segment in another one.
+  When that arrives and the first one still fails, the stream goes on in the other
+  quality: at once if a second session could not load it either, otherwise after
+  4 seconds. If a single segment is missing, just that one comes from another
+  quality. The full quality is tried again and again all the while.
 - Several Twitch streams share the line. The one with the highest bitrate gives
   way first, the one with the lowest goes up first.
 - If the CPU is too slow for scaling, half the frame rate is used until there is
@@ -518,7 +534,7 @@ Dispatcharr's `/data` volume.
 | `schedule_cache.json` | The planned streams of each channel. |
 | `.scheduler_state.json` | When what was done last, and with what result. |
 | `auto_quality.json` | The last bandwidth measurements. |
-| `player/` | Per channel: the last session and picture format, for a faster start. |
+| `player/` | Per channel: the last session and picture format, for a faster start. Also how fast this machine scales a picture. |
 | `running/` | One small file per running stream. |
 | `streamlink_plugins/`, `ttvlol-proxies.txt` | The ttv.lol plugin and its server list. |
 | `player-types.json` | The list of player types from this repository, see [Ads](#ads). |

@@ -21,7 +21,7 @@ from . import bandwidth, play_hls, play_ts
 from .play_hls import Playlist, Segment, Variant
 from .play_http import Http, Progress
 from .play_sources import Archive, Session, Temporary, Twitch
-from .play_state import Job, Known, Source
+from .play_state import SENT, Job, Known, Source
 from .play_ts import Picture, TsInfo, TsWriter
 from .play_video import Encoder, Target
 
@@ -178,6 +178,9 @@ class World:
         done = self.encoder.scale(data, info, target, mbps=mbps, half_rate=half, limit=job.limit)
         self.notes.speed(self.encoder.speed)
         return self._made(job, done)
+
+    def _describe(self, job: Job, data: bytes, info: TsInfo, target: Target) -> tuple[bytes, TsInfo]:
+        return self._made(job, self.encoder.describe(data, info, target, limit=job.limit))
 
     def _still(self, job: Job, data: bytes, info: TsInfo, target: Target) -> bytes | None:
         return self.encoder.still(data, info, target, limit=job.limit)
@@ -337,8 +340,9 @@ class Notes:
         now = time.time()
         known = Known()
         try:
-            pictures = {name: _picture(value) for name, value in stored["pictures"].items()}
             age = now - float(stored["saved"])
+            pictures = {name: _picture(value) for name, value in stored["pictures"].items()
+                        if name != SENT or 0 <= age < SESSION_SECONDS}
             session = None
             if 0 <= age < SESSION_SECONDS:
                 variants = [Variant(**value) for value in stored["variants"]]

@@ -1,11 +1,16 @@
 """The quality that is loaded, and the picture format that goes out.
 
 The format never changes during a stream. It is that of the best quality the line usually carries; when a smaller one
-has to stand in, its pictures are scaled up to it on the CPU. The one exception: a channel that never played before and
-begins with a long ad. Its card has the usual format, and the first content may differ from that.
+has to stand in, its pictures are scaled up to it on the CPU. What only says less about its pictures than the stream does
+is copied, and what is missing is written into it.
+
+The one exception is a stream that begins with the card, and whose first content contradicts what the card says about its
+pictures: on a channel that never played before, or that has changed when this machine is too slow to scale. The sound of
+a card is a guess as well.
 """
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import replace
 from fractions import Fraction
 from typing import TYPE_CHECKING
@@ -14,7 +19,7 @@ from . import play_quality
 from .play_hls import Variant
 from .play_live import WATCH_SECONDS
 from .play_quality import Adapter, Load, Step
-from .play_state import JOIN, Job, Piece, reason
+from .play_state import JOIN, SENT, Feed, Job, Piece, reason
 from .play_ts import Picture, TsInfo
 from .play_video import Target
 
@@ -24,13 +29,23 @@ if TYPE_CHECKING:
 MEASURE_LIMIT = 2.5
 HEAD_LIMIT = 4.0
 HEAD_TRIES = 2
+LOOK_LIMIT = 2.5
+LOOK_TRIES = 3
 SHARE_SECONDS = 5.0
+# Copying a segment takes 0.1 to 0.5 s, after this long it has failed. After so many failures in a row the others are scaled
+# at once, and after a while one is copied again: the machine may only have been busy.
+DESCRIBE_LIMIT = 2.0
+DESCRIBE_TRIES = 3
+DESCRIBE_AGAIN_SECONDS = 60.0
 # A download without a first byte for this long is started again.
 HUNG_SECONDS = 2.5
-# A quality that does not load is left alone for this long.
-BAD_SECONDS = 300.0
-# When playlists fail that loaded so recently, the line or Twitch is the reason and not this quality.
-WORKED_SECONDS = 10.0
+# How a download goes on is clear so long after its first second.
+SURE_SECONDS = 2.0
+# The playlist of another quality is there within this time.
+CHANGE_SECONDS = 5.0
+# A smaller quality that does not load is left out for this long, the next time for twice as long and so on.
+BAD_SECONDS = 60.0
+LONGEST_BAD_SECONDS = 240.0
 # At the start a segment has to be there after this time.
 START_SECONDS = 4.0
 # Without any way to keep the format the stream starts again after this long without content.
@@ -63,17 +78,21 @@ class Quality:
         self.adapter: Adapter | None = None
         self.target: Target | None = None
         self.guessed = False  # `target` is only what is usual: the first content sets the true one
+        self.of_card: Picture | None = None  # before any content the card had this one
         self.codec = ""
         self.pictures = dict(options.known.pictures)
+        self.before = self.pictures.pop(SENT, None)  # what the stream before this one has sent, if that ended just now
+        self.undescribed = 0  # so many segments in a row could not be copied
+        self.describe_at = 0.0  # when to try it again after too many of them
         self.mbps = options.known.mbps
         self.carried = 0.0  # what the line carried when the CPU was too slow for scaling
         self.measuring = False
         self.heading = False
         self.heads = 0  # how often the beginning of a segment was loaded
-        self.look_at = 0.0  # when to read the playlist of the best quality again, if a smaller one plays
-        self.errors = 0
-        self.worked = -1e9  # when a playlist of the playing quality arrived last
-        self.bad: dict[str, float] = {}  # quality -> not again before
+        self.looks = 0  # how often the playlist of the best quality was read in vain, while a smaller one plays
+        self.look_at = 0.0  # when to read it again
+        self.bad: dict[str, tuple[float, float]] = {}  # quality -> not again before, and how long that was
+        self.keep = engine.usual_hold / 2  # of the time until a segment goes out so much has to be left when it is loaded
         self.sharing = False
         self.share_at = engine.now
         self.others: list[dict] = []
@@ -100,6 +119,13 @@ class Quality:
         """The quality that sets the format."""
         return self.adapter.ladder[0] if self.adapter else None
 
+    @property
+    def changing(self) -> bool:
+        """The quality has just changed, and the viewers have enough in hand to wait for its playlist."""
+        engine = self.engine
+        return (engine.played and self.adapter is not None and self.adapter.changed > self.adapter.started
+                and engine.now < min(self.adapter.changed + CHANGE_SECONDS, engine.reserve.dry - JOIN))
+
     def wanted(self) -> Variant | None:
         """The quality to load. Before it is chosen: the best one allowed, so its playlist is there already."""
         if self.adapter:
@@ -112,6 +138,7 @@ class Quality:
             self._choose()
         if self.adapter is None:
             return
+        self.adapter.bad = {name for name, (until, _) in self.bad.items() if self.engine.now < until}
         if not self.fixed:
             self._find_format()
         self._watch_downloads()
@@ -134,6 +161,7 @@ class Quality:
         if playing not in ladder or options.known.mbps or not self.cpu.usable(self.engine.now):
             ladder = play_quality.ladder(variants, playing)
         self.adapter = Adapter(ladder, playing, self.engine.now, options.pid)
+        self.engine.sessions.vain = {}
         self.engine.again()  # its playlist is needed now
 
     # --- the format --------------------------------------------------------------------------------
@@ -155,20 +183,42 @@ class Quality:
         known = feed.known.get(top.name)
         if known:
             self.heading, self.heads = True, self.heads + 1
-            engine.start("head", known[max(known)], limit=HEAD_LIMIT, done=self._head_loaded)
-        elif not feed.polls:
-            if engine.now < self.look_at:
-                engine.later(self.look_at)
-                return
-            self.look_at = engine.now + 1.0
-            engine.sessions.read_playlist(feed, top)
+            engine.start("head", known[max(known)], limit=HEAD_LIMIT, done=lambda job: self._head_loaded(top, job))
+        elif engine.now < self.look_at:
+            engine.later(self.look_at)
+        else:
+            self.heading, self.look_at = True, engine.now + 1.0
+            engine.start("playlist", feed.session, play_quality.match(feed.session.variants, top), feed.via, limit=LOOK_LIMIT,
+                         done=lambda job: self._head_listed(feed, top, job))
 
-    def _head_loaded(self, job: Job) -> None:
+    def _head_listed(self, feed: Feed, top: Variant, job: Job) -> None:
+        self.heading = False
+        if job.error is None:
+            feed.learn(top.name, job.result, self.engine.live.dated)
+            return
+        self.looks += 1
+        if self.looks >= LOOK_TRIES:
+            self._settle_for_less(top)
+
+    def _head_loaded(self, top: Variant, job: Job) -> None:
         self.heading = False
         if job.error is None and job.result.picture is not None:
-            self.pictures[self.top.name] = job.result.picture
-        elif not self.fixed:
-            self.adapter.ladder = self.adapter.ladder[self.adapter.ladder.index(self.adapter.playing):]
+            self.pictures[top.name] = job.result.picture
+        else:
+            self._settle_for_less(top)
+
+    def _settle_for_less(self, top: Variant) -> None:
+        """The picture of the best quality cannot be found out: the stream gets the format of the one that plays. Once cards
+        have gone out in the usual format, that stays if this machine can scale what plays up to it."""
+        if self.top is not top or self.fixed:
+            return
+        if self.engine.card.shown and self.cpu.usable(self.engine.now):
+            self.heads = HEAD_TRIES  # nobody looks for it any more
+            return
+        self.adapter.ladder = self.adapter.ladder[self.adapter.ladder.index(self.adapter.playing):]
+        if self.guessed:
+            self.target, self.guessed = None, False
+            self.engine.card.forget()
 
     def format_from(self, piece: Piece) -> bool:
         """Fix the format with the first piece. False = the picture of the best quality is not known yet."""
@@ -176,11 +226,13 @@ class Quality:
         picture = piece.info.picture
         if piece.variant.name != top.name:
             picture = self.pictures.get(top.name)
-            if picture is None:
-                return self.guessed  # until a piece of the best quality shows the true one
         elif picture is not None:
             self.pictures[top.name] = picture
-        self._set_format(picture, top, piece.info)
+        if picture is None and (self.guessed or piece.variant.name != top.name):
+            return self.guessed  # until a piece of the best quality shows the true one
+        if self.guessed and (self.engine.played or self.engine.card.shown and picture.says_less(self.target.picture)):
+            picture = self.target.picture  # that has gone out already, and what comes can be made to fit
+        self._set_format(self._as_before(picture), top, piece.info)
         self.guessed = False
         return True
 
@@ -195,13 +247,30 @@ class Quality:
                 engine.later(engine.pause.began + wait)
                 return False
             self.guessed = picture is None
-            self._set_format(picture or usual_picture(self.top, main.session.variants), self.top, None)
+            picture = self._as_before(picture) or usual_picture(self.top, main.session.variants)
+            self._set_format(picture, self.top, None)
         return self.target is not None
 
+    def _as_before(self, picture: Picture | None) -> Picture | None:
+        """Whoever watched the stream before this one gets this one right after it."""
+        return self.before if picture and self.before and picture.says_less(self.before) else picture
+
+    @property
+    def formats(self) -> dict[str, Picture]:
+        """What the next stream of this channel should know."""
+        if self.target is None or self.target.picture is None or self.guessed and not self.engine.played:
+            return self.pictures
+        return {**self.pictures, SENT: self.target.picture}
+
     def _set_format(self, picture, variant: Variant, info: TsInfo | None) -> None:
+        if self.target is not None and picture != self.target.picture:
+            self.engine.card.forget()
+            for piece in self._in_order():  # what was converted to the old format does not fit any more either
+                piece.state = "loaded" if piece.state == "ready" else piece.state
+            self.engine.again()
         fps = Fraction(round(variant.fps * 1000), 1000)
         if info is None:
-            self.target, self.codec = Target(picture, fps, 48000, 2), "h264"
+            self.target, self.codec, self.of_card = Target(picture, fps, 48000, 2), "h264", picture
             return
         if variant.width == (info.picture.width if info.picture else 0) and info.fps:
             fps = info.fps
@@ -220,6 +289,14 @@ class Quality:
             return True
         return info.picture == self.target.picture and info.video_codec == self.codec
 
+    def _describable(self, piece: Piece) -> bool:
+        """It only says less about its pictures than the stream does. To write the rest into it takes next to no time."""
+        if not piece.info.video_codec == self.codec == "h264" or not piece.info.picture.says_less(self.target.picture):
+            return False
+        if not self.cpu.usable(self.engine.now):
+            return piece.uncopied < 2  # nothing else makes it fit
+        return not piece.uncopied and (self.undescribed < DESCRIBE_TRIES or self.engine.now >= self.describe_at)
+
     def convert(self) -> None:
         """Loaded pieces become ready, usually at once. One with another picture is converted first."""
         engine = self.engine
@@ -233,11 +310,22 @@ class Quality:
             self._complete(piece.info)
             if self.fits(piece.info):
                 piece.state = "ready"
+            elif self._describable(piece):
+                if not busy:
+                    busy = True
+                    self._describe(piece)
             elif not self.cpu.usable(engine.now) and not self.cpu.was_usable(piece.job.started):
+                if (not engine.played and self.target.picture in (self.of_card, self.before)
+                        and piece.variant.name == (self.top or piece.variant).name):
+                    self._set_format(piece.info.picture, piece.variant, piece.info)  # better than nothing at all
+                    piece.state = "ready"
+                    continue
                 piece.state = "failed"
                 if engine.now - engine.last_content > STUCK_SECONDS and engine.played:
+                    self.target = None  # the next stream has the format of what comes
                     engine.restart("the picture has another format and this machine is too slow to convert it",
                                    mbps=self.adapter.rate() or self.carried or None)
+                    return
             elif self.cpu.broken:  # load it again, in the quality that plays now
                 (engine.live if piece.num is not None else engine.recording).drop(piece)
                 engine.again()
@@ -257,6 +345,26 @@ class Quality:
         return [*(live.pieces[number] for number in numbers[:joined]), *parts,
                 *(live.pieces[number] for number in numbers[joined:])]
 
+    def _describe(self, piece: Piece) -> None:
+        piece.state = "scaling"
+        piece.job = self.engine.start("describe", piece.data, piece.info, self.target, limit=DESCRIBE_LIMIT,
+                                      done=lambda job: self._described(piece, job))
+
+    def _described(self, piece: Piece, job: Job) -> None:
+        if job.result:
+            self.undescribed = 0
+        else:
+            piece.uncopied += 1
+            self.undescribed, self.describe_at = self.undescribed + 1, self.engine.now + DESCRIBE_AGAIN_SECONDS
+            if self.undescribed == DESCRIBE_TRIES:
+                self.engine.log(f"stream: segments cannot be copied into the format that has gone out ({reason(job.error)})")
+        self._converted(piece, job)
+
+    def _converted(self, piece: Piece, job: Job) -> None:
+        if job.result:
+            piece.data, piece.info = job.result
+        piece.state = "ready" if job.result and piece.info.picture == self.target.picture else "loaded"
+
     def _scale(self, piece: Piece) -> None:
         piece.state = "scaling"
         mbps = max(self.top.mbps if self.top else 0.0, piece.variant.mbps)
@@ -264,27 +372,70 @@ class Quality:
                                       limit=max(6.0, 2.0 * piece.length), done=lambda job: self._scaled(piece, job))
 
     def _scaled(self, piece: Piece, job: Job) -> None:
-        done = job.error is None and job.result
         share = (job.finished - job.started) / max(0.1, piece.length)
-        if not done:
+        if not job.result:
             piece.tries += 1
             share = max(1.0, share) if isinstance(job.error, TimeoutError) else None
         # A line that carries the best quality can do without scaling.
         needed = self.adapter is None or self.adapter.rate() < self.top.mbps
         note = self.cpu.note(self.engine.now, share, job.started, needed)
-        if done:
-            piece.data, piece.info = job.result
-            piece.state = "ready"
-        else:
-            piece.state = "loaded" if piece.tries < 2 or self.cpu.broken else "failed"
+        self._converted(piece, job)
+        if not job.result and piece.tries >= 2 and not self.cpu.broken:
+            piece.state = "failed"
         if note:
             self.engine.log(f"stream: {note}{f' ({reason(job.error)})' if job.error else ''}")
 
     # --- follow the line -----------------------------------------------------------------------------
 
+    def plays(self, piece: Piece) -> bool:
+        """It is in the quality that plays, or in what its session has instead of it."""
+        if self.adapter is None:
+            return False
+        variants = piece.feed.session.variants if piece.feed is not None else self.engine.recording.variants
+        return play_quality.match(variants, self.adapter.playing).name == piece.variant.name
+
     def loaded(self, piece: Piece, load: Load) -> None:
-        if self.adapter and piece.variant.name == self.adapter.playing.name:
-            self.adapter.note(load)
+        adapter = self.adapter
+        if piece.extra or not self.plays(piece):
+            return
+        adapter.note(load)
+        if load.done:
+            self.bad.pop(piece.variant.name, None)
+        if not load.done or not adapter.can_up:
+            return
+        if adapter.much_faster:
+            adapter.try_at = min(adapter.try_at, self.engine.now)
+        if piece.num is None and self.engine.recording.is_newest(piece) and self.engine.now >= adapter.try_at and (
+                adapter.may_try(self.others)):
+            step = adapter.part(load)
+            if step:
+                self._change(step)
+
+    def late(self, piece: Piece) -> bool:
+        """It is not there with time to spare."""
+        engine = self.engine
+        return not engine.played or piece.num is None or (
+            engine.release_at(engine.live.guess(piece.num + 1)) - engine.now < self.keep)
+
+    def worth_trying(self) -> Variant | None:
+        """The best quality, or another one than the one that plays, if the line carries it or if it is time to find that
+        out."""
+        engine, adapter = self.engine, self.adapter
+        if adapter is None:
+            return None
+        if not adapter.can_up:
+            return None if adapter.is_slow else self.top
+        if engine.now < adapter.due:
+            engine.later(adapter.due)
+            return None
+        return adapter.trying if adapter.may_try(self.others) else None
+
+    def tried(self, variant: Variant, load: Load | None) -> None:
+        """A segment was loaded once more in this better quality. None = no session lists it there."""
+        if variant in self.adapter.higher():
+            step = self.adapter.tried(self.engine.now, variant, load, self.others, self.capacity)
+            if step:
+                self._change(step)
 
     def _adapt(self) -> None:
         engine, adapter = self.engine, self.adapter
@@ -303,9 +454,24 @@ class Quality:
                 engine.restart("the line does not carry this quality and this machine is too slow to scale a smaller "
                                "one", mbps=adapter.rate())
             return
-        step = adapter.step(engine.now, self.others, self.capacity)
-        if step and engine.now >= self.bad.get(step.variant.name, 0.0):
+        step = adapter.step(engine.now, self.others)
+        if step:
             self._change(step)
+
+    def leave(self, other: Variant, refused: Collection[str] = ()) -> None:
+        """This quality does not load, nor do the `refused` ones, and the other one does (play_detour). The best one is never
+        left out: for as long as another one plays it is tried now and then anyway (play_upgrade)."""
+        engine, adapter = self.engine, self.adapter
+        name = adapter.playing.name
+        for bad in {name, *refused} - {other.name, self.top.name}:
+            _, before = self.bad.get(bad, (0.0, 0.0))
+            seconds = min(2 * before, LONGEST_BAD_SECONDS) or BAD_SECONDS
+            self.bad[bad] = engine.now + seconds, seconds
+        engine.sessions.ask_again()
+        self._change(Step(other, f"{name} does not load", sudden=True))
+        if self.top.name == name and name not in self.pictures:
+            self._settle_for_less(self.top)
+        engine.live.try_failed_again()
 
     def _shared(self, job: Job) -> None:
         self.sharing = False
@@ -317,36 +483,22 @@ class Quality:
         engine, adapter = self.engine, self.adapter
         engine.log(f"stream quality {adapter.playing.name} -> {step.variant.name}: {step.reason}")
         adapter.apply(step, engine.now)
+        engine.sessions.vain = {}
         if self.target is None and not self.cpu.usable(engine.now):
             # Nothing has gone out yet: the stream gets the format of this quality, for nothing can be scaled.
             adapter.ladder = adapter.ladder[adapter.ladder.index(step.variant):]
-        self.errors, self.worked = 0, -1e9
         self.share_at = engine.now
         engine.again()  # the playlist of the new quality is needed now
         for piece in list(engine.live.pieces.values()):
             # What waits or crawls is loaded in the new quality; on the way up the running download may finish.
-            if piece.state == "new" or piece.state == "loading" and not step.up and not piece.nearly_there:
+            if piece.state == "new" or piece.state == "loading" and not (
+                    step.up or piece.nearly_there or self.plays(piece)):
                 engine.live.drop(piece)
-
-    def loads(self, quality: Variant) -> None:
-        """A playlist of this quality has arrived."""
-        if quality is self.wanted():
-            self.errors, self.worked = 0, self.engine.now
-
-    def failed(self, quality: Variant) -> None:
-        """A smaller quality whose playlist does not load is left again. One that worked just now is not to blame."""
-        if not self.adapter or quality is not self.adapter.playing or quality is self.top:
-            return
-        self.errors += 1
-        if self.errors >= 3 and self.engine.now >= self.worked + WORKED_SECONDS:
-            self.bad[quality.name] = self.engine.now + BAD_SECONDS
-            above = self.adapter.ladder[self.adapter.ladder.index(quality) - 1]
-            self._change(Step(above, f"{quality.name} does not load", up=True))
 
     def _watch_downloads(self) -> None:
         """A download that cannot make it in time is given up early and repeated in a smaller quality."""
         engine, adapter = self.engine, self.adapter
-        for piece in list(engine.downloads.active):
+        for piece in [piece for piece in engine.downloads.active if not piece.extra]:
             engine.downloads.settle(piece)
             job, progress = piece.job, piece.job.progress
             if piece.feed is not None and progress.bytes > piece.got:
@@ -363,27 +515,26 @@ class Quality:
                 engine.later(progress.first + 1.0)
                 continue
             engine.later(engine.now + WATCH_SECONDS)
-            scales = self.cpu.usable(engine.now)
-            if piece.variant.name != adapter.playing.name or not adapter.lower() or not scales and self.target is not None:
-                continue
-            rate = progress.bytes * 8e-6 / waited
+            line = engine.downloads.rate(piece)
             size = progress.size or piece.variant.mbps * piece.segment.duration * 125000
-            left = max(0.0, size - progress.bytes) * 8e-6 / max(rate, 0.01)
+            left = piece.left = max(0.0, size - progress.bytes) * 8e-6 * len(engine.downloads.active) / max(line, 0.01)
+            scales = self.cpu.usable(engine.now)
+            if not self.plays(piece) or not adapter.lower() or not scales and self.target is not None:
+                continue
             # A part of the recording may be late because Twitch wrote it late: then a smaller one is no help.
             slow = piece.num is not None or left > 0.5 * piece.segment.duration
             if slow and engine.now + left > self._last_moment(piece) and not piece.nearly_there:
-                line = rate * len(engine.downloads.active)
                 if not scales and adapter.playing.mbps <= play_quality.DOWN_LOAD * line:
                     continue  # only the first picture is late, and this quality stays for the whole stream
                 adapter.note(Load(engine.now, engine.now - job.started, progress.first - job.started,
                                   progress.bytes * 8e-6, piece.segment.duration, done=False))
                 # At the start there is only time for one such change, so the next quality has to load for sure.
                 self._change(Step(adapter.fit(0.6 * line if scales and not engine.played else line),
-                                  f"the download would come too late ({line:.1f} Mbit/s)"))
+                                  f"the download would come too late ({line:.1f} Mbit/s)", sudden=piece.num is not None))
                 return
 
     def _last_moment(self, piece: Piece) -> float:
-        """When a segment must be there so that no viewer runs dry."""
+        """When a segment must be there: with time to spare, and in any case before a viewer runs dry."""
         engine = self.engine
         if piece.num is None:
             before = engine.recording.before(piece)
@@ -395,4 +546,19 @@ class Quality:
                 before = max(before, engine.live.guess(piece.num) - engine.pos)  # until then the recording goes on
         if not engine.played:
             return engine.began + START_SECONDS + before
-        return engine.reserve.dry + before - JOIN
+        dry = engine.reserve.dry + before - JOIN
+        if piece.num is None:
+            return dry
+        begun = piece.job.started
+        out = engine.release_at(engine.live.guess(piece.num + 1))
+        # The first second may not tell how it goes on. So only what is hopeless is given up then, and later whatever does
+        # not leave enough time.
+        waited = engine.now - (piece.job.progress.first or engine.now)
+        sure = min(1.0, max(0.0, waited - 1.0) / SURE_SECONDS)
+        if out > begun:
+            moment = out - min(self.keep, (out - begun) / 2) * sure
+        else:  # it is late already, as at the start and after an interruption: half of what is left is for the next ones
+            moment = (begun + dry) / 2
+        # Whatever takes less time of the line than it lasts makes the time in hand grow.
+        left = piece.segment.duration - piece.busy
+        return min(dry, max(moment, engine.now + left * len(engine.downloads.active)))

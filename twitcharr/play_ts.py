@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import astuple, dataclass, field
 from fractions import Fraction
 from functools import lru_cache
 from itertools import pairwise, zip_longest
@@ -74,6 +74,14 @@ class Picture:
     matrix: str = ""  # ffmpeg's names ("bt709"), "" = not given
     primaries: str = ""
     transfer: str = ""
+
+    def says_less(self, other: Picture) -> bool:
+        """The other one names more, but only what a player assumes for this one anyway."""
+        colours = ("bt709" if max(self.width, self.height) >= 1280 else None,) * 3
+        usual = Picture(self.width, self.height, (1, 1), "tv", *colours)
+        return self != other and all(
+            mine == his or mine in ((0, 1), "") and his == assumed
+            for mine, his, assumed in zip(astuple(self), astuple(other), astuple(usual), strict=True))
 
 
 @dataclass

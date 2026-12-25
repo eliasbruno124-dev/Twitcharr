@@ -21,22 +21,22 @@ SLOW_COUNT = 3
 WINDOW = 5
 # The quality to step down to must load within this share of the segment duration.
 DOWN_LOAD = 0.6
-# Up again only when the better quality would have loaded within this share ...
-UP_LOAD = 0.5
-# ... for this long. In the first minute a bad start measurement is corrected faster.
-UP_AFTER_SECONDS = 60.0
-UP_AFTER_START_SECONDS = 15.0
-# With twice that much room there is no doubt: after a short dip of the line the good picture is back soon.
-UP_EASY_SECONDS = 15.0
-START_PHASE_SECONDS = 60.0
-# The first segments after a step up are a trial: one slow one takes it back at once.
-TRIAL_SEGMENTS = 2
-# A step up that has to be taken back within UP_HOLD_SECONDS failed: the next attempt waits twice
-# as long and needs more room. On a busy line the quality otherwise swings between two steps
-# (measured 2026-12-16: 17 times in 50 minutes).
-UP_HOLD_SECONDS = 600.0
-UP_WAIT_MAX_SECONDS = 960.0
-UP_FAIL_FACTOR = 0.8
+# After a step down a segment is loaded once more in the best quality to see whether the line carries it again
+# (play_upgrade). When a single download crawled that may be over in a moment: at once, and then after this time.
+TRY_SECONDS = 2.0
+# Each try in vain doubles the time until the next one, up to this. Nobody sees one, it only keeps the line busy: for the
+# length of a segment, or a few times that when smaller qualities are tried after the best one.
+LONGEST_TRY_SECONDS = 60.0
+# No need to wait when the small segments load so many times faster than at the tries in vain: the dip is over.
+FASTER = 2.0
+# When the line was too slow for some segments: not before this time. A step up that does not hold for HOLD_SECONDS
+# doubles it. On a busy line the quality otherwise swings between two steps (measured 2026-12-16: 17 times in 50 minutes).
+SLOW_TRY_SECONDS = 15.0
+LONGEST_SLOW_TRY_SECONDS = 240.0
+HOLD_SECONDS = 600.0
+# In a recording nothing can be loaded twice, its parts are too long. There a step up needs a quality in which the last
+# part would have taken no more than this share of its duration.
+PART_SHARE = 0.35
 # Several streams share one line. The one with the highest bitrate gives way first; a slow stream
 # that is not the highest waits this long for the others before it steps down itself.
 SHARE_WAIT_SECONDS = 10.0
@@ -128,6 +128,12 @@ class Load:
     mbit: float
     duration: float
     done: bool = True
+    late: bool = True  # there was not much time left
+
+    @property
+    def rate(self) -> float:
+        """Mbit/s while data arrived."""
+        return self.mbit / max(0.02, self.seconds - self.first)
 
 
 @dataclass(frozen=True)
@@ -136,6 +142,7 @@ class Step:
     reason: str
     up: bool = False
     counts: bool = True  # False: made room for another stream, no failure of the last step up
+    sudden: bool = False  # because of a single download
 
 
 @dataclass
@@ -148,12 +155,15 @@ class Adapter:
     loads: list[Load] = field(default_factory=list)
     changed: float = 0.0
     slow_since: float | None = None
-    up_wait: float = UP_AFTER_SECONDS
-    up_fails: int = 0
-    last_up: float | None = None
-    last_fail: float | None = None
-    before_up: object = None
-    trial: int = 0
+    raised: float | None = -math.inf  # the last step up, None = none since the line was too slow
+    try_at: float = 0.0        # when to try the best quality
+    wait: float = TRY_SECONDS  # so long until the time after that, if it is in vain
+    slow_wait: float = SLOW_TRY_SECONDS  # so long the last step down because of a slow line lasted at least
+    vain: float = 0.0          # the highest rate at a try in vain since the last step, 0 = there was none
+    stuck: int = 0             # so many of them in a row brought next to nothing although the small segments load fast
+    rest: list = field(default_factory=list)  # what the line may carry instead: to be tried right after it, best first
+    rest_at: float = 0.0       # since when
+    bad: set[str] = field(default_factory=set)  # smaller qualities that do not load right now
 
     def __post_init__(self) -> None:
         self.started = self.changed = self.now
@@ -161,9 +171,7 @@ class Adapter:
     # observations -----------------------------------------------------------
 
     def note(self, load: Load) -> None:
-        self.loads = (self.loads + [load])[-60:]
-        if self.trial and load.done and load.seconds <= SLOW_LOAD * load.duration:
-            self.trial -= 1
+        self.loads = (self.loads + [load])[-WINDOW:]
 
     def rate(self, last: int = 3) -> float:
         """Throughput in Mbit/s while something was loading; 0 without a sample."""
@@ -176,21 +184,20 @@ class Adapter:
 
     @property
     def is_slow(self) -> bool:
+        """The line does not carry this quality, and that has used up a good part of the time in hand."""
         recent = self.loads[-2:]
-        return self._slow() >= SLOW_COUNT or (
-            len(recent) == 2 and all(not x.done or x.seconds > 1.5 * x.duration for x in recent))
+        return bool(recent) and recent[-1].late and (self._slow() >= SLOW_COUNT or (
+            len(recent) == 2 and all(not x.done or x.seconds > 1.5 * x.duration for x in recent)))
 
     @property
     def can_up(self) -> bool:
         return self.playing is not self.ladder[0]
 
-    def _predict(self, variant, load: Load) -> float:
-        """Seconds the same segment would have taken in `variant`: the wait for the first byte stays."""
-        share = variant.mbps / max(0.05, self.playing.mbps)
-        return load.first + max(0.0, load.seconds - load.first) * share
-
     def lower(self) -> list:
-        return self.ladder[self.ladder.index(self.playing) + 1:]
+        return [v for v in self.ladder[self.ladder.index(self.playing) + 1:] if v.name not in self.bad]
+
+    def higher(self) -> list:
+        return [v for v in self.ladder[:self.ladder.index(self.playing)] if v.name not in self.bad]
 
     def fit(self, rate: float) -> object | None:
         """The best variant below the playing one that loads fast enough at `rate` Mbit/s."""
@@ -201,20 +208,11 @@ class Adapter:
 
     # decisions --------------------------------------------------------------
 
-    def step(self, now: float, others: list[dict] = (), capacity: float = 0.0, *, may_scale: bool = True) -> Step | None:
-        """The change to make now, or None. `others`: the other streams on this line
-        ({"rate", "slow", "can_up", "pid"}), `capacity`: what the line is known to carry."""
-        self._forget(now)
-        if not may_scale:
-            return None
+    def step(self, now: float, others: list[dict] = ()) -> Step | None:
+        """The step down to make now, or None. `others`: the other streams on this line
+        ({"rate", "slow", "can_up", "pid"})."""
         slow = self.is_slow
         self.slow_since = (self.slow_since or now) if slow else None
-        if self.trial and self.loads and (not self.loads[-1].done
-                                          or self.loads[-1].seconds > SLOW_LOAD * self.loads[-1].duration):
-            back = self.before_up if self.before_up in self.lower() else None
-            target = back or self.fit(self.rate(1))
-            if target is not None:
-                return Step(target, "does not carry the better quality yet")
         rates = [float(o["rate"]) for o in others]
         mine = self.playing.mbps
 
@@ -232,58 +230,74 @@ class Adapter:
                 and any(r < mine - 0.01 for r in rates) and quiet >= SETTLE_SECONDS + 2 * WINDOW):
             return Step(below[0], "makes room for another stream on the line (it has the highest bitrate)",
                         counts=False)
-        return self._step_up(now, others, rates, capacity, slow)
-
-    def _step_up(self, now: float, others, rates: list[float], capacity: float, slow: bool) -> Step | None:
-        if slow or not self.can_up or any(o["slow"] for o in others):
-            return None
-        wait = self.up_wait
-        if not self.up_fails and now - self.started < START_PHASE_SECONDS:
-            wait = UP_AFTER_START_SECONDS
-        easy = UP_EASY_SECONDS * 2 ** self.up_fails
-        quiet = now - self.changed
-        if quiet < min(wait, easy):
-            return None
-        if any(o["rate"] < self.playing.mbps - 0.01 and o["can_up"] for o in others):
-            return None  # a stream with less goes first
-        need = UP_LOAD * UP_FAIL_FACTOR ** self.up_fails
-        # A capacity remembered from a bad moment must not lock the quality: what this
-        # stream just loaded at is a lower limit for the line.
-        room = max(capacity, self.rate(5) + sum(rates)) - sum(rates) if others else 0.0
-        for variant in self.ladder[:self.ladder.index(self.playing)]:
-            if others and variant.mbps * MARGIN > room:
-                continue
-            if quiet >= wait and self._late(variant, now - min(wait, UP_AFTER_SECONDS), need) <= 1 \
-                    or quiet >= easy and self._late(variant, now - UP_EASY_SECONDS, need / 2) == 0:
-                return Step(variant, "the line has room again", up=True)
         return None
 
-    def _late(self, variant, since: float, share: float) -> int:
-        """How many segments since then would have taken more than `share` of their duration in `variant`."""
-        window = [load for load in self.loads if load.at >= since]
-        if len(window) < 4:
-            return len(self.loads) + 2  # too few to tell
-        return sum(1 for load in window if not load.done or self._predict(variant, load) >= share * load.duration)
+    def may_try(self, others) -> bool:
+        """A stream on this line that has less goes first, and none may be in trouble."""
+        return not self.is_slow and not any(
+            other["slow"] or other["can_up"] and other["rate"] < self.playing.mbps - 0.01 for other in others)
+
+    @property
+    def much_faster(self) -> bool:
+        """The last segment came at a rate that the line did not have when the best quality was tried in vain."""
+        return self.vain > 0.0 and self.rate(1) >= FASTER * self.vain
+
+    def part(self, load: Load) -> Step | None:
+        """A part of the recording has arrived. It is long enough to tell how long a better one takes."""
+        for variant in self.higher():
+            if (PART_SHARE * load.duration - load.first) * load.rate >= variant.mbps * load.duration:
+                return Step(variant, f"the line carries {load.rate:.1f} Mbit/s", up=True)
+        return None
+
+    @property
+    def trying(self) -> object:
+        """The better quality to load a segment in once more."""
+        return self.rest[0] if self.rest else self.ladder[0]
+
+    @property
+    def due(self) -> float:
+        """When to do that."""
+        return self.rest_at if self.rest else self.try_at
+
+    def tried(self, now: float, variant, load: Load | None, others: list[dict] = (), capacity: float = 0.0) -> Step | None:
+        """This better quality was loaded while a smaller one plays, None = that was not possible. The step up, if any: only
+        to what has arrived in time. `capacity`: what the line is known to carry."""
+        best, rate, room = self.ladder[0], load.rate if load else 0.0, math.inf
+        if variant is best:
+            self.stuck = self.stuck + 1 if load is None or not load.done and FASTER * rate <= self.rate() else 0
+            rate = self.rate() if self.stuck > 1 else rate  # that is not the line
+        if others:
+            # What the other streams loaded in that time is left out of the rate already. In the rest of the time they need
+            # the line as well. A capacity remembered from a bad moment must not lock the quality.
+            used = sum(float(other["rate"]) for other in others)
+            room = max(capacity - used, rate - used * (max(0.0, 1.0 - load.seconds / load.duration) if load else 1.0))
+        if load and load.done and load.seconds * MARGIN <= load.duration and variant.mbps * MARGIN <= room:
+            return Step(variant, "the line carries it again", up=True)
+        self.rest_at, self.rest = now, [other for other in self.rest if other is not variant]
+        if load:
+            self.vain = max(self.vain, rate, *(small.rate for small in self.loads))
+        if variant is best:
+            self.try_at, self.wait = now + self.wait, min(2 * self.wait, LONGEST_TRY_SECONDS)
+            self.rest = [other for other in self.higher()[1:] if other.mbps * MARGIN <= min(rate, room)]
+        return None
 
     def apply(self, step: Step, now: float) -> None:
+        self.stuck, self.rest = self.stuck if step.up else 0, []
         if step.up:
-            self.last_up, self.before_up, self.trial = now, self.playing, TRIAL_SEGMENTS
+            self.raised = now if self.raised is None else self.raised
+        elif step.sudden:
+            self.try_at, self.wait = now, TRY_SECONDS
         else:
-            if step.counts and self.last_up is not None and now - self.last_up < UP_HOLD_SECONDS:
-                self.up_fails = min(self.up_fails + 1, 3)
-                self.up_wait = min(self.up_wait * 2, UP_WAIT_MAX_SECONDS)
-                self.last_up, self.last_fail = None, now
-            self.trial = 0
+            if step.counts and self.raised is not None:  # a line that gets slower and slower is one failure
+                held = now - self.raised >= HOLD_SECONDS
+                self.slow_wait = SLOW_TRY_SECONDS if held else min(2 * self.slow_wait, LONGEST_SLOW_TRY_SECONDS)
+                self.raised = None
+            self.try_at, self.wait = now + self.slow_wait, min(2 * self.slow_wait, LONGEST_TRY_SECONDS)
         self.playing = step.variant
         self.changed = now
         self.slow_since = None
         self.loads = []
-
-    def _forget(self, now: float) -> None:
-        if self.last_up is not None and now - self.last_up >= UP_HOLD_SECONDS:
-            self.up_wait, self.up_fails, self.last_up = UP_AFTER_SECONDS, 0, None  # the step up held
-        if self.up_fails and self.last_fail is not None and now - self.last_fail >= 2 * UP_WAIT_MAX_SECONDS:
-            self.up_fails, self.last_fail = self.up_fails - 1, now  # an old failure counts less and less
+        self.vain = 0.0
 
 
 @dataclass

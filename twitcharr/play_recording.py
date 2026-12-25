@@ -52,6 +52,7 @@ class Recording:
         self.archive: Archive | None = None
         self.quality: Variant | None = None  # of the live stream
         self.variant: Variant | None = None  # the same here
+        self.missing: set[str] = set()  # what Twitch does not have here, in this ad break
         self.index: Playlist | None = None
         self.measured: float | None = None  # `delay` in this stream
         self.starts: list[float] = []  # broadcast time at the start of each part
@@ -83,9 +84,22 @@ class Recording:
         return piece is not None and piece.state in ("loading", "loaded", "scaling")
 
     @property
+    def rests(self) -> bool:
+        """The live content goes on without it. What it has at hand stays, in case that ends."""
+        return self.engine.live.goes_on and (self.engine.sessions.back or self.engine.bridge.holds)
+
+    @property
     def busy(self) -> bool:
         """One request at a time: they share the line."""
         return self.reading is not None or any(piece.state == "loading" for piece in self.parts.values())
+
+    @property
+    def variants(self) -> list[Variant]:
+        return [variant for variant in self.archive.variants if variant.name not in self.missing]
+
+    def is_newest(self, piece: Piece) -> bool:
+        """No other part waits to be loaded after this one."""
+        return self.parts.get(len(self.starts) - 1) is piece
 
     @property
     def delay(self) -> float:
@@ -104,6 +118,9 @@ class Recording:
     def plan(self) -> None:
         engine = self.engine
         if engine.pause is None:
+            if self.missing:  # in the next one it may be there again
+                self.missing.clear()
+                self.quality = None
             for number in list(self.parts):
                 self._drop(number)
             return
@@ -113,7 +130,7 @@ class Recording:
             self.state = "closed"
         self.look()
         if self.state == "open":
-            if engine.live.goes_on and (engine.sessions.back or engine.bridge.holds):
+            if self.rests:
                 return
             self._follow_quality()
             if self.taken is None or self.taken < engine.pause.began - 1.0:
@@ -155,7 +172,7 @@ class Recording:
         archive = job.result
         if job.error is None and archive.variants and quality is not None:
             self.archive, self.state, self.failures = archive, "open", 0
-            self.quality, self.variant = quality, play_quality.match(archive.variants, quality)
+            self.quality, self.variant = quality, play_quality.match(self.variants, quality)
             return
         final = job.error is None or isinstance(job.error, NotAvailable | Offline)
         self.failures += 1
@@ -179,7 +196,7 @@ class Recording:
         if quality is self.quality:
             return
         before, self.quality = self.variant, quality
-        self.variant = play_quality.match(self.archive.variants, quality)
+        self.variant = play_quality.match(self.variants, quality)
         if self.variant == before:
             return
         self.taken = None
@@ -190,6 +207,15 @@ class Recording:
             slower = self.variant.mbps < before.mbps and not piece.nearly_there
             if piece.state == "new" or piece.state == "loading" and slower:
                 self._drop(number)
+
+    def _leave_quality(self) -> bool:
+        """Twitch does not have something in this quality. False = in none of the others either."""
+        self.missing.add(self.variant.name)
+        if not self.variants:
+            self.missing.clear()
+            return False
+        self.quality, self.failures, self.asked = None, 0, -1e9  # `_follow_quality` takes another one, and at once
+        return True
 
     def _load_index(self) -> None:
         """Again as soon as the next part should be in it."""
@@ -212,7 +238,7 @@ class Recording:
         now = self.engine.now
         if job.error is not None or not job.result.segments:
             self.failures += 1
-            if self.failures >= 3 or job.gone:
+            if (self.failures >= 3 or job.gone) and not (job.gone and self._leave_quality()):
                 self._give_up(reason(job.error), RETRY_SECONDS)
             return
         self.failures = 0
@@ -345,7 +371,11 @@ class Recording:
         """A part has arrived (or failed for good): learn from its time stamps where it lies."""
         engine = self.engine
         number = next((n for n, part in self.parts.items() if part is piece), None)
-        if number is None or piece.info is None:
+        if number is None:
+            return
+        if piece.state == "failed" and piece.job.gone and piece.variant is self.variant and self._leave_quality():
+            self._drop(number)
+        if piece.info is None:
             return
         start = piece.start(engine.pos)
         self.offset = start - self.starts[number]

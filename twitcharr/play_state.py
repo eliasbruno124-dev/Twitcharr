@@ -61,6 +61,10 @@ class Job:
         return isinstance(self.error, HttpStatus) and self.error.status in (403, 404, 410)
 
 
+# A download that is nearly there goes on when it needs no longer than this.
+SOON_SECONDS = 2.0
+
+
 @dataclass(eq=False)
 class Piece:
     """A live segment or a part of the recording on its way from Twitch to the output."""
@@ -77,13 +81,21 @@ class Piece:
     # Requests for it before `job` that had no answer when the next one was made, with session and quality of each.
     earlier: list[tuple[Job, Feed | None, Variant]] = field(default_factory=list)
     tries: int = 0
+    uncopied: int = 0  # so often it could not be copied into the format of the stream
     got: int = 0  # bytes that had arrived when it was looked at last
     again: float = 0.0  # next attempt not before
     busy: float = 0.0  # seconds the line was busy with it
+    extra: bool = False  # the same segment in another quality, and nobody waits for it (play_upgrade, play_detour)
+    marks: list[tuple[float, int, float]] = field(default_factory=list)  # moment, bytes that were there, `busy`
+    left: float = 0.0  # seconds until the rest is there, as far as that can be told
 
     @property
     def ready(self) -> bool:
         return self.state == "ready"
+
+    @property
+    def at_hand(self) -> bool:
+        return self.state in ("loaded", "scaling", "ready")
 
     @property
     def numbered(self) -> bool:
@@ -92,9 +104,10 @@ class Piece:
 
     @property
     def nearly_there(self) -> bool:
-        """Most of it is loaded: no reason to start all over."""
+        """Most of it is loaded, and the rest comes soon: no reason to start all over."""
         progress = self.job.progress if self.job else None
-        return progress is not None and progress.size > 0 and progress.bytes >= 0.7 * progress.size
+        return (progress is not None and progress.size > 0 and progress.bytes >= 0.7 * progress.size
+                and self.left <= SOON_SECONDS)
 
     @property
     def length(self) -> float:
@@ -240,6 +253,7 @@ class Feed:
     errors: int = 0
     gone: int = 0  # so many times since its last answer Twitch said that there is no such playlist
     failing: float | None = None  # since when none of its segments loads
+    refused: set[str] = field(default_factory=set)  # those that Twitch has refused since then
     served: float = 0.0  # when data of one of them arrived last
     works: bool = False  # one of them has loaded
     probe: Job | None = None  # a single segment that is tried after all of them failed
@@ -270,7 +284,7 @@ class Feed:
         ahead = (number - other) * sum(lengths) / max(1, len(lengths))
         return ahead + min(since - date, moment - self.seen.get(number, moment)) >= NEW_SECONDS
 
-    def detour(self, via: str) -> None:
+    def reroute(self, via: str) -> None:
         """Nothing comes over `via`: the next request takes the next proxy."""
         if via == self.via and via in self.routes:
             self.via = self.routes[(self.routes.index(via) + 1) % len(self.routes)]
@@ -314,6 +328,18 @@ class Feed:
             self.failing = None  # what failed before the ads says nothing about what comes now
         self.last = newest.url if newest is not None else ""
         return bool(fresh)
+
+    def learn(self, quality: str, playlist: Playlist, reference: tuple[int, float, float] | None = None
+              ) -> dict[int, Segment]:
+        """The addresses in another quality of what it has listed already. Nothing else is taken from this playlist. Returns
+        all that it lists."""
+        after_ads, known = self.after_ads, self.known.setdefault(quality, {})
+        numbers, _ = self._numbers(playlist, known, reference)
+        self.after_ads = after_ads
+        known.update((number, segment) for number, segment in numbers if number in self.seen)
+        for number in sorted(known)[:-KEEP_NUMBERS]:
+            del known[number]
+        return dict(numbers)
 
     def _starts_again(self, numbers: list[tuple[int, Segment]]) -> bool:
         """The live numbers begin at the start again, as with a new broadcast. An old playlist has no later date.
@@ -389,12 +415,16 @@ class Source:
     proxy: str = ""  # playlist proxy, only together with Streamlink
 
 
+# Next to the pictures of the qualities: what has gone out.
+SENT = ""
+
+
 @dataclass(frozen=True)
 class Known:
     """What earlier streams of this channel left behind."""
 
     session: Session | None = None  # young enough to be used again
-    pictures: dict[str, Picture] = field(default_factory=dict)  # quality -> picture
+    pictures: dict[str, Picture] = field(default_factory=dict)  # quality (or SENT) -> picture
     mbps: float | None = None  # what the line carried when a stream had to start again just now
     delay: float = 0.0  # so much longer than usual the parts of the recording took
     proxied: bool = False  # the session was opened over an own proxy

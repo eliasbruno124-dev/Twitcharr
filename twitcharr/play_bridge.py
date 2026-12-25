@@ -134,8 +134,10 @@ class Bridge:
         # One that lists what is still to be loaded, too: without an answer for a while it counts as dead.
         lenders = [piece.feed for piece in engine.live.pieces.values() if piece.state in ("new", "loading")] \
             if engine.live.borrowed else []
+        unlisted = engine.live.unlisted
         for other in self.feeds:
-            helps = other is feed or feed is None or stuck or other in lenders or not enough and other.answered is None
+            helps = other is feed or feed is None or stuck or other in lenders or not enough and other.answered is None or (
+                any(number in table for number in unlisted for table in other.known.values()))
             if helps and self._worth_asking(other):
                 engine.sessions.ask(other, engine.quality.wanted())
         while not enough and self._open_next():

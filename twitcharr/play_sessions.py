@@ -1,14 +1,15 @@
 """The sessions at Twitch: open them, read their playlists, keep the one that delivers in front."""
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from . import play_quality
 from .play_hls import Segment, Variant
-from .play_http import Progress
+from .play_http import HttpStatus, Progress
 from .play_sources import NotAvailable, Offline, Session
-from .play_state import JOIN, NEW_SECONDS, SEGMENT_SECONDS, EdgeClock, Feed, Job, Source, reason
+from .play_state import JOIN, NEW_SECONDS, SEGMENT_SECONDS, EdgeClock, Feed, Job, Piece, Source, reason
 
 if TYPE_CHECKING:
     from .play_engine import Engine
@@ -25,6 +26,7 @@ FAILING_AT_START_SECONDS = 1.5
 # One that has brought nothing at all is asked for a single segment this often: a server that was out comes back.
 PROBE_SECONDS = 2.0
 SESSION_LIMIT = 8.0
+OFFLINE_ANSWERS = 2  # so often Twitch has to say that the channel is not live
 STREAMLINK_LIMIT = 16.0
 PLAYLIST_LIMIT = 6.0
 # A request without an answer for this long may be stuck: a second one starts over another connection.
@@ -49,6 +51,8 @@ OPEN_LONGEST_SECONDS = 15.0
 OPEN_LONGEST_WATCHED_SECONDS = 5.0
 # A break that does not end: something else is wrong, look for a new session.
 LONG_BREAK_SECONDS = 180.0
+# So many of the requests that brought nothing are kept: when the line is gone there are several each second.
+LAST_IN_VAIN = 50
 
 
 class Sessions:
@@ -64,6 +68,9 @@ class Sessions:
         self.useless = 0  # that did, but brought nothing
         self.refused = 0  # of these: definite answers
         self.why_refused = ""
+        # The requests in this quality that brought nothing since the last segment came: session, number of the segment
+        # (None = a playlist), and when that was clear.
+        self.vain: dict[Job, tuple[Feed, int | None, float]] = {}
         self.count = 0
         # How to open one, best first. The next way is taken when one fails. None = Streamlink does it.
         stream = engine.options.types.stream
@@ -79,6 +86,7 @@ class Sessions:
         now = self.engine.now
         self.spares = [feed for feed in self.spares if not feed.ended
                        and now - (feed.answered or feed.opened) < SPARE_SECONDS][-MAX_SPARES:]
+        self.vain = dict(list(self.vain.items())[-LAST_IN_VAIN:])
         self._find_past()
         self._choose_main()
         self._open_if_needed()
@@ -103,6 +111,10 @@ class Sessions:
         newest = [last] if last else [other.latest for other in [*self.feeds(), *self.engine.bridge.feeds] if other.latest]
         return date is not None and any(feed.is_past(number, date, other) for other in newest)
 
+    @property
+    def is_offline(self) -> bool:
+        return len(self.offline) >= OFFLINE_ANSWERS
+
     # --- which session is in front ----------------------------------------------------
 
     def feeds(self) -> list[Feed]:
@@ -114,10 +126,13 @@ class Sessions:
         if feed.errors >= 2:
             return "its playlist does not load"
         answer, stale = self._patience(feed)
-        if now - (feed.opened if feed.answered is None else feed.answered) >= answer:
+        answer += feed.opened if feed.answered is None else feed.answered
+        stale += feed.fresh
+        if now >= answer:
             return "its playlist does not answer"
-        if now - feed.fresh >= stale:
+        if now >= stale:
             return "its playlist has nothing new"
+        self.engine.later(min(answer, stale))
         if not feed.ahead and self.fails(feed):
             return "its segments do not load"
         return ""
@@ -127,8 +142,10 @@ class Sessions:
         which they take long."""
         if feed.failing is None:
             return False
-        moment = max(feed.failing, feed.served) + (
-            max(FAILING_SECONDS, 1.5 * feed.step + 2.0) if self.engine.played else FAILING_AT_START_SECONDS)
+        patience = FAILING_AT_START_SECONDS
+        if self.engine.played:  # a second one that Twitch refuses leaves no doubt
+            patience = feed.step if len(feed.refused) > 1 else max(FAILING_SECONDS, 1.5 * feed.step + 2.0)
+        moment = max(feed.failing, feed.served) + patience
         if self.engine.now < moment:
             self.engine.later(moment)
         return self.engine.now >= moment
@@ -200,10 +217,12 @@ class Sessions:
                         f"{trouble or ('an ad' if main.ahead else 'no answer yet')})")
         self.spares = [main if other is feed else other for other in self.spares]
         self.main, self.remember_at = feed, self.engine.now
+        self.engine.live.go_on_with_another(main)
         if not self.engine.played and main.failing is not None and not main.works:
             self.engine.live.begin_again()
-        if self.engine.quality.target is None:
-            self.engine.quality.adapter = None  # perhaps another broadcast, with other qualities
+        names, others = ({variant.name for variant in other.session.variants} for other in (main, feed))
+        if self.engine.quality.target is None and names != others:
+            self.engine.quality.adapter = None  # perhaps another broadcast
 
     def _counts_anew(self, feed: Feed) -> bool:
         """A later date with a smaller live number: the old broadcast is over, and this is the next one."""
@@ -248,6 +267,8 @@ class Sessions:
             return "start"
         if main.ended:
             return ""
+        if self.engine.detour.needs_another:
+            return "trouble"
         if self.any_delivers:
             self.offline = []
             return ""
@@ -255,8 +276,6 @@ class Sessions:
             return "start"
         if self.trouble(main):
             return "trouble"
-        answer, stale = self._patience(main)
-        engine.later(min(main.answered + answer, main.fresh + stale))
         if not main.ahead:
             return ""
         pause, options = engine.pause, engine.options
@@ -327,12 +346,12 @@ class Sessions:
     # --- playlists ---------------------------------------------------------------------------
 
     def _read_playlists(self) -> None:
-        """The session in front all the time, the others only when it does not deliver."""
+        """The session in front all the time, the others only when it does not deliver, or when something did not load."""
         engine = self.engine
         quality = engine.quality.wanted()
         if quality is None:
             return
-        needed = engine.pause is not None or not self.delivers(self.main)
+        needed = engine.pause is not None or bool(self.vain) or not self.delivers(self.main)
         for feed in self.feeds():
             if not feed.ended and (feed is self.main or needed):
                 self.ask(feed, quality)
@@ -354,7 +373,9 @@ class Sessions:
     def read_playlist(self, feed: Feed, quality: Variant) -> None:
         variant = play_quality.match(feed.session.variants, quality)
         if feed.polls:
-            feed.detour(feed.via)  # the first request is stuck
+            feed.reroute(feed.via)  # the first request is stuck
+            if not feed.via and feed.polls[0].args[1] is variant:  # it is not the proxy that does not answer
+                self.vain[feed.polls[0]] = feed, None, self.engine.now
         elif feed.answered is None and not feed.errors:
             feed.opened = feed.fresh = self.engine.now  # one that was not needed until now is not late
         # Twitch puts the ads in by the address that asks for the playlist, each time: a session opened over a proxy and
@@ -369,19 +390,19 @@ class Sessions:
         if job.started < feed.asked:
             return  # an older request that was overtaken
         if job.error is not None:
-            feed.detour(via)
+            feed.reroute(via)
             feed.gone += job.gone
             feed.errors += 2 if job.gone else 1
             feed.next_poll = now + min(0.5 * feed.errors, 3.0)
-            if feed.kind is None:
-                engine.quality.failed(quality)
+            if quality is engine.quality.wanted() and (not via or isinstance(job.error, HttpStatus | ValueError)):
+                self.vain[job] = feed, None, now
             return
         feed.asked, feed.answered, feed.errors, feed.gone = job.started, now, 0, 0
+        if quality is engine.quality.wanted():
+            self.vain = {other: owner for other, owner in self.vain.items() if other.kind != job.kind}
         for stuck in [other for other in feed.polls if other.started < job.started]:
             feed.polls.remove(stuck)
             engine.cancel(stuck)
-        if feed.kind is None:
-            engine.quality.loads(quality)
         fresh = feed.take(quality.name, job.result, now, engine.live.dated)
         if feed.ended and feed is self.main and feed.session is engine.options.known.session and not engine.played \
                 and engine.live.num is None:
@@ -403,29 +424,75 @@ class Sessions:
         else:
             feed.next_poll = now + (0.5 if quiet < 2 * step else 1.0 if quiet < 15.0 else 2.0)
         if feed is self.main and feed.works and not feed.ahead and not feed.ended and (
-                now >= self.remember_at or engine.quality.pictures != self.remembered):
+                now >= self.remember_at or engine.quality.formats != self.remembered):
             self.remember(feed)
 
     def remember(self, feed: Feed, mbps: float | None = None, same_session: bool = True) -> Job:
         """For the next stream of this channel: it starts faster, and without another ad."""
         self.remember_at = self.engine.now + REMEMBER_SECONDS
-        self.remembered = dict(self.engine.quality.pictures)
+        self.remembered = dict(self.engine.quality.formats)
         session = feed.session if same_session else replace(feed.session, variants=[])  # there is nothing to play in it
         return self.engine.start("remember", session, self.remembered, mbps, self.engine.recording.delay, limit=5.0,
                                  done=lambda job: None)
 
     # --- their segments ---------------------------------------------------------------------------
 
-    def segment_loaded(self, feed: Feed) -> None:
+    def segment_loaded(self, feed: Feed, plays: bool = True) -> None:
+        """One of its segments has loaded. `plays` = in the quality that plays."""
         feed.failing, feed.served, self.useless = None, self.engine.now, 0
+        if plays:
+            self.vain = {}
         if not feed.works:
             feed.works = True
             if feed is self.main and not feed.ahead and not feed.ended:
                 self.remember(feed)
 
-    def segment_failed(self, feed: Feed, since: float) -> None:
-        if feed.failing is None:
-            feed.failing = since
+    def segment_failed(self, piece: Piece, served: bool = False) -> None:
+        """`served` = the server has sent it, so the session is not to blame. When all of it came and is no use, the quality
+        may be."""
+        feed, job = piece.feed, piece.job
+        if not served:
+            if feed.failing is None:
+                feed.failing, feed.refused = job.started, set()
+            if isinstance(job.error, HttpStatus):
+                feed.refused.add(piece.segment.url)
+        if self.engine.quality.plays(piece) and not (served and job.error is not None):
+            self.vain[job] = feed, piece.num, self.engine.now
+
+    @property
+    def failed(self) -> dict[Job, tuple[Feed, int | None, float]]:
+        """Those of `vain` that may be the fault of the quality. As long as one session gets its playlist, the playlists that
+        do not load are not."""
+        if not self.vain:
+            return {}
+        name = self.engine.quality.wanted().name
+        lists = any(feed.read == name and feed.answered is not None and not self.trouble(feed)
+                    for feed in [*self.feeds(), *self.engine.bridge.feeds])
+        return {job: entry for job, entry in self.vain.items() if job.kind != "playlist" or not lists}
+
+    def answer_due(self, failed: Collection[Feed], by: float) -> float:
+        """Until then one of the other sessions may have it, of those that were asked by this moment."""
+        asked = [(feed, feed.polls[0]) for feed in [*self.feeds(), *self.engine.bridge.feeds] if feed.polls]
+        asked += [(piece.feed, piece.job) for piece in self.engine.downloads.active if piece.feed is not None and not piece.extra]
+        return max((job.started + HUNG_SECONDS for feed, job in asked if feed not in failed and job.started <= by), default=0.0)
+
+    def hurry(self) -> None:
+        """What failed last is tried once more at once."""
+        for feed in [*self.feeds(), *self.engine.bridge.feeds]:
+            feed.probe_at = self.engine.now
+            if feed.errors:
+                feed.next_poll = self.engine.now
+        for piece in self.engine.live.pieces.values():
+            piece.again = 0.0
+        self.engine.again()
+
+    def ask_again(self) -> None:
+        """For another quality: what went wrong before says nothing about that."""
+        for feed in [*self.feeds(), *self.engine.bridge.feeds]:
+            for job in feed.polls:
+                self.engine.cancel(job)
+            feed.polls, feed.errors, feed.gone, feed.failing, feed.next_poll = [], 0, 0, None, self.engine.now
+        self.open_at = max(self.open_at, self.engine.now + HUNG_SECONDS)
 
     def _probe(self) -> None:
         """Nothing is loaded from a session that has brought nothing so far (suppliers), and nobody waits for what it
@@ -444,13 +511,17 @@ class Sessions:
             if engine.now < feed.probe_at:
                 engine.later(feed.probe_at)
                 continue
-            feed.probe = engine.start("segment", feed.known[name][max(numbers)], limit=HUNG_SECONDS, progress=Progress(),
-                                      done=lambda job, feed=feed: self._probed(feed, job))
+            number = max(numbers)
+            feed.probe = engine.start("segment", feed.known[name][number], limit=HUNG_SECONDS, progress=Progress(),
+                                      done=lambda job, feed=feed, number=number: self._probed(feed, name, number, job))
 
-    def _probed(self, feed: Feed, job: Job) -> None:
-        feed.probe, feed.probe_at = None, self.engine.now + PROBE_SECONDS
+    def _probed(self, feed: Feed, name: str, number: int, job: Job) -> None:
+        engine = self.engine
+        feed.probe, feed.probe_at = None, engine.now + PROBE_SECONDS
         if job.error is None:
             self.segment_loaded(feed)
+        elif name == engine.quality.wanted().name and not self.listed(engine.live.num) and engine.recording.at is None:
+            self.vain[job] = feed, number, engine.now  # only such sessions list what comes next: it may be the quality
 
     # --- what they list ---------------------------------------------------------------------------
 
@@ -462,9 +533,16 @@ class Sessions:
         return sorted(feeds, key=lambda feed: feed.failing is not None)
 
     def listed(self, after: int | None) -> list[int]:
-        """Numbers of the content after `after`."""
-        name = self.engine.quality.wanted().name
-        numbers = {number for feed in self.suppliers() for number in feed.known.get(name, {})}
+        """Numbers of the content after `after`. Right after a change of the quality its playlist is not there yet: until
+        then what the sessions list in the others counts as well."""
+        quality = self.engine.quality
+        name, numbers = quality.wanted().name, set()
+        for feed in self.suppliers():
+            known = feed.known.get(name, {})
+            numbers.update(known)
+            if quality.changing:
+                newest = max(known, default=-1)
+                numbers.update(number for table in feed.known.values() for number in table if number > newest)
         return sorted(number for number in numbers if after is None or number > after)
 
     def first_number(self, behind: float | None) -> int | None:

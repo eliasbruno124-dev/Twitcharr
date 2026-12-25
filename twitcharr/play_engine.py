@@ -14,7 +14,8 @@ time.
 
 The parts: `play_sessions` (sessions and playlists), `play_live` (live segments), `play_bridge` (more sessions during an
 ad break), `play_recording` (the same content without ads, a little later), `play_format` (quality and picture format),
-`play_card` (the card).
+`play_upgrade` (the way back to the best quality), `play_detour` (another one for what does not load), `play_card` (the
+card).
 """
 from __future__ import annotations
 
@@ -25,6 +26,7 @@ from typing import Protocol
 
 from .play_bridge import STANDBY, Bridge
 from .play_card import Card
+from .play_detour import Detour
 from .play_format import Quality
 from .play_http import Progress
 from .play_live import Downloads, Live
@@ -44,9 +46,9 @@ from .play_state import (
     Reserve,
 )
 from .play_ts import TsInfo
+from .play_upgrade import Upgrade
 from .player_types import PlayerTypes
 
-OFFLINE_ANSWERS = 2
 OFFLINE_SECONDS = 6.0
 # Not for this country, only for subscribers: after so many refusals in a row there is nothing to wait for.
 REFUSED_ANSWERS = 4
@@ -68,8 +70,8 @@ class World(Protocol):
     Kinds of jobs and their results:
     session(source) -> Session · playlist(session, variant, via) -> Playlist · segment(segment) -> (data, TsInfo)
     head(segment) -> TsInfo · archive() -> Archive · index(archive, variant) -> Playlist
-    scale(data, info, target, mbps, half_rate) -> (data, TsInfo) · still(data, info, target) -> background
-    card(target, name, seconds, remaining, total, background) -> (data, TsInfo)
+    scale(data, info, target, mbps, half_rate) -> (data, TsInfo) · describe(data, info, target) -> (data, TsInfo)
+    still(data, info, target) -> background · card(target, name, seconds, remaining, total, background) -> (data, TsInfo)
     measure() -> Mbit/s · share(variant, slow, can_up) -> (others, capacity)
     remember(session, pictures, mbps, delay) -> None
     """
@@ -146,6 +148,8 @@ class Engine:
         self.bridge = Bridge(self)
         self.quality = Quality(self)
         self.live = Live(self)
+        self.upgrade = Upgrade(self)
+        self.detour = Detour(self)
         self.recording = Recording(self)
         self.card = Card(self)
 
@@ -168,6 +172,8 @@ class Engine:
             self.sessions.plan()
             self.quality.plan()
             self.live.plan()
+            self.detour.plan()  # now that everything is on its way that a session has
+            self.upgrade.plan()
             self._watch_ads()
             self.bridge.plan()
             self.recording.plan()
@@ -260,12 +266,17 @@ class Engine:
             entry = 0.0
         return Choice(live, entry, live.length, self.live.published(live) + self.distance)
 
+    def goes_on_at(self) -> float | None:
+        """When something real goes out next. None = nothing is at hand."""
+        choice = self._next()
+        return None if choice is None else choice.at
+
     def goes_on_until(self, moment: float) -> bool:
         """Something real goes out before this moment."""
-        choice = self._next()
-        if choice is None or choice.at > moment:
+        at = self.goes_on_at()
+        if at is None or at > moment:
             return False
-        self.later(choice.at)
+        self.later(at)
         return True
 
     def has_next(self) -> bool:
@@ -412,7 +423,7 @@ class Engine:
         if front is not None and (front.ended or main.ended) and not waiting:
             self.log("the broadcast is over, the stream ends")
             self.code = 0 if self.played else 1
-        elif len(self.sessions.offline) >= OFFLINE_ANSWERS and not waiting and (
+        elif self.sessions.is_offline and not waiting and (
                 front is None or self.sessions.trouble(front)):
             quiet_until = front.fresh + OFFLINE_SECONDS if front is not None and self.played else self.now
             if self.now >= quiet_until:

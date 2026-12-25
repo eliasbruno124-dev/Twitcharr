@@ -1,4 +1,4 @@
-"""The player's ffmpeg jobs: repack fMP4, scale a segment to the stream's format, draw the ad break card.
+"""The player's ffmpeg jobs: repack fMP4, scale a segment to the stream's format or write that into it, draw the ad break card.
 
 Normally every segment is copied 1:1. Hardware transcoding in Emby and Jellyfin
 aborts when the picture format changes on the way ("Error reinitializing
@@ -185,8 +185,7 @@ class Encoder:
         # The recording hands over to the live stream at a key frame, so they stay where they were as well.
         keys = ",".join(f"{BASE + key - info.start - 0.01:.3f}" for _, key in info.keyframes[1:])
         arguments = [
-            "-copyts", "-correct_ts_overflow", "0", "-f", "mpegts", "-i", "pipe:0", *tracks,
-            "-vf", ",".join(filters), "-fps_mode", "passthrough", "-enc_time_base", "1:90000",
+            *_READ, *tracks, "-vf", ",".join(filters), "-fps_mode", "passthrough", "-enc_time_base", "1:90000",
             *_x264(target, round(fps * 2)), *(["-force_key_frames", keys] if keys else []),
             "-crf", "21", "-maxrate", f"{rate}k", "-bufsize", f"{rate // 2}k",
             *audio, *_TS]
@@ -196,6 +195,20 @@ class Encoder:
         took = self._clock() - started
         finished = self._finished(out, target, seconds)
         self._remember(target, half_rate, took / seconds if finished or took >= limit else None)
+        return play_ts.shift(*finished, -away) if finished else None
+
+    def describe(self, data: bytes, info: TsInfo, target: Target, *, limit: float) -> bytes | None:
+        """A segment that only says less about its pictures than the stream does: copied, with the rest written into it."""
+        if info.start is None or info.end is None or not info.frames:
+            return None
+        away = BASE - info.start
+        audio, tracks = self._audio_for(info, target)
+        out = self._run([*_READ, *tracks, "-c:v", "copy", *_names(target.picture), *audio, *_TS],
+                        play_ts.shift(data, info, away), limit)
+        finished = self._finished(out, target, info.end - info.start)
+        if finished and finished[1].frames != info.frames:
+            self.trouble = "the result lacks pictures"
+            return None
         return play_ts.shift(*finished, -away) if finished else None
 
     def _remember(self, target: Target, half_rate: bool, share: float | None) -> None:
@@ -315,6 +328,7 @@ class Encoder:
         return finished[0] if finished else None
 
 
+_READ = ["-copyts", "-correct_ts_overflow", "0", "-f", "mpegts", "-i", "pipe:0"]
 _TS = ["-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts", "pipe:1"]
 
 
@@ -343,7 +357,12 @@ def _x264(target: Target, group: int) -> list[str]:
     hardware decoder set up for Baseline is not made for the High profile that
     follows. The 8x8 transform turns it into High and costs nothing measurable.
     """
-    picture = target.picture
+    return ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", str(max(1, group)), "-bf", "0",
+            "-sc_threshold", "0", "-8x8dct", "1", *_names(target.picture)]
+
+
+def _names(picture: Picture) -> list[str]:
+    """The bitstream filter that writes aspect ratio and colours into H.264."""
     fields = []
     if picture.sar[0]:
         fields.append(f"sample_aspect_ratio={picture.sar[0]}/{picture.sar[1]}")
@@ -353,8 +372,7 @@ def _x264(target: Target, group: int) -> list[str]:
         for option, codes, value in zip(("colour_primaries", "transfer_characteristics", "matrix_coefficients"), CODES,
                                         (picture.primaries, picture.transfer, picture.matrix), strict=True):
             fields.append(f"{option}={codes.get(value, 2)}")
-    return ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", str(max(1, group)), "-bf", "0",
-            "-sc_threshold", "0", "-8x8dct", "1", *(["-bsf:v", "h264_metadata=" + ":".join(fields)] if fields else [])]
+    return ["-bsf:v", "h264_metadata=" + ":".join(fields)] if fields else []
 
 
 def _fit(source: Picture | None, target: Picture) -> str:

@@ -26,6 +26,7 @@ FOUND_SECONDS = 4.5
 class Card:
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
+        self.shown = False  # at least once in this stream
         self.running = False
         self.background: object = None
         self.asked = False  # for the background
@@ -38,12 +39,17 @@ class Card:
     def stop(self) -> None:
         self.running = False
 
-    def clear(self) -> None:
-        """The break is over: the next one gets a new background and countdown."""
+    def forget(self) -> None:
+        """The stream has another picture format than what was made."""
         if self.job is not None:
             self.engine.cancel(self.job)
+        self.job = self.ready = self.last = None
+
+    def clear(self) -> None:
+        """The break is over: the next one gets a new background and countdown."""
+        self.forget()
         self.running = self.asked = False
-        self.background = self.job = self.ready = self.last = None
+        self.background = None
 
     def plan(self) -> None:
         engine = self.engine
@@ -118,6 +124,7 @@ class Card:
             late = engine.recording.helps and engine.recording.state == "open"
             engine.log(f"stream shows the ad break card{', the recording is late' if late else ''}")
         engine.world.write(data, info, None, None, 0.0)
+        self.shown = True
         engine.reserve.wrote(engine.now, seconds, usual=False)
         engine.pause.card += seconds
         engine.again()
@@ -149,10 +156,13 @@ class Card:
             self.engine.log(f"the ad break card of this stream could not be made ({reason(job.error)})")
 
     def _back_at(self) -> float | None:
-        """When the live content goes out again. None = not known, or the recording may be faster."""
+        """When the content goes out again. None = not known, or the recording may be faster."""
         engine = self.engine
         if engine.recording.state == "open":
             return None
+        first = None if engine.played else engine.goes_on_at()
+        if first is not None:
+            return first  # the first content of a stream waits less than the usual time
         end, lag = engine.sessions.main.watch.end(), engine.sessions.dates.lag
         live = engine.live.next_piece()
         if live is not None and live.seen:
