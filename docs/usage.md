@@ -443,4 +443,11 @@ MIT, see [LICENSE](../LICENSE).
 
 ## Support the developer
 
-This plugin is free and open source. If it is useful to you, you can [buy me a coffee](https://paypal.me/eliasbruno123).
+This plugin is free and open source, and I maintain it in my spare time. If it is
+useful to you, a small donation would make me happy.
+
+<p align="center">
+  <a href="https://paypal.me/eliasbruno123">
+    <img src="https://img.shields.io/badge/Donate%20with-PayPal-0070BA?style=for-the-badge&logo=paypal&logoColor=white" alt="Donate with PayPal">
+  </a>
+</p>

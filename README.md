@@ -6,6 +6,17 @@ Watch Twitch channels in your TV guide. Twitcharr is a plugin for [Dispatcharr](
 
 **Current release:** 1.5.0 · Tested with Dispatcharr 0.35.1 · [MIT license](LICENSE)
 
+## See it in action
+
+<p align="center">
+  <img src="docs/screenshots/tv-guide-v1.5.0.png" alt="Dispatcharr TV guide showing six synthetic Twitcharr channels, live programmes and upcoming entries" width="100%">
+</p>
+<p align="center">
+  <img src="docs/screenshots/plugin-v1.5.0.png" alt="Twitcharr 1.5.0 plugin card in Dispatcharr" width="390">
+</p>
+
+<sub>Actual Dispatcharr 0.35.1 frontend with Twitcharr 1.5.0 manifest and synthetic demo data. No live streams or real viewer counts.</sub>
+
 ## Install
 
 1. Open Dispatcharr → **Plugins** → **Find Plugins**.
@@ -35,4 +46,11 @@ Twitcharr does not need a Twitch account or API key. It has no ads of its own, b
 
 DVR behaviour varies by media server; real Emby DVR recording has not been verified. See the [release notes](https://github.com/eliasbruno124-dev/Twitcharr/releases/latest) for the latest test scope.
 
-I maintain Twitcharr in my spare time. If you find it useful, [you can support the project](https://paypal.me/eliasbruno123).
+This plugin is free and open source, and I maintain it in my spare time. If it is
+useful to you, a small donation would make me happy.
+
+<p align="center">
+  <a href="https://paypal.me/eliasbruno123">
+    <img src="https://img.shields.io/badge/Donate%20with-PayPal-0070BA?style=for-the-badge&logo=paypal&logoColor=white" alt="Donate with PayPal">
+  </a>
+</p>
