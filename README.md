@@ -6,16 +6,17 @@ Watch Twitch channels in your TV guide. Twitcharr is a plugin for [Dispatcharr](
 
 **Current release:** 1.5.0 · Tested with Dispatcharr 0.35.1 · [MIT license](LICENSE)
 
-## See it in action
+## Inside Twitcharr
 
-<p align="center">
-  <img src="docs/screenshots/tv-guide-v1.5.0.png" alt="Dispatcharr TV guide showing six synthetic Twitcharr channels, live programmes and upcoming entries" width="100%">
-</p>
-<p align="center">
-  <img src="docs/screenshots/plugin-v1.5.0.png" alt="Twitcharr 1.5.0 plugin card in Dispatcharr" width="390">
-</p>
+Choose the channels you want and organize them into your Dispatcharr channel profiles and groups.
 
-<sub>Actual Dispatcharr 0.35.1 frontend with Twitcharr 1.5.0 manifest and synthetic demo data. No live streams or real viewer counts.</sub>
+![Twitcharr channel, profile and group settings](docs/screenshots/channel-settings-v1.5.0.png)
+
+Control stream quality, whether offline channels stay in the lineup, and how upcoming streams appear in your guide.
+
+![Twitcharr quality and programme settings](docs/screenshots/quality-settings-v1.5.0.png)
+
+<sub>Real Twitcharr 1.5.0 default settings from an isolated installation, rendered in the Dispatcharr 0.35.1 frontend. No channels configured and no live playback or recording tested in these screenshots.</sub>
 
 ## Install
 
